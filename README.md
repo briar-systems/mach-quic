@@ -860,9 +860,8 @@ true from that instant.
 
 ## Development
 
-quic requires mach 7. Until mach-std, mach-crypto, mach-tls and mach-pki
-release on mach 7, each dependency follows its `dev` branch, pinned by its
-committed gitlink.
+quic requires mach 7. mach-std, mach-crypto, mach-tls and mach-pki are each
+pinned to a release version in `mach.toml` and by a committed gitlink.
 
 ```sh
 mach dep pull .
