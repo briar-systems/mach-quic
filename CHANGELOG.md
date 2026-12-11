@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## [0.29.0] - 2026-12-11
+
+### Changed
+
+- **Breaking:** `mach-tls` moves from `^0.18.0` to `^0.19.2`, a breaking minor on its side. std moves to `^10.9.0`, crypto to `^0.30.3` and pki to `^0.5.2` (#316).
+- The compiler range is `^8`, and dependencies are pinned in `mach.toml`. Gitlinks and `.gitmodules` are removed and `/dep/` is ignored. The nested `test/fuzz` project is pinned the same way (mach#5311).
+
 ## [0.28.0] - 2026-11-24
 
 ### Changed
