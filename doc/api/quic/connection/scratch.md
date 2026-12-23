@@ -18,20 +18,25 @@ Uses types from [`quic.frame.frame`](../frame/frame.md), [`quic.recovery.recover
 | [`Scratch`](#scratch) | `rec` |  |
 | [`SecretScratch`](#secretscratch) | `rec` |  |
 
-| On `Scratch` | |
+| Functions | |
 | :--- | :--- |
 | [`lend`](#lend) | claims both halves for `holder`, or neither |
 | [`give_back`](#give_back) | returns both halves |
 | [`idle`](#idle) | |
 
-| Constants | |
-| :--- | :--- |
-| [`PAYLOAD`](#constants) | the largest UDP payload a connection handles |
-| [`ACK_RANGES`](#constants), [`EVENTS`](#constants) | |
-
 ---
 
-## Scratch
+## Constants
+
+| Name | Type | Value | |
+| :--- | :--- | :--- | :--- |
+| `PAYLOAD` | `usize` | `1500` | the largest UDP payload a connection handles |
+| `ACK_RANGES` | `usize` | `32` |  |
+| `EVENTS` | `usize` | `32` |  |
+
+## Types
+
+### Scratch
 
 ```mach
 pub rec Scratch {
@@ -43,6 +48,18 @@ pub rec Scratch {
     recovery_events:  [EVENTS]quic.recovery.recovery.Event;
 }
 ```
+
+### SecretScratch
+
+```mach
+pub rec SecretScratch {
+    holder:            i64;
+    receive_plaintext: [PAYLOAD]^u8;
+    send_plaintext:    [PAYLOAD]^u8;
+}
+```
+
+## Functions
 
 ### lend
 
@@ -65,22 +82,4 @@ returns both halves. a holder that does not match leaves them untouched
 ```mach
 pub fun idle(public: *Scratch, secret: *SecretScratch) bool
 ```
-
-## SecretScratch
-
-```mach
-pub rec SecretScratch {
-    holder:            i64;
-    receive_plaintext: [PAYLOAD]^u8;
-    send_plaintext:    [PAYLOAD]^u8;
-}
-```
-
-## Constants
-
-| Name | Type | Value | |
-| :--- | :--- | :--- | :--- |
-| `PAYLOAD` | `usize` | `1500` | the largest UDP payload a connection handles |
-| `ACK_RANGES` | `usize` | `32` |  |
-| `EVENTS` | `usize` | `32` |  |
 

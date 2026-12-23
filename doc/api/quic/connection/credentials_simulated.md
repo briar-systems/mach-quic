@@ -13,11 +13,15 @@ Source: [`src/connection/credentials_simulated.mach`](../../../../src/connection
 | [`load_credentials`](#load_credentials) | an ed25519 chain for api.example.com valid from 2026-08-28 to 2027-08-28 |
 | [`anchor`](#anchor) | the root the leaf chains to, for a client trust store |
 
-| Constants | |
-| :--- | :--- |
-| [`VERIFICATION_TIME`](#constants), [`ROOT_LENGTH`](#constants), [`LEAF_LENGTH`](#constants) | |
-
 ---
+
+## Constants
+
+| Name | Type | Value | |
+| :--- | :--- | :--- | :--- |
+| `VERIFICATION_TIME` | `i64` | `1800000000` |  |
+| `ROOT_LENGTH` | `usize` | `341` |  |
+| `LEAF_LENGTH` | `usize` | `393` |  |
 
 ## Functions
 
@@ -54,12 +58,4 @@ pub fun anchor() pki.cert.Certificate
 ```
 
 the root the leaf chains to, for a client trust store
-
-## Constants
-
-| Name | Type | Value | |
-| :--- | :--- | :--- | :--- |
-| `VERIFICATION_TIME` | `i64` | `1800000000` |  |
-| `ROOT_LENGTH` | `usize` | `341` |  |
-| `LEAF_LENGTH` | `usize` | `393` |  |
 

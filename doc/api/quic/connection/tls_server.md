@@ -12,13 +12,15 @@ Uses types from [`quic.connection.handshake`](handshake.md).
 | :--- | :--- | :--- |
 | [`Config`](#config) | `rec` |  |
 
-| On `Config` | |
+| Functions | |
 | :--- | :--- |
 | [`initialize`](#initialize) | |
 
 ---
 
-## Config
+## Types
+
+### Config
 
 ```mach
 pub rec Config {
@@ -27,6 +29,8 @@ pub rec Config {
     entropy_secret_context_size: usize;
 }
 ```
+
+## Functions
 
 ### initialize
 

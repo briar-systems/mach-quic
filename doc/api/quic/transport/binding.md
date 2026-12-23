@@ -21,7 +21,7 @@ Uses types from [`quic.connection.core`](../connection/core.md), [`quic.connecti
 | [`RoutingSnapshot`](#routingsnapshot) | `rec` |  |
 | [`Binding`](#binding) | `rec` | holds the pointers the core's operations take and the pump's scratch pair, lent to the core around each call |
 
-| On `Binding` | |
+| Functions | |
 | :--- | :--- |
 | [`reconcile_routes`](#reconcile_routes) | publishes a route for every live local id and retires every other |
 | [`bind`](#bind) | binds an already-initialized core and the scratch pair its storage points into |
@@ -33,14 +33,18 @@ Uses types from [`quic.connection.core`](../connection/core.md), [`quic.connecti
 | [`routing_snapshot`](#routing_snapshot), [`route_at`](#route_at), [`route_valid`](#route_valid) | |
 | [`protocol`](#protocol) | an unbound binding yields a vtable with a nil context, which the driver rejects, so a protocol cannot be installed over a core that is not there |
 
-| Constants | |
-| :--- | :--- |
-| [`ROUTING_ID_CAPACITY`](#constants) | one route for each local connection id a connection may hold at once |
-| [`ROUTING_ID_LENGTH`](#constants) | |
-
 ---
 
-## RoutingId
+## Constants
+
+| Name | Type | Value | |
+| :--- | :--- | :--- | :--- |
+| `ROUTING_ID_CAPACITY` | `usize` | `4` | one route for each local connection id a connection may hold at once |
+| `ROUTING_ID_LENGTH` | `usize` | `20` |  |
+
+## Types
+
+### RoutingId
 
 ```mach
 pub rec RoutingId {
@@ -49,7 +53,7 @@ pub rec RoutingId {
 }
 ```
 
-## Route
+### Route
 
 ```mach
 pub rec Route {
@@ -62,7 +66,7 @@ pub rec Route {
 }
 ```
 
-## RoutingSnapshot
+### RoutingSnapshot
 
 ```mach
 pub rec RoutingSnapshot {
@@ -73,7 +77,7 @@ pub rec RoutingSnapshot {
 }
 ```
 
-## Binding
+### Binding
 
 ```mach
 pub rec Binding {
@@ -94,6 +98,8 @@ pub rec Binding {
 holds the pointers the core's operations take and the pump's scratch pair,
 lent to the core around each call. it is the protocol context, so it must
 stay disjoint from the driver record the transport validates it against
+
+## Functions
 
 ### reconcile_routes
 
@@ -187,11 +193,4 @@ pub fun protocol(binding: *Binding) quic.transport.Protocol[Binding]
 
 an unbound binding yields a vtable with a nil context, which the driver
 rejects, so a protocol cannot be installed over a core that is not there
-
-## Constants
-
-| Name | Type | Value | |
-| :--- | :--- | :--- | :--- |
-| `ROUTING_ID_CAPACITY` | `usize` | `4` | one route for each local connection id a connection may hold at once |
-| `ROUTING_ID_LENGTH` | `usize` | `20` |  |
 

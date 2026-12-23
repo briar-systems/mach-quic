@@ -21,33 +21,51 @@ Uses types from [`quic.frame.frame`](../frame/frame.md).
 | [`TimeoutResult`](#timeoutresult) | `rec` |  |
 | [`DiscardResult`](#discardresult) | `rec` |  |
 
-| On `Config` | |
+| Functions | |
 | :--- | :--- |
-| [`default_config`](#default_config) | |
-
-| On `HistoryStorage` | |
-| :--- | :--- |
-| [`init`](#init) | |
-
-| On `Recovery` | |
-| :--- | :--- |
+| [`default_config`](#default_config), [`init`](#init) | |
 | [`lend_history`](#lend_history) | lends an empty space storage for its history |
 | [`reclaim_history`](#reclaim_history) | takes back the storage of a space that tracks no packets, leaving it with none |
 | [`has_history`](#has_history), [`tracked`](#tracked), [`update_rtt`](#update_rtt), [`current_pto`](#current_pto) | |
 | [`initial_pto`](#initial_pto) | rfc 9000 8.2.4 and rfc 9002 6.2.2: the pto of a path with no rtt sample yet, from kInitialRtt and without backoff |
 | [`timer`](#timer-1), [`set_handshake_keys`](#set_handshake_keys), [`confirm_handshake`](#confirm_handshake), [`set_peer_address_validated`](#set_peer_address_validated), [`set_amplification_blocked`](#set_amplification_blocked), [`reset_path`](#reset_path), [`set_max_ack_delay`](#set_max_ack_delay) | |
 | [`on_untracked_sent`](#on_untracked_sent) | record a packet that carried nothing recoverable so an acknowledgement covering its number is accepted; it is never tracked for loss or rtt |
-| [`note_prepared`](#note_prepared) | record the highest packet number handed to the driver for a space so an acknowledgement that arrives before the send completion is not refused |
 | [`on_packet_sent`](#on_packet_sent), [`on_ack_path`](#on_ack_path), [`on_ack`](#on_ack), [`on_timeout_path`](#on_timeout_path), [`on_timeout`](#on_timeout), [`discard_space`](#discard_space), [`on_retry`](#on_retry) | |
 | [`discard_all`](#discard_all) | drains every packet-number space during terminal connection teardown |
 
-| Constants | |
-| :--- | :--- |
-| [`TIMER_NONE`](#constants), [`TIMER_LOSS`](#constants), [`TIMER_PTO`](#constants), [`EVENT_ACKED`](#constants), [`EVENT_LOST`](#constants), [`EVENT_DISCARDED`](#constants), [`EVENT_RETRY`](#constants), [`TIMEOUT_NONE`](#constants), [`TIMEOUT_LOSS`](#constants), [`TIMEOUT_PROBE`](#constants), [`TIMEOUT_STALE`](#constants), [`TIMEOUT_EARLY`](#constants), [`TIMEOUT_ERROR`](#constants), [`ERROR_NONE`](#constants), [`ERROR_STATE`](#constants), [`ERROR_SPACE`](#constants), [`ERROR_HISTORY_FULL`](#constants), [`ERROR_PACKET_NUMBER`](#constants), [`ERROR_TIME`](#constants), [`ERROR_OVERFLOW`](#constants), [`ERROR_ACK`](#constants), [`ERROR_EVENT_CAPACITY`](#constants), [`ERROR_ECN`](#constants) | |
-
 ---
 
-## Config
+## Constants
+
+| Name | Type | Value | |
+| :--- | :--- | :--- | :--- |
+| `TIMER_NONE` | `u8` | `0` |  |
+| `TIMER_LOSS` | `u8` | `1` |  |
+| `TIMER_PTO` | `u8` | `2` |  |
+| `EVENT_ACKED` | `u8` | `1` |  |
+| `EVENT_LOST` | `u8` | `2` |  |
+| `EVENT_DISCARDED` | `u8` | `3` |  |
+| `EVENT_RETRY` | `u8` | `4` |  |
+| `TIMEOUT_NONE` | `u8` | `0` |  |
+| `TIMEOUT_LOSS` | `u8` | `1` |  |
+| `TIMEOUT_PROBE` | `u8` | `2` |  |
+| `TIMEOUT_STALE` | `u8` | `3` |  |
+| `TIMEOUT_EARLY` | `u8` | `4` |  |
+| `TIMEOUT_ERROR` | `u8` | `5` |  |
+| `ERROR_NONE` | `u8` | `0` |  |
+| `ERROR_STATE` | `u8` | `1` |  |
+| `ERROR_SPACE` | `u8` | `2` |  |
+| `ERROR_HISTORY_FULL` | `u8` | `3` |  |
+| `ERROR_PACKET_NUMBER` | `u8` | `4` |  |
+| `ERROR_TIME` | `u8` | `5` |  |
+| `ERROR_OVERFLOW` | `u8` | `6` |  |
+| `ERROR_ACK` | `u8` | `7` |  |
+| `ERROR_EVENT_CAPACITY` | `u8` | `8` |  |
+| `ERROR_ECN` | `u8` | `9` |  |
+
+## Types
+
+### Config
 
 ```mach
 pub rec Config {
@@ -60,13 +78,7 @@ pub rec Config {
 }
 ```
 
-### default_config
-
-```mach
-pub fun default_config() Config
-```
-
-## Rtt
+### Rtt
 
 ```mach
 pub rec Rtt {
@@ -79,7 +91,7 @@ pub rec Rtt {
 }
 ```
 
-## SentPacket
+### SentPacket
 
 ```mach
 pub rec SentPacket {
@@ -97,7 +109,7 @@ pub rec SentPacket {
 }
 ```
 
-## HistoryStorage
+### HistoryStorage
 
 ```mach
 pub rec HistoryStorage {
@@ -106,13 +118,7 @@ pub rec HistoryStorage {
 }
 ```
 
-### init
-
-```mach
-pub fun init(initial: HistoryStorage, handshake: HistoryStorage, application: HistoryStorage, config: Config) Recovery
-```
-
-## History
+### History
 
 ```mach
 pub rec History {
@@ -120,19 +126,17 @@ pub rec History {
     capacity:                 usize;
     len:                      usize;
     largest_sent:             u64;
-    largest_prepared:         u64;
     largest_acked:            u64;
     loss_time_ns:             u64;
     last_ack_eliciting_at_ns: u64;
     ack_eliciting_in_flight:  usize;
     has_largest_sent:         bool;
-    has_largest_prepared:     bool;
     has_largest_acked:        bool;
     active:                   bool;
 }
 ```
 
-## Timer
+### Timer
 
 ```mach
 pub rec Timer {
@@ -144,7 +148,7 @@ pub rec Timer {
 }
 ```
 
-## Event
+### Event
 
 ```mach
 pub rec Event {
@@ -164,7 +168,7 @@ pub rec Event {
 }
 ```
 
-## Recovery
+### Recovery
 
 ```mach
 pub rec Recovery {
@@ -187,6 +191,71 @@ pub rec Recovery {
     peer_address_validated:   bool;
     amplification_blocked:    bool;
 }
+```
+
+### OperationResult
+
+```mach
+pub rec OperationResult {
+    ok:    bool;
+    error: u8;
+    timer: Timer;
+}
+```
+
+### AckResult
+
+```mach
+pub rec AckResult {
+    ok:                    bool;
+    error:                 u8;
+    event_count:           usize;
+    acked_count:           usize;
+    lost_count:            usize;
+    persistent_congestion: bool;
+    timer:                 Timer;
+}
+```
+
+### TimeoutResult
+
+```mach
+pub rec TimeoutResult {
+    status:                u8;
+    error:                 u8;
+    event_count:           usize;
+    probe_count:           u8;
+    probe_space:           u8;
+    probe_owner:           u64;
+    persistent_congestion: bool;
+    has_probe_owner:       bool;
+    timer:                 Timer;
+}
+```
+
+### DiscardResult
+
+```mach
+pub rec DiscardResult {
+    ok:          bool;
+    error:       u8;
+    event_count: usize;
+    timer:       Timer;
+}
+```
+
+## Functions
+
+### default_config
+
+```mach
+pub fun default_config() Config
+```
+
+### init
+
+```mach
+pub fun init(initial: HistoryStorage, handshake: HistoryStorage, application: HistoryStorage, config: Config) Recovery
 ```
 
 ### lend_history
@@ -293,15 +362,6 @@ pub fun on_untracked_sent(recovery: *Recovery, pn_space: u8, number: u64,
 record a packet that carried nothing recoverable so an acknowledgement
 covering its number is accepted; it is never tracked for loss or rtt
 
-### note_prepared
-
-```mach
-pub fun note_prepared(recovery: *Recovery, pn_space: u8, number: u64) bool
-```
-
-record the highest packet number handed to the driver for a space so an
-acknowledgement that arrives before the send completion is not refused
-
 ### on_packet_sent
 
 ```mach
@@ -362,83 +422,4 @@ pub fun discard_all(recovery: *Recovery, now_ns: u64, events: *Event,
 ```
 
 drains every packet-number space during terminal connection teardown
-
-## OperationResult
-
-```mach
-pub rec OperationResult {
-    ok:    bool;
-    error: u8;
-    timer: Timer;
-}
-```
-
-## AckResult
-
-```mach
-pub rec AckResult {
-    ok:                    bool;
-    error:                 u8;
-    event_count:           usize;
-    acked_count:           usize;
-    lost_count:            usize;
-    persistent_congestion: bool;
-    timer:                 Timer;
-}
-```
-
-## TimeoutResult
-
-```mach
-pub rec TimeoutResult {
-    status:                u8;
-    error:                 u8;
-    event_count:           usize;
-    probe_count:           u8;
-    probe_space:           u8;
-    probe_owner:           u64;
-    persistent_congestion: bool;
-    has_probe_owner:       bool;
-    timer:                 Timer;
-}
-```
-
-## DiscardResult
-
-```mach
-pub rec DiscardResult {
-    ok:          bool;
-    error:       u8;
-    event_count: usize;
-    timer:       Timer;
-}
-```
-
-## Constants
-
-| Name | Type | Value | |
-| :--- | :--- | :--- | :--- |
-| `TIMER_NONE` | `u8` | `0` |  |
-| `TIMER_LOSS` | `u8` | `1` |  |
-| `TIMER_PTO` | `u8` | `2` |  |
-| `EVENT_ACKED` | `u8` | `1` |  |
-| `EVENT_LOST` | `u8` | `2` |  |
-| `EVENT_DISCARDED` | `u8` | `3` |  |
-| `EVENT_RETRY` | `u8` | `4` |  |
-| `TIMEOUT_NONE` | `u8` | `0` |  |
-| `TIMEOUT_LOSS` | `u8` | `1` |  |
-| `TIMEOUT_PROBE` | `u8` | `2` |  |
-| `TIMEOUT_STALE` | `u8` | `3` |  |
-| `TIMEOUT_EARLY` | `u8` | `4` |  |
-| `TIMEOUT_ERROR` | `u8` | `5` |  |
-| `ERROR_NONE` | `u8` | `0` |  |
-| `ERROR_STATE` | `u8` | `1` |  |
-| `ERROR_SPACE` | `u8` | `2` |  |
-| `ERROR_HISTORY_FULL` | `u8` | `3` |  |
-| `ERROR_PACKET_NUMBER` | `u8` | `4` |  |
-| `ERROR_TIME` | `u8` | `5` |  |
-| `ERROR_OVERFLOW` | `u8` | `6` |  |
-| `ERROR_ACK` | `u8` | `7` |  |
-| `ERROR_EVENT_CAPACITY` | `u8` | `8` |  |
-| `ERROR_ECN` | `u8` | `9` |  |
 

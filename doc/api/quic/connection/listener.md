@@ -31,96 +31,77 @@ Uses types from [`quic.connection.admission`](admission.md), [`quic.connection.t
 | [`Result`](#result) | `rec` |  |
 | [`Accepted`](#accepted) | `rec` |  |
 
-| On `Action` | |
+| Functions | |
 | :--- | :--- |
-| [`ACTION_ACCEPT`](#action), [`ACTION_RETRY`](#action), [`ACTION_VERSION_NEGOTIATION`](#action), [`ACTION_DROP`](#action), [`ACTION_BLOCKED`](#action), [`ACTION_ERROR`](#action), [`ACTION_REFUSE`](#action) | |
-
-| On `Error` | |
-| :--- | :--- |
-| [`ERROR_NONE`](#error), [`ERROR_STATE`](#error), [`ERROR_CONFIG`](#error), [`ERROR_BUFFER`](#error), [`ERROR_PACKET`](#error), [`ERROR_VERSION`](#error), [`ERROR_TOKEN`](#error), [`ERROR_IDENTITY`](#error), [`ERROR_ADMISSION`](#error), [`ERROR_MEMORY`](#error), [`ERROR_CRYPTO`](#error), [`ERROR_OUTPUT`](#error), [`ERROR_TOKEN_HANDLE`](#error), [`ERROR_CLEANUP`](#error) | |
-
-| On `DatagramClass` | |
-| :--- | :--- |
-| [`DATAGRAM_MALFORMED`](#datagramclass), [`DATAGRAM_INITIAL`](#datagramclass), [`DATAGRAM_NEGOTIATE`](#datagramclass), [`DATAGRAM_ESTABLISHED`](#datagramclass) | |
-
-| On `ClassifiedDatagram` | |
-| :--- | :--- |
-| [`classify_datagram`](#classify_datagram) | classifies one received datagram for a cid-indexed socket owner |
-
-| On `CleanupStatus` | |
-| :--- | :--- |
-| [`CLEANUP_NONE`](#cleanupstatus), [`CLEANUP_COMPLETE`](#cleanupstatus), [`CLEANUP_RETAINED`](#cleanupstatus), [`CLEANUP_INVALID`](#cleanupstatus) | |
-
-| On `Listener` | |
-| :--- | :--- |
+| [`set_retry_source`](#set_retry_source) | copies the retry source so the caller retains no storage through preflight |
 | [`initialize_result`](#initialize_result) | pending initials draw on `backing` until the listener's storage leg is released |
 | [`initialize`](#initialize) | |
+| [`classify_datagram`](#classify_datagram) | classifies one received datagram for a cid-indexed socket owner |
 | [`refuse`](#refuse) | answers an Initial with a CONNECTION_CLOSE under the Initial keys its destination id derives and holds no state for it (RFC 9000 10.2.3) |
 | [`issue_address_token`](#issue_address_token), [`preflight`](#preflight), [`commit`](#commit), [`cancel`](#cancel), [`retry_cleanup`](#retry_cleanup), [`release_connection`](#release_connection), [`begin_close`](#begin_close), [`abort_initialize`](#abort_initialize), [`retry_initialization_cleanup`](#retry_initialization_cleanup), [`initialization_cleanup`](#initialization_cleanup), [`finish_close_result`](#finish_close_result), [`finish_close`](#finish_close) | |
 
-| On `Request` | |
-| :--- | :--- |
-| [`set_retry_source`](#set_retry_source) | copies the retry source so the caller retains no storage through preflight |
-
-| Constants | |
-| :--- | :--- |
-| [`CONNECTION_ID_CAPACITY`](#constants), [`MAX_DATAGRAM_LENGTH`](#constants), [`PENDING_FREE`](#constants), [`PENDING_RESERVED`](#constants), [`PENDING_CLEANUP`](#constants) | |
-
 ---
 
-## Action
+## Constants
+
+| Name | Type | Value | |
+| :--- | :--- | :--- | :--- |
+| `ACTION_ACCEPT` | `Action` | `1` |  |
+| `ACTION_RETRY` | `Action` | `2` |  |
+| `ACTION_VERSION_NEGOTIATION` | `Action` | `3` |  |
+| `ACTION_DROP` | `Action` | `4` |  |
+| `ACTION_BLOCKED` | `Action` | `5` |  |
+| `ACTION_ERROR` | `Action` | `6` |  |
+| `ACTION_REFUSE` | `Action` | `7` |  |
+| `ERROR_NONE` | `Error` | `0` |  |
+| `ERROR_STATE` | `Error` | `1` |  |
+| `ERROR_CONFIG` | `Error` | `2` |  |
+| `ERROR_BUFFER` | `Error` | `3` |  |
+| `ERROR_PACKET` | `Error` | `4` |  |
+| `ERROR_VERSION` | `Error` | `5` |  |
+| `ERROR_TOKEN` | `Error` | `6` |  |
+| `ERROR_IDENTITY` | `Error` | `7` |  |
+| `ERROR_ADMISSION` | `Error` | `8` |  |
+| `ERROR_MEMORY` | `Error` | `9` |  |
+| `ERROR_CRYPTO` | `Error` | `10` |  |
+| `ERROR_OUTPUT` | `Error` | `11` |  |
+| `ERROR_TOKEN_HANDLE` | `Error` | `12` |  |
+| `ERROR_CLEANUP` | `Error` | `13` |  |
+| `CONNECTION_ID_CAPACITY` | `usize` | `20` |  |
+| `MAX_DATAGRAM_LENGTH` | `usize` | `65527` |  |
+| `DATAGRAM_MALFORMED` | `DatagramClass` | `0` |  |
+| `DATAGRAM_INITIAL` | `DatagramClass` | `1` |  |
+| `DATAGRAM_NEGOTIATE` | `DatagramClass` | `2` |  |
+| `DATAGRAM_ESTABLISHED` | `DatagramClass` | `3` |  |
+| `PENDING_FREE` | `u8` | `0` |  |
+| `PENDING_RESERVED` | `u8` | `1` |  |
+| `PENDING_CLEANUP` | `u8` | `2` |  |
+| `CLEANUP_NONE` | `CleanupStatus` | `0` |  |
+| `CLEANUP_COMPLETE` | `CleanupStatus` | `1` |  |
+| `CLEANUP_RETAINED` | `CleanupStatus` | `2` |  |
+| `CLEANUP_INVALID` | `CleanupStatus` | `3` |  |
+
+## Types
+
+### Action
 
 ```mach
 pub def Action: u8
 ```
 
-| Name | Value | |
-| :--- | :--- | :--- |
-| `ACTION_ACCEPT` | `1` |  |
-| `ACTION_RETRY` | `2` |  |
-| `ACTION_VERSION_NEGOTIATION` | `3` |  |
-| `ACTION_DROP` | `4` |  |
-| `ACTION_BLOCKED` | `5` |  |
-| `ACTION_ERROR` | `6` |  |
-| `ACTION_REFUSE` | `7` |  |
-
-## Error
+### Error
 
 ```mach
 pub def Error: u8
 ```
 
-| Name | Value | |
-| :--- | :--- | :--- |
-| `ERROR_NONE` | `0` |  |
-| `ERROR_STATE` | `1` |  |
-| `ERROR_CONFIG` | `2` |  |
-| `ERROR_BUFFER` | `3` |  |
-| `ERROR_PACKET` | `4` |  |
-| `ERROR_VERSION` | `5` |  |
-| `ERROR_TOKEN` | `6` |  |
-| `ERROR_IDENTITY` | `7` |  |
-| `ERROR_ADMISSION` | `8` |  |
-| `ERROR_MEMORY` | `9` |  |
-| `ERROR_CRYPTO` | `10` |  |
-| `ERROR_OUTPUT` | `11` |  |
-| `ERROR_TOKEN_HANDLE` | `12` |  |
-| `ERROR_CLEANUP` | `13` |  |
-
-## DatagramClass
+### DatagramClass
 
 ```mach
 pub def DatagramClass: u8
 ```
 
-| Name | Value | |
-| :--- | :--- | :--- |
-| `DATAGRAM_MALFORMED` | `0` |  |
-| `DATAGRAM_INITIAL` | `1` |  |
-| `DATAGRAM_NEGOTIATE` | `2` |  |
-| `DATAGRAM_ESTABLISHED` | `3` |  |
-
-## ConnectionId
+### ConnectionId
 
 ```mach
 pub rec ConnectionId {
@@ -129,7 +110,7 @@ pub rec ConnectionId {
 }
 ```
 
-## ClassifiedDatagram
+### ClassifiedDatagram
 
 ```mach
 pub rec ClassifiedDatagram {
@@ -145,30 +126,13 @@ one received datagram as the socket owner sees it before admission.
 token_length is the Initial's token length for DATAGRAM_INITIAL and 0
 for every other class
 
-### classify_datagram
-
-```mach
-pub fun classify_datagram(data: *u8, length: usize,
-    short_destination_length: usize) ClassifiedDatagram
-```
-
-classifies one received datagram for a cid-indexed socket owner. every
-published byte is copied, and the input is borrowed only for this call
-
-## CleanupStatus
+### CleanupStatus
 
 ```mach
 pub def CleanupStatus: u8
 ```
 
-| Name | Value | |
-| :--- | :--- | :--- |
-| `CLEANUP_NONE` | `0` |  |
-| `CLEANUP_COMPLETE` | `1` |  |
-| `CLEANUP_RETAINED` | `2` |  |
-| `CLEANUP_INVALID` | `3` |  |
-
-## Config
+### Config
 
 ```mach
 pub rec Config {
@@ -180,7 +144,7 @@ pub rec Config {
 }
 ```
 
-## Pending
+### Pending
 
 ```mach
 pub rec Pending {
@@ -201,7 +165,7 @@ pub rec Pending {
 }
 ```
 
-## Listener
+### Listener
 
 ```mach
 pub rec Listener {
@@ -221,6 +185,129 @@ pub rec Listener {
 }
 ```
 
+### Request
+
+```mach
+pub rec Request {
+    peer:                     std.net.ip.Endpoint;
+    data:                     *u8;
+    length:                   usize;
+    now:                      std.chrono.time.Instant;
+    retry_source:             ConnectionId;
+    retry_nonce:              u64;
+    version_negotiation_bits: u8;
+    output:                   *u8;
+    output_capacity:          usize;
+}
+```
+
+### Acceptance
+
+```mach
+pub rec Acceptance {
+    source:     u64;
+    index:      usize;
+    generation: u64;
+}
+```
+
+### LeaseHandle
+
+```mach
+pub rec LeaseHandle {
+    source:     u64;
+    generation: u64;
+}
+```
+
+### LeaseCleanupResult
+
+```mach
+pub rec LeaseCleanupResult {
+    status:              CleanupStatus;
+    handle:              LeaseHandle;
+    admission_retained:  bool;
+    token_retained:      bool;
+    storage_retained:    bool;
+    admission_attempted: bool;
+    token_attempted:     bool;
+    storage_attempted:   bool;
+}
+```
+
+### InitializeResult
+
+```mach
+pub rec InitializeResult {
+    ok:      bool;
+    error:   Error;
+    handle:  LeaseHandle;
+    cleanup: LeaseCleanupResult;
+}
+```
+
+### CleanupResult
+
+```mach
+pub rec CleanupResult {
+    status:              CleanupStatus;
+    acceptance:          Acceptance;
+    admission_retained:  bool;
+    replay_retained:     bool;
+    admission_attempted: bool;
+    replay_attempted:    bool;
+    admission_status:    quic.connection.admission.Status;
+    admission_error:     quic.connection.admission.Error;
+    replay_status:       quic.connection.token.Status;
+    replay_error:        quic.connection.token.Error;
+}
+```
+
+### Result
+
+```mach
+pub rec Result {
+    action:       Action;
+    error:        Error;
+    detail:       u64;
+    acceptance:   Acceptance;
+    output_count: usize;
+    version:      u32;
+    cleanup:      CleanupResult;
+}
+```
+
+### Accepted
+
+```mach
+pub rec Accepted {
+    action:               Action;
+    error:                Error;
+    detail:               u64;
+    charge:               quic.connection.admission.Charge;
+    original_destination: quic.packet.packet.ConnectionId;
+    initial_destination:  quic.packet.packet.ConnectionId;
+    initial_source:       quic.packet.packet.ConnectionId;
+    retry_source:         quic.packet.packet.ConnectionId;
+    peer:                 std.net.ip.Endpoint;
+    version:              u32;
+    peer_validated:       bool;
+    retry_source_present: bool;
+    cleanup:              CleanupResult;
+}
+```
+
+## Functions
+
+### set_retry_source
+
+```mach
+pub fun set_retry_source(request: *Request, data: *u8,
+    length: usize) bool
+```
+
+copies the retry source so the caller retains no storage through preflight
+
 ### initialize_result
 
 ```mach
@@ -238,6 +325,16 @@ pub fun initialize(listener: *Listener, config: Config,
     backing: *std.allocator.Allocator, admission_manager: *quic.connection.admission.Manager,
     token_manager: *quic.connection.token.Manager) bool
 ```
+
+### classify_datagram
+
+```mach
+pub fun classify_datagram(data: *u8, length: usize,
+    short_destination_length: usize) ClassifiedDatagram
+```
+
+classifies one received datagram for a cid-indexed socket owner. every
+published byte is copied, and the input is borrowed only for this call
 
 ### refuse
 
@@ -328,135 +425,4 @@ pub fun finish_close_result(listener: *Listener) LeaseCleanupResult
 ```mach
 pub fun finish_close(listener: *Listener) bool
 ```
-
-## Request
-
-```mach
-pub rec Request {
-    peer:                     std.net.ip.Endpoint;
-    data:                     *u8;
-    length:                   usize;
-    now:                      std.chrono.time.Instant;
-    retry_source:             ConnectionId;
-    retry_nonce:              u64;
-    version_negotiation_bits: u8;
-    output:                   *u8;
-    output_capacity:          usize;
-}
-```
-
-### set_retry_source
-
-```mach
-pub fun set_retry_source(request: *Request, data: *u8,
-    length: usize) bool
-```
-
-copies the retry source so the caller retains no storage through preflight
-
-## Acceptance
-
-```mach
-pub rec Acceptance {
-    source:     u64;
-    index:      usize;
-    generation: u64;
-}
-```
-
-## LeaseHandle
-
-```mach
-pub rec LeaseHandle {
-    source:     u64;
-    generation: u64;
-}
-```
-
-## LeaseCleanupResult
-
-```mach
-pub rec LeaseCleanupResult {
-    status:              CleanupStatus;
-    handle:              LeaseHandle;
-    admission_retained:  bool;
-    token_retained:      bool;
-    storage_retained:    bool;
-    admission_attempted: bool;
-    token_attempted:     bool;
-    storage_attempted:   bool;
-}
-```
-
-## InitializeResult
-
-```mach
-pub rec InitializeResult {
-    ok:      bool;
-    error:   Error;
-    handle:  LeaseHandle;
-    cleanup: LeaseCleanupResult;
-}
-```
-
-## CleanupResult
-
-```mach
-pub rec CleanupResult {
-    status:              CleanupStatus;
-    acceptance:          Acceptance;
-    admission_retained:  bool;
-    replay_retained:     bool;
-    admission_attempted: bool;
-    replay_attempted:    bool;
-    admission_status:    quic.connection.admission.Status;
-    admission_error:     quic.connection.admission.Error;
-    replay_status:       quic.connection.token.Status;
-    replay_error:        quic.connection.token.Error;
-}
-```
-
-## Result
-
-```mach
-pub rec Result {
-    action:       Action;
-    error:        Error;
-    detail:       u64;
-    acceptance:   Acceptance;
-    output_count: usize;
-    version:      u32;
-    cleanup:      CleanupResult;
-}
-```
-
-## Accepted
-
-```mach
-pub rec Accepted {
-    action:               Action;
-    error:                Error;
-    detail:               u64;
-    charge:               quic.connection.admission.Charge;
-    original_destination: quic.packet.packet.ConnectionId;
-    initial_destination:  quic.packet.packet.ConnectionId;
-    initial_source:       quic.packet.packet.ConnectionId;
-    retry_source:         quic.packet.packet.ConnectionId;
-    peer:                 std.net.ip.Endpoint;
-    version:              u32;
-    peer_validated:       bool;
-    retry_source_present: bool;
-    cleanup:              CleanupResult;
-}
-```
-
-## Constants
-
-| Name | Type | Value | |
-| :--- | :--- | :--- | :--- |
-| `CONNECTION_ID_CAPACITY` | `usize` | `20` |  |
-| `MAX_DATAGRAM_LENGTH` | `usize` | `65527` |  |
-| `PENDING_FREE` | `u8` | `0` |  |
-| `PENDING_RESERVED` | `u8` | `1` |  |
-| `PENDING_CLEANUP` | `u8` | `2` |  |
 

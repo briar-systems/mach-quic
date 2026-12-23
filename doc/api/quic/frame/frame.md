@@ -15,151 +15,14 @@ Uses types from [`quic.packet.packet`](../packet/packet.md).
 | [`DecodeResult`](#decoderesult) | `rec` |  |
 | [`EncodeResult`](#encoderesult) | `rec` |  |
 
-| On `Frame` | |
+| Functions | |
 | :--- | :--- |
+| [`default_limits`](#default_limits), [`is_stream`](#is_stream), [`ack_eliciting`](#ack_eliciting) | |
+| [`decode`](#decode) | decodes one frame and commits output, ack storage, and cursor together |
 | [`encoded_size`](#encoded_size) | |
 | [`encode`](#encode) | encodes one complete frame as a builder transaction |
 
-| On `Limits` | |
-| :--- | :--- |
-| [`default_limits`](#default_limits) | |
-| [`decode`](#decode) | decodes one frame and commits output, ack storage, and cursor together |
-
-| Functions | |
-| :--- | :--- |
-| [`is_stream`](#is_stream), [`ack_eliciting`](#ack_eliciting) | |
-
-| Constants | |
-| :--- | :--- |
-| [`PADDING`](#constants), [`PING`](#constants), [`ACK`](#constants), [`ACK_ECN`](#constants), [`RESET_STREAM`](#constants), [`STOP_SENDING`](#constants), [`CRYPTO`](#constants), [`NEW_TOKEN`](#constants), [`STREAM_BASE`](#constants), [`STREAM_MAX`](#constants), [`MAX_DATA`](#constants), [`MAX_STREAM_DATA`](#constants), [`MAX_STREAMS_BIDI`](#constants), [`MAX_STREAMS_UNI`](#constants), [`DATA_BLOCKED`](#constants), [`STREAM_DATA_BLOCKED`](#constants), [`STREAMS_BLOCKED_BIDI`](#constants), [`STREAMS_BLOCKED_UNI`](#constants), [`NEW_CONNECTION_ID`](#constants), [`RETIRE_CONNECTION_ID`](#constants), [`PATH_CHALLENGE`](#constants), [`PATH_RESPONSE`](#constants), [`CONNECTION_CLOSE_TRANSPORT`](#constants), [`CONNECTION_CLOSE_APPLICATION`](#constants), [`HANDSHAKE_DONE`](#constants), [`DATAGRAM`](#constants), [`DATAGRAM_LEN`](#constants), [`STATUS_DONE`](#constants), [`STATUS_MORE`](#constants), [`STATUS_ERROR`](#constants), [`ERROR_NONE`](#constants), [`ERROR_TRUNCATED`](#constants), [`ERROR_UNKNOWN_TYPE`](#constants), [`ERROR_ENCODING`](#constants), [`ERROR_LIMIT`](#constants), [`ERROR_ACK_RANGE`](#constants), [`ERROR_CONNECTION_ID`](#constants), [`ERROR_STREAM_LIMIT`](#constants), [`ERROR_OUTPUT`](#constants) | |
-
 ---
-
-## AckRange
-
-```mach
-pub rec AckRange {
-    gap:   u64;
-    range: u64;
-}
-```
-
-## Storage
-
-```mach
-pub rec Storage {
-    ack_ranges:   *AckRange;
-    ack_capacity: usize;
-}
-```
-
-## Frame
-
-```mach
-pub rec Frame {
-    kind:                  u64;
-    padding_count:         usize;
-    stream_id:             u64;
-    error_code:            u64;
-    final_size:            u64;
-    offset:                u64;
-    maximum:               u64;
-    sequence:              u64;
-    retire_prior_to:       u64;
-    frame_type:            u64;
-    data:                  quic.packet.packet.Span;
-    fin:                   bool;
-    bidirectional:         bool;
-    largest_acknowledged:  u64;
-    ack_delay:             u64;
-    first_ack_range:       u64;
-    ack_ranges:            *AckRange;
-    ack_range_count:       usize;
-    ect0:                  u64;
-    ect1:                  u64;
-    ecn_ce:                u64;
-    connection_id:         quic.packet.packet.ConnectionId;
-    stateless_reset_token: [16]u8;
-    path_data:             [8]u8;
-}
-```
-
-fields are interpreted by kind, keeping dispatch allocation-free
-
-### encoded_size
-
-```mach
-pub fun encoded_size(frame: *Frame, limits: Limits) EncodeResult
-```
-
-### encode
-
-```mach
-pub fun encode(b: *std.encoding.binary.Builder, frame: *Frame, limits: Limits) EncodeResult
-```
-
-encodes one complete frame as a builder transaction
-
-## Limits
-
-```mach
-pub rec Limits {
-    max_frame_size:   usize;
-    max_payload_size: usize;
-    max_ack_ranges:   usize;
-    max_token_size:   usize;
-    max_reason_size:  usize;
-}
-```
-
-### default_limits
-
-```mach
-pub fun default_limits() Limits
-```
-
-### decode
-
-```mach
-pub fun decode(d: *std.encoding.binary.Decoder, final: bool, limits: Limits, storage: Storage, out: *Frame) DecodeResult
-```
-
-decodes one frame and commits output, ack storage, and cursor together
-
-## DecodeResult
-
-```mach
-pub rec DecodeResult {
-    status:   u8;
-    error:    u8;
-    consumed: usize;
-    needed:   usize;
-}
-```
-
-## EncodeResult
-
-```mach
-pub rec EncodeResult {
-    ok:    bool;
-    error: u8;
-    count: usize;
-}
-```
-
-## Functions
-
-### is_stream
-
-```mach
-pub fun is_stream(kind: u64) bool
-```
-
-### ack_eliciting
-
-```mach
-pub fun ack_eliciting(kind: u64) bool
-```
 
 ## Constants
 
@@ -204,4 +67,132 @@ pub fun ack_eliciting(kind: u64) bool
 | `ERROR_CONNECTION_ID` | `u8` | `6` |  |
 | `ERROR_STREAM_LIMIT` | `u8` | `7` |  |
 | `ERROR_OUTPUT` | `u8` | `8` |  |
+
+## Types
+
+### AckRange
+
+```mach
+pub rec AckRange {
+    gap:   u64;
+    range: u64;
+}
+```
+
+### Storage
+
+```mach
+pub rec Storage {
+    ack_ranges:   *AckRange;
+    ack_capacity: usize;
+}
+```
+
+### Frame
+
+```mach
+pub rec Frame {
+    kind:                  u64;
+    padding_count:         usize;
+    stream_id:             u64;
+    error_code:            u64;
+    final_size:            u64;
+    offset:                u64;
+    maximum:               u64;
+    sequence:              u64;
+    retire_prior_to:       u64;
+    frame_type:            u64;
+    data:                  quic.packet.packet.Span;
+    fin:                   bool;
+    bidirectional:         bool;
+    largest_acknowledged:  u64;
+    ack_delay:             u64;
+    first_ack_range:       u64;
+    ack_ranges:            *AckRange;
+    ack_range_count:       usize;
+    ect0:                  u64;
+    ect1:                  u64;
+    ecn_ce:                u64;
+    connection_id:         quic.packet.packet.ConnectionId;
+    stateless_reset_token: [16]u8;
+    path_data:             [8]u8;
+}
+```
+
+fields are interpreted by kind, keeping dispatch allocation-free
+
+### Limits
+
+```mach
+pub rec Limits {
+    max_frame_size:   usize;
+    max_payload_size: usize;
+    max_ack_ranges:   usize;
+    max_token_size:   usize;
+    max_reason_size:  usize;
+}
+```
+
+### DecodeResult
+
+```mach
+pub rec DecodeResult {
+    status:   u8;
+    error:    u8;
+    consumed: usize;
+    needed:   usize;
+}
+```
+
+### EncodeResult
+
+```mach
+pub rec EncodeResult {
+    ok:    bool;
+    error: u8;
+    count: usize;
+}
+```
+
+## Functions
+
+### default_limits
+
+```mach
+pub fun default_limits() Limits
+```
+
+### is_stream
+
+```mach
+pub fun is_stream(kind: u64) bool
+```
+
+### ack_eliciting
+
+```mach
+pub fun ack_eliciting(kind: u64) bool
+```
+
+### decode
+
+```mach
+pub fun decode(d: *std.encoding.binary.Decoder, final: bool, limits: Limits, storage: Storage, out: *Frame) DecodeResult
+```
+
+decodes one frame and commits output, ack storage, and cursor together
+
+### encoded_size
+
+```mach
+pub fun encoded_size(frame: *Frame, limits: Limits) EncodeResult
+```
+
+### encode
+
+```mach
+pub fun encode(b: *std.encoding.binary.Builder, frame: *Frame, limits: Limits) EncodeResult
+```
+
+encodes one complete frame as a builder transaction
 

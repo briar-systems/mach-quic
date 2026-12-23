@@ -19,87 +19,74 @@ Uses types from [`quic.connection.ownership`](ownership.md), [`quic.packet.packe
 | [`ReplaySlot`](#replayslot) | `rec` | an entry leaves the expiry heap and the index once its token has expired, but a reservation's owner still holds it until commit or cancel |
 | [`Config`](#config) | `rec` | max_replay caps remembered nonces by count |
 | [`Manager`](#manager) | `rec` |  |
-| [`Snapshot`](#snapshot-1) | `rec` |  |
+| [`Snapshot`](#snapshot) | `rec` |  |
 | [`Reservation`](#reservation) | `rec` |  |
 | [`Claims`](#claims) | `rec` |  |
 | [`Result`](#result) | `rec` |  |
 
-| On `Status` | |
-| :--- | :--- |
-| [`STATUS_OK`](#status), [`STATUS_STALE`](#status), [`STATUS_BLOCKED`](#status), [`STATUS_ERROR`](#status) | |
-
-| On `Error` | |
-| :--- | :--- |
-| [`ERROR_NONE`](#error), [`ERROR_STATE`](#error), [`ERROR_CONFIG`](#error), [`ERROR_BUFFER`](#error), [`ERROR_FORMAT`](#error), [`ERROR_KEY`](#error), [`ERROR_AUTH`](#error), [`ERROR_EXPIRED`](#error), [`ERROR_ADDRESS`](#error), [`ERROR_REPLAY`](#error), [`ERROR_CAPACITY`](#error), [`ERROR_TOKEN`](#error), [`ERROR_TIME`](#error), [`ERROR_MEMORY`](#error) | |
-| [`ERROR_REPLAY_FULL`](#error) | the replay store is at its bound |
-
-| On `ReplayState` | |
-| :--- | :--- |
-| [`REPLAY_FREE`](#replaystate), [`REPLAY_RESERVED`](#replaystate), [`REPLAY_CONSUMED`](#replaystate) | |
-
-| On `Manager` | |
+| Functions | |
 | :--- | :--- |
 | [`ranges`](#ranges) | writes the manager and every directory it owns |
 | [`initialize`](#initialize) | replay storage draws on `backing` for the manager's whole life and is released to it by finish_close |
-| [`lease_listener`](#lease_listener), [`release_listener`](#release_listener), [`rotate`](#rotate), [`rotate_scoped`](#rotate_scoped), [`seal`](#seal), [`seal_scoped`](#seal_scoped), [`open`](#open), [`open_scoped`](#open_scoped), [`commit`](#commit), [`commit_scoped`](#commit_scoped), [`cancel`](#cancel), [`cancel_scoped`](#cancel_scoped), [`begin_close`](#begin_close), [`finish_close`](#finish_close), [`snapshot`](#snapshot) | |
-
-| Constants | |
-| :--- | :--- |
-| [`PURPOSE_RETRY`](#constants), [`PURPOSE_ADDRESS`](#constants), [`TOKEN_SIZE`](#constants), [`BODY_SIZE`](#constants), [`TAG_SIZE`](#constants), [`KEY_SIZE`](#constants) | |
-| [`RANGE_COUNT`](#constants) | how many ranges `ranges` writes |
+| [`lease_listener`](#lease_listener), [`release_listener`](#release_listener), [`rotate`](#rotate), [`rotate_scoped`](#rotate_scoped), [`seal`](#seal), [`seal_scoped`](#seal_scoped), [`open`](#open), [`open_scoped`](#open_scoped), [`commit`](#commit), [`commit_scoped`](#commit_scoped), [`cancel`](#cancel), [`cancel_scoped`](#cancel_scoped), [`begin_close`](#begin_close), [`finish_close`](#finish_close), [`snapshot`](#snapshot-1) | |
 
 ---
 
-## Status
+## Constants
+
+| Name | Type | Value | |
+| :--- | :--- | :--- | :--- |
+| `PURPOSE_RETRY` | `u8` | `1` |  |
+| `PURPOSE_ADDRESS` | `u8` | `2` |  |
+| `TOKEN_SIZE` | `usize` | `110` |  |
+| `BODY_SIZE` | `usize` | `94` |  |
+| `TAG_SIZE` | `usize` | `16` |  |
+| `KEY_SIZE` | `usize` | `32` |  |
+| `STATUS_OK` | `Status` | `1` |  |
+| `STATUS_STALE` | `Status` | `2` |  |
+| `STATUS_BLOCKED` | `Status` | `3` |  |
+| `STATUS_ERROR` | `Status` | `4` |  |
+| `ERROR_NONE` | `Error` | `0` |  |
+| `ERROR_STATE` | `Error` | `1` |  |
+| `ERROR_CONFIG` | `Error` | `2` |  |
+| `ERROR_BUFFER` | `Error` | `3` |  |
+| `ERROR_FORMAT` | `Error` | `4` |  |
+| `ERROR_KEY` | `Error` | `5` |  |
+| `ERROR_AUTH` | `Error` | `6` |  |
+| `ERROR_EXPIRED` | `Error` | `7` |  |
+| `ERROR_ADDRESS` | `Error` | `8` |  |
+| `ERROR_REPLAY` | `Error` | `9` |  |
+| `ERROR_CAPACITY` | `Error` | `10` |  |
+| `ERROR_TOKEN` | `Error` | `11` |  |
+| `ERROR_TIME` | `Error` | `12` |  |
+| `ERROR_MEMORY` | `Error` | `13` |  |
+| `ERROR_REPLAY_FULL` | `Error` | `14` | the replay store is at its bound |
+| `REPLAY_FREE` | `ReplayState` | `0` |  |
+| `REPLAY_RESERVED` | `ReplayState` | `1` |  |
+| `REPLAY_CONSUMED` | `ReplayState` | `2` |  |
+| `RANGE_COUNT` | `usize` | `4` | how many ranges `ranges` writes |
+
+## Types
+
+### Status
 
 ```mach
 pub def Status: u8
 ```
 
-| Name | Value | |
-| :--- | :--- | :--- |
-| `STATUS_OK` | `1` |  |
-| `STATUS_STALE` | `2` |  |
-| `STATUS_BLOCKED` | `3` |  |
-| `STATUS_ERROR` | `4` |  |
-
-## Error
+### Error
 
 ```mach
 pub def Error: u8
 ```
 
-| Name | Value | |
-| :--- | :--- | :--- |
-| `ERROR_NONE` | `0` |  |
-| `ERROR_STATE` | `1` |  |
-| `ERROR_CONFIG` | `2` |  |
-| `ERROR_BUFFER` | `3` |  |
-| `ERROR_FORMAT` | `4` |  |
-| `ERROR_KEY` | `5` |  |
-| `ERROR_AUTH` | `6` |  |
-| `ERROR_EXPIRED` | `7` |  |
-| `ERROR_ADDRESS` | `8` |  |
-| `ERROR_REPLAY` | `9` |  |
-| `ERROR_CAPACITY` | `10` |  |
-| `ERROR_TOKEN` | `11` |  |
-| `ERROR_TIME` | `12` |  |
-| `ERROR_MEMORY` | `13` |  |
-| `ERROR_REPLAY_FULL` | `14` | the replay store is at its bound |
-
-## ReplayState
+### ReplayState
 
 ```mach
 pub def ReplayState: u8
 ```
 
-| Name | Value | |
-| :--- | :--- | :--- |
-| `REPLAY_FREE` | `0` |  |
-| `REPLAY_RESERVED` | `1` |  |
-| `REPLAY_CONSUMED` | `2` |  |
-
-## ReplaySlot
+### ReplaySlot
 
 ```mach
 pub rec ReplaySlot {
@@ -116,7 +103,7 @@ pub rec ReplaySlot {
 an entry leaves the expiry heap and the index once its token has expired,
 but a reservation's owner still holds it until commit or cancel
 
-## Config
+### Config
 
 ```mach
 pub rec Config {
@@ -130,7 +117,7 @@ pub rec Config {
 max_replay caps remembered nonces by count. it is required: a peer that can
 present many valid tokens must not be able to grow the store without limit
 
-## Manager
+### Manager
 
 ```mach
 pub rec Manager {
@@ -152,6 +139,58 @@ pub rec Manager {
     closing:             bool;
 }
 ```
+
+### Snapshot
+
+```mach
+pub rec Snapshot {
+    remembered:  usize;
+    reserved:    usize;
+    bytes:       usize;
+    replay_full: u64;
+    initialized: bool;
+    closing:     bool;
+}
+```
+
+### Reservation
+
+```mach
+pub rec Reservation {
+    source:         u64;
+    index:          usize;
+    generation:     u64;
+    nonce:          u64;
+    key_generation: u64;
+}
+```
+
+### Claims
+
+```mach
+pub rec Claims {
+    purpose:              u8;
+    issued_at_ns:         u64;
+    nonce:                u64;
+    peer:                 std.net.ip.Endpoint;
+    original_destination: quic.packet.packet.ConnectionId;
+    retry_source:         quic.packet.packet.ConnectionId;
+    reservation:          Reservation;
+}
+```
+
+### Result
+
+```mach
+pub rec Result {
+    status: Status;
+    error:  Error;
+    count:  usize;
+    claims: Claims;
+}
+```
+
+## Functions
 
 ### ranges
 
@@ -273,66 +312,4 @@ pub fun finish_close(manager: *Manager) bool
 ```mach
 pub fun snapshot(manager: *Manager) Snapshot
 ```
-
-## Snapshot
-
-```mach
-pub rec Snapshot {
-    remembered:  usize;
-    reserved:    usize;
-    bytes:       usize;
-    replay_full: u64;
-    initialized: bool;
-    closing:     bool;
-}
-```
-
-## Reservation
-
-```mach
-pub rec Reservation {
-    source:         u64;
-    index:          usize;
-    generation:     u64;
-    nonce:          u64;
-    key_generation: u64;
-}
-```
-
-## Claims
-
-```mach
-pub rec Claims {
-    purpose:              u8;
-    issued_at_ns:         u64;
-    nonce:                u64;
-    peer:                 std.net.ip.Endpoint;
-    original_destination: quic.packet.packet.ConnectionId;
-    retry_source:         quic.packet.packet.ConnectionId;
-    reservation:          Reservation;
-}
-```
-
-## Result
-
-```mach
-pub rec Result {
-    status: Status;
-    error:  Error;
-    count:  usize;
-    claims: Claims;
-}
-```
-
-## Constants
-
-| Name | Type | Value | |
-| :--- | :--- | :--- | :--- |
-| `PURPOSE_RETRY` | `u8` | `1` |  |
-| `PURPOSE_ADDRESS` | `u8` | `2` |  |
-| `TOKEN_SIZE` | `usize` | `110` |  |
-| `BODY_SIZE` | `usize` | `94` |  |
-| `TAG_SIZE` | `usize` | `16` |  |
-| `KEY_SIZE` | `usize` | `32` |  |
-| `RANGE_COUNT` | `usize` | `4` | how many ranges `ranges` writes |
 

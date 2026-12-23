@@ -15,21 +15,31 @@ Uses types from [`quic.recovery.recovery`](../recovery/recovery.md).
 | [`Admission`](#admission) | `rec` |  |
 | [`OperationResult`](#operationresult) | `rec` |  |
 
-| On `Config` | |
+| Functions | |
 | :--- | :--- |
-| [`default_config`](#default_config), [`init`](#init) | |
-
-| On `State` | |
-| :--- | :--- |
-| [`reset`](#reset), [`set_limited`](#set_limited), [`allowance`](#allowance), [`admit`](#admit), [`on_recovery`](#on_recovery), [`set_max_datagram_size`](#set_max_datagram_size) | |
-
-| Constants | |
-| :--- | :--- |
-| [`ALGORITHM_NEW_RENO`](#constants), [`ALGORITHM_CUBIC`](#constants), [`MODE_SLOW_START`](#constants), [`MODE_RECOVERY`](#constants), [`MODE_AVOIDANCE`](#constants), [`ERROR_NONE`](#constants), [`ERROR_STATE`](#constants), [`ERROR_CONFIG`](#constants), [`ERROR_TIME`](#constants), [`ERROR_EVENTS`](#constants), [`ERROR_OVERFLOW`](#constants) | |
+| [`default_config`](#default_config), [`init`](#init), [`reset`](#reset), [`set_limited`](#set_limited), [`allowance`](#allowance), [`admit`](#admit), [`on_recovery`](#on_recovery), [`set_max_datagram_size`](#set_max_datagram_size) | |
 
 ---
 
-## Config
+## Constants
+
+| Name | Type | Value | |
+| :--- | :--- | :--- | :--- |
+| `ALGORITHM_NEW_RENO` | `u8` | `1` |  |
+| `ALGORITHM_CUBIC` | `u8` | `2` |  |
+| `MODE_SLOW_START` | `u8` | `1` |  |
+| `MODE_RECOVERY` | `u8` | `2` |  |
+| `MODE_AVOIDANCE` | `u8` | `3` |  |
+| `ERROR_NONE` | `u8` | `0` |  |
+| `ERROR_STATE` | `u8` | `1` |  |
+| `ERROR_CONFIG` | `u8` | `2` |  |
+| `ERROR_TIME` | `u8` | `3` |  |
+| `ERROR_EVENTS` | `u8` | `4` |  |
+| `ERROR_OVERFLOW` | `u8` | `5` |  |
+
+## Types
+
+### Config
 
 ```mach
 pub rec Config {
@@ -42,19 +52,7 @@ pub rec Config {
 }
 ```
 
-### default_config
-
-```mach
-pub fun default_config(algorithm: u8, max_datagram_size: u64) Config
-```
-
-### init
-
-```mach
-pub fun init(config: Config, now_ns: u64) State
-```
-
-## State
+### State
 
 ```mach
 pub rec State {
@@ -82,6 +80,76 @@ pub rec State {
     flow_control_limited:      bool;
     limited_active:            bool;
 }
+```
+
+### Signals
+
+```mach
+pub rec Signals {
+    events:                 *quic.recovery.recovery.Event;
+    event_count:            usize;
+    bytes_in_flight_before: u64;
+    now_ns:                 u64;
+    smoothed_rtt_ns:        u64;
+    ecn_congestion:         bool;
+    ecn_sent_at_ns:         u64;
+    persistent_congestion:  bool;
+    growth_permitted:       bool;
+    retry:                  bool;
+}
+```
+
+### UpdateResult
+
+```mach
+pub rec UpdateResult {
+    ok:                 bool;
+    error:              u8;
+    acknowledged_bytes: u64;
+    lost_bytes:         u64;
+    discarded_bytes:    u64;
+    congestion_window:  u64;
+    mode:               u8;
+    reduced:            bool;
+    reset:              bool;
+}
+```
+
+### Admission
+
+```mach
+pub rec Admission {
+    ok:                     bool;
+    error:                  u8;
+    permitted:              bool;
+    congestion_blocked:     bool;
+    flow_control_blocked:   bool;
+    congestion_allowance:   u64;
+    flow_control_allowance: u64;
+}
+```
+
+### OperationResult
+
+```mach
+pub rec OperationResult {
+    ok:    bool;
+    error: u8;
+}
+```
+
+## Functions
+
+### default_config
+
+```mach
+pub fun default_config(algorithm: u8, max_datagram_size: u64) Config
+```
+
+### init
+
+```mach
+pub fun init(config: Config, now_ns: u64) State
 ```
 
 ### reset
@@ -120,76 +188,4 @@ pub fun on_recovery(state: *State, signals: Signals) UpdateResult
 ```mach
 pub fun set_max_datagram_size(state: *State, max_datagram_size: u64, now_ns: u64) OperationResult
 ```
-
-## Signals
-
-```mach
-pub rec Signals {
-    events:                 *quic.recovery.recovery.Event;
-    event_count:            usize;
-    bytes_in_flight_before: u64;
-    now_ns:                 u64;
-    smoothed_rtt_ns:        u64;
-    ecn_congestion:         bool;
-    ecn_sent_at_ns:         u64;
-    persistent_congestion:  bool;
-    growth_permitted:       bool;
-    retry:                  bool;
-}
-```
-
-## UpdateResult
-
-```mach
-pub rec UpdateResult {
-    ok:                 bool;
-    error:              u8;
-    acknowledged_bytes: u64;
-    lost_bytes:         u64;
-    discarded_bytes:    u64;
-    congestion_window:  u64;
-    mode:               u8;
-    reduced:            bool;
-    reset:              bool;
-}
-```
-
-## Admission
-
-```mach
-pub rec Admission {
-    ok:                     bool;
-    error:                  u8;
-    permitted:              bool;
-    congestion_blocked:     bool;
-    flow_control_blocked:   bool;
-    congestion_allowance:   u64;
-    flow_control_allowance: u64;
-}
-```
-
-## OperationResult
-
-```mach
-pub rec OperationResult {
-    ok:    bool;
-    error: u8;
-}
-```
-
-## Constants
-
-| Name | Type | Value | |
-| :--- | :--- | :--- | :--- |
-| `ALGORITHM_NEW_RENO` | `u8` | `1` |  |
-| `ALGORITHM_CUBIC` | `u8` | `2` |  |
-| `MODE_SLOW_START` | `u8` | `1` |  |
-| `MODE_RECOVERY` | `u8` | `2` |  |
-| `MODE_AVOIDANCE` | `u8` | `3` |  |
-| `ERROR_NONE` | `u8` | `0` |  |
-| `ERROR_STATE` | `u8` | `1` |  |
-| `ERROR_CONFIG` | `u8` | `2` |  |
-| `ERROR_TIME` | `u8` | `3` |  |
-| `ERROR_EVENTS` | `u8` | `4` |  |
-| `ERROR_OVERFLOW` | `u8` | `5` |  |
 

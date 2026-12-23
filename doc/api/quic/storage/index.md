@@ -18,7 +18,7 @@ Uses types from [`quic.connection.ownership`](../connection/ownership.md), [`qui
 | [`Entry`](#entry) | `rec` |  |
 | [`Index`](#index) | `rec` |  |
 
-| On `Index` | |
+| Functions | |
 | :--- | :--- |
 | [`empty`](#empty) | |
 | [`sound`](#sound) | the capacity is a power of two above twice the count, so every probe ends |
@@ -30,7 +30,9 @@ Uses types from [`quic.connection.ownership`](../connection/ownership.md), [`qui
 
 ---
 
-## Entry
+## Types
+
+### Entry
 
 ```mach
 pub rec Entry {
@@ -39,7 +41,7 @@ pub rec Entry {
 }
 ```
 
-## Index
+### Index
 
 ```mach
 pub rec Index {
@@ -48,6 +50,8 @@ pub rec Index {
     count:    usize;
 }
 ```
+
+## Functions
 
 ### empty
 

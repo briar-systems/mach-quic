@@ -15,25 +15,40 @@ Uses types from [`quic.frame.frame`](../frame/frame.md).
 | [`ReceiveResult`](#receiveresult) | `rec` |  |
 | [`BuildResult`](#buildresult) | `rec` |  |
 
-| On `SpaceStorage` | |
+| Functions | |
 | :--- | :--- |
 | [`init`](#init) | |
-
-| On `Tracker` | |
-| :--- | :--- |
 | [`classify`](#classify) | what on_packet would decide for this number, without recording it |
 | [`on_packet`](#on_packet), [`ack_due`](#ack_due), [`build`](#build) | |
 | [`frame_size`](#frame_size) | the bytes the frame build would write with the same arguments, or 0 where build refuses |
 | [`on_ack_sent`](#on_ack_sent), [`on_ack_packet_acked`](#on_ack_packet_acked), [`discard_space`](#discard_space) | |
 | [`detach_space`](#detach_space) | drops a discarded space's range storage so its holder can release it |
 
-| Constants | |
-| :--- | :--- |
-| [`RECEIVE_NEW`](#constants), [`RECEIVE_DUPLICATE`](#constants), [`RECEIVE_DROPPED`](#constants), [`RECEIVE_DISCARDED`](#constants), [`RECEIVE_ERROR`](#constants), [`ERROR_NONE`](#constants), [`ERROR_SPACE`](#constants), [`ERROR_NUMBER`](#constants), [`ERROR_STORAGE`](#constants), [`ERROR_OUTPUT`](#constants), [`ERROR_ECN`](#constants), [`ECN_NOT_ECT`](#constants), [`ECN_ECT0`](#constants), [`ECN_ECT1`](#constants), [`ECN_CE`](#constants) | |
-
 ---
 
-## Range
+## Constants
+
+| Name | Type | Value | |
+| :--- | :--- | :--- | :--- |
+| `RECEIVE_NEW` | `u8` | `1` |  |
+| `RECEIVE_DUPLICATE` | `u8` | `2` |  |
+| `RECEIVE_DROPPED` | `u8` | `3` |  |
+| `RECEIVE_DISCARDED` | `u8` | `4` |  |
+| `RECEIVE_ERROR` | `u8` | `5` |  |
+| `ERROR_NONE` | `u8` | `0` |  |
+| `ERROR_SPACE` | `u8` | `1` |  |
+| `ERROR_NUMBER` | `u8` | `2` |  |
+| `ERROR_STORAGE` | `u8` | `3` |  |
+| `ERROR_OUTPUT` | `u8` | `4` |  |
+| `ERROR_ECN` | `u8` | `5` |  |
+| `ECN_NOT_ECT` | `u8` | `0` |  |
+| `ECN_ECT0` | `u8` | `1` |  |
+| `ECN_ECT1` | `u8` | `2` |  |
+| `ECN_CE` | `u8` | `3` |  |
+
+## Types
+
+### Range
 
 ```mach
 pub rec Range {
@@ -42,7 +57,7 @@ pub rec Range {
 }
 ```
 
-## SpaceStorage
+### SpaceStorage
 
 ```mach
 pub rec SpaceStorage {
@@ -51,13 +66,7 @@ pub rec SpaceStorage {
 }
 ```
 
-### init
-
-```mach
-pub fun init(initial: SpaceStorage, handshake: SpaceStorage, application: SpaceStorage, max_ack_delay_ns: u64, ack_delay_exponent: u8) Tracker
-```
-
-## Space
+### Space
 
 ```mach
 pub rec Space {
@@ -85,7 +94,7 @@ pub rec Space {
 }
 ```
 
-## Tracker
+### Tracker
 
 ```mach
 pub rec Tracker {
@@ -94,6 +103,36 @@ pub rec Tracker {
     ack_delay_exponent: u8;
     valid:              bool;
 }
+```
+
+### ReceiveResult
+
+```mach
+pub rec ReceiveResult {
+    status:  u8;
+    error:   u8;
+    ack_now: bool;
+}
+```
+
+### BuildResult
+
+```mach
+pub rec BuildResult {
+    ok:                   bool;
+    error:                u8;
+    range_count:          usize;
+    generation:           u64;
+    largest_acknowledged: u64;
+}
+```
+
+## Functions
+
+### init
+
+```mach
+pub fun init(initial: SpaceStorage, handshake: SpaceStorage, application: SpaceStorage, max_ack_delay_ns: u64, ack_delay_exponent: u8) Tracker
 ```
 
 ### classify
@@ -158,46 +197,4 @@ pub fun detach_space(tracker: *Tracker, pn_space: u8) bool
 
 drops a discarded space's range storage so its holder can release it. the
 space is never read again
-
-## ReceiveResult
-
-```mach
-pub rec ReceiveResult {
-    status:  u8;
-    error:   u8;
-    ack_now: bool;
-}
-```
-
-## BuildResult
-
-```mach
-pub rec BuildResult {
-    ok:                   bool;
-    error:                u8;
-    range_count:          usize;
-    generation:           u64;
-    largest_acknowledged: u64;
-}
-```
-
-## Constants
-
-| Name | Type | Value | |
-| :--- | :--- | :--- | :--- |
-| `RECEIVE_NEW` | `u8` | `1` |  |
-| `RECEIVE_DUPLICATE` | `u8` | `2` |  |
-| `RECEIVE_DROPPED` | `u8` | `3` |  |
-| `RECEIVE_DISCARDED` | `u8` | `4` |  |
-| `RECEIVE_ERROR` | `u8` | `5` |  |
-| `ERROR_NONE` | `u8` | `0` |  |
-| `ERROR_SPACE` | `u8` | `1` |  |
-| `ERROR_NUMBER` | `u8` | `2` |  |
-| `ERROR_STORAGE` | `u8` | `3` |  |
-| `ERROR_OUTPUT` | `u8` | `4` |  |
-| `ERROR_ECN` | `u8` | `5` |  |
-| `ECN_NOT_ECT` | `u8` | `0` |  |
-| `ECN_ECT0` | `u8` | `1` |  |
-| `ECN_ECT1` | `u8` | `2` |  |
-| `ECN_CE` | `u8` | `3` |  |
 

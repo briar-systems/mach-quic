@@ -16,7 +16,7 @@ Uses types from [`quic.connection.ownership`](../connection/ownership.md).
 | [`Cell`](#cell) | `rec` |  |
 | [`Slots`](#slots) | `rec` |  |
 
-| On `Slots` | |
+| Functions | |
 | :--- | :--- |
 | [`empty`](#empty) | |
 | [`sound`](#sound) | the counters agree with each other, so no walk can run past the directory |
@@ -26,13 +26,17 @@ Uses types from [`quic.connection.ownership`](../connection/ownership.md).
 | [`at`](#at), [`bytes`](#bytes), [`range`](#range) | |
 | [`destroy`](#destroy) | releases the directory |
 
-| Constants | |
-| :--- | :--- |
-| [`NONE`](#constants) | an index no directory can reach, whatever its capacity |
-
 ---
 
-## Cell
+## Constants
+
+| Name | Type | Value | |
+| :--- | :--- | :--- | :--- |
+| `NONE` | `usize` | `0xffffffffffffffff` | an index no directory can reach, whatever its capacity |
+
+## Types
+
+### Cell
 
 ```mach
 pub rec Cell[T] {
@@ -41,7 +45,7 @@ pub rec Cell[T] {
 }
 ```
 
-## Slots
+### Slots
 
 ```mach
 pub rec Slots[T] {
@@ -51,6 +55,8 @@ pub rec Slots[T] {
     free_head: usize;
 }
 ```
+
+## Functions
 
 ### empty
 
@@ -117,10 +123,4 @@ pub fun destroy[T](slots: *Slots[T], backing: *std.allocator.Allocator) bool
 ```
 
 releases the directory. a refusal keeps it, so the caller can try again
-
-## Constants
-
-| Name | Type | Value | |
-| :--- | :--- | :--- | :--- |
-| `NONE` | `usize` | `0xffffffffffffffff` | an index no directory can reach, whatever its capacity |
 

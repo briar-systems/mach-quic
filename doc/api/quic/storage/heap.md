@@ -16,7 +16,7 @@ Uses types from [`quic.connection.ownership`](../connection/ownership.md), [`qui
 | [`Node`](#node) | `rec` |  |
 | [`Heap`](#heap) | `rec` |  |
 
-| On `Heap` | |
+| Functions | |
 | :--- | :--- |
 | [`empty`](#empty), [`sound`](#sound) | |
 | [`reserve`](#reserve) | makes room for `count` nodes in total |
@@ -26,7 +26,9 @@ Uses types from [`quic.connection.ownership`](../connection/ownership.md), [`qui
 
 ---
 
-## Node
+## Types
+
+### Node
 
 ```mach
 pub rec Node {
@@ -35,7 +37,7 @@ pub rec Node {
 }
 ```
 
-## Heap
+### Heap
 
 ```mach
 pub rec Heap {
@@ -44,6 +46,8 @@ pub rec Heap {
     count:    usize;
 }
 ```
+
+## Functions
 
 ### empty
 

@@ -39,31 +39,9 @@ Uses types from [`quic.connection.ownership`](ownership.md), [`quic.crypto.prote
 | [`AttemptToken`](#attempttoken) | `rec` |  |
 | [`Prepared`](#prepared) | `rec` |  |
 | [`Result`](#result) | `rec` |  |
-| [`Snapshot`](#snapshot-1) | `rec` |  |
+| [`Snapshot`](#snapshot) | `rec` |  |
 
-| On `Role` | |
-| :--- | :--- |
-| [`CLIENT`](#role), [`SERVER`](#role) | |
-
-| On `Level` | |
-| :--- | :--- |
-| [`INITIAL`](#level), [`EARLY`](#level), [`HANDSHAKE`](#level), [`APPLICATION`](#level) | |
-
-| On `Status` | |
-| :--- | :--- |
-| [`STATUS_OK`](#status), [`STATUS_MORE`](#status), [`STATUS_EMPTY`](#status), [`STATUS_STALE`](#status), [`STATUS_BLOCKED`](#status), [`STATUS_CLOSED`](#status), [`STATUS_ERROR`](#status) | |
-| [`STATUS_WAITING`](#status) | a provider refused for memory and consumed nothing |
-
-| On `Error` | |
-| :--- | :--- |
-| [`ERROR_NONE`](#error), [`ERROR_STATE`](#error), [`ERROR_CONFIG`](#error), [`ERROR_BUFFER`](#error), [`ERROR_LIMIT`](#error), [`ERROR_OFFSET`](#error), [`ERROR_CONFLICT`](#error), [`ERROR_PROVIDER`](#error), [`ERROR_EVENT`](#error), [`ERROR_TOKEN`](#error), [`ERROR_SECRET`](#error), [`ERROR_TRANSITION`](#error), [`ERROR_REJECTED`](#error), [`ERROR_OVERFLOW`](#error) | |
-| [`ERROR_STORAGE`](#error) | a crypto frame the adapter could not store, refused with nothing changed so its packet goes unacknowledged and the peer sends it again |
-
-| On `EventKind` | |
-| :--- | :--- |
-| [`EVENT_CRYPTO`](#eventkind), [`EVENT_TRAFFIC_SECRET`](#eventkind), [`EVENT_PEER_TRANSPORT_PARAMETERS`](#eventkind), [`EVENT_EARLY_DATA`](#eventkind), [`EVENT_AUTHENTICATION`](#eventkind), [`EVENT_HANDSHAKE_COMPLETE`](#eventkind), [`EVENT_ALERT`](#eventkind) | |
-
-| On `Adapter` | |
+| Functions | |
 | :--- | :--- |
 | [`initialize`](#initialize), [`lease_core`](#lease_core), [`release_core`](#release_core) | |
 | [`abandon_core`](#abandon_core) | initialization rollback is private ownership, so no event may have escaped |
@@ -76,109 +54,120 @@ Uses types from [`quic.connection.ownership`](ownership.md), [`quic.crypto.prote
 | [`settle`](#settle) | retires the handshake once it has nothing left to hand over, so only the established core and none of the handshake's memory remains |
 | [`settle_scoped`](#settle_scoped), [`close`](#close), [`destroy`](#destroy), [`start_scoped`](#start_scoped), [`receive_scoped`](#receive_scoped), [`next_event_scoped`](#next_event_scoped), [`complete_event_scoped`](#complete_event_scoped), [`prepare_scoped`](#prepare_scoped), [`prepare_probe_scoped`](#prepare_probe_scoped) | |
 | [`peek_scoped`](#peek_scoped) | what prepare_scoped, or prepare_probe_scoped when `probe`, would answer at `level`, with nothing changed |
-| [`cancel_prepared_scoped`](#cancel_prepared_scoped), [`publish_scoped`](#publish_scoped), [`on_terminal_scoped`](#on_terminal_scoped), [`on_retry_scoped`](#on_retry_scoped), [`on_version_negotiation_scoped`](#on_version_negotiation_scoped), [`discard_scoped`](#discard_scoped), [`poll_scoped`](#poll_scoped), [`close_scoped`](#close_scoped), [`destroy_scoped`](#destroy_scoped), [`snapshot`](#snapshot) | |
-
-| Constants | |
-| :--- | :--- |
-| [`RECEIVE_RANGE_CAP`](#constants) | intervals a level may hold out of order before a fragmenting frame is refused |
-| [`PROVIDER_TLS_ERROR_BASE`](#constants), [`PROVIDER_BINDING_CONFIG`](#constants), [`PROVIDER_BINDING_LEVEL`](#constants), [`PROVIDER_BINDING_OFFSET`](#constants), [`PROVIDER_BINDING_TIME`](#constants), [`PROVIDER_BINDING_DEADLINE`](#constants), [`PROVIDER_BINDING_STATE`](#constants), [`PROVIDER_BINDING_EVENT`](#constants), [`DIRECTION_SEND`](#constants), [`DIRECTION_RECEIVE`](#constants), [`EARLY_NOT_OFFERED`](#constants), [`EARLY_ACCEPTED`](#constants), [`EARLY_REJECTED`](#constants), [`AUTHENTICATED`](#constants), [`AUTHENTICATION_FAILED`](#constants), [`TERMINAL_ACKED`](#constants), [`TERMINAL_LOST`](#constants), [`RESTART_RETRY`](#constants), [`RESTART_VERSION_NEGOTIATION`](#constants), [`ATTEMPT_FREE`](#constants), [`ATTEMPT_PREPARED`](#constants), [`ATTEMPT_PUBLISHED`](#constants), [`PROVIDER_RANGE_CAPACITY`](#constants) | |
+| [`cancel_prepared_scoped`](#cancel_prepared_scoped), [`publish_scoped`](#publish_scoped), [`on_terminal_scoped`](#on_terminal_scoped), [`on_retry_scoped`](#on_retry_scoped), [`on_version_negotiation_scoped`](#on_version_negotiation_scoped), [`discard_scoped`](#discard_scoped), [`poll_scoped`](#poll_scoped), [`close_scoped`](#close_scoped), [`destroy_scoped`](#destroy_scoped), [`snapshot`](#snapshot-1) | |
 
 ---
 
-## Role
+## Constants
+
+| Name | Type | Value | |
+| :--- | :--- | :--- | :--- |
+| `CLIENT` | `Role` | `1` |  |
+| `SERVER` | `Role` | `2` |  |
+| `INITIAL` | `Level` | `1` |  |
+| `EARLY` | `Level` | `2` |  |
+| `HANDSHAKE` | `Level` | `3` |  |
+| `APPLICATION` | `Level` | `4` |  |
+| `STATUS_OK` | `Status` | `1` |  |
+| `STATUS_MORE` | `Status` | `2` |  |
+| `STATUS_EMPTY` | `Status` | `3` |  |
+| `STATUS_STALE` | `Status` | `4` |  |
+| `STATUS_BLOCKED` | `Status` | `5` |  |
+| `STATUS_CLOSED` | `Status` | `6` |  |
+| `STATUS_ERROR` | `Status` | `7` |  |
+| `STATUS_WAITING` | `Status` | `8` | a provider refused for memory and consumed nothing |
+| `ERROR_NONE` | `Error` | `0` |  |
+| `ERROR_STATE` | `Error` | `1` |  |
+| `ERROR_CONFIG` | `Error` | `2` |  |
+| `ERROR_BUFFER` | `Error` | `3` |  |
+| `ERROR_LIMIT` | `Error` | `4` |  |
+| `ERROR_OFFSET` | `Error` | `5` |  |
+| `ERROR_CONFLICT` | `Error` | `6` |  |
+| `ERROR_PROVIDER` | `Error` | `7` |  |
+| `ERROR_EVENT` | `Error` | `8` |  |
+| `ERROR_TOKEN` | `Error` | `9` |  |
+| `ERROR_SECRET` | `Error` | `10` |  |
+| `ERROR_TRANSITION` | `Error` | `11` |  |
+| `ERROR_REJECTED` | `Error` | `12` |  |
+| `ERROR_OVERFLOW` | `Error` | `13` |  |
+| `ERROR_STORAGE` | `Error` | `14` | a crypto frame the adapter could not store, refused with nothing changed so its packet goes unacknowledged and the peer sends it again |
+| `RECEIVE_RANGE_CAP` | `usize` | `32` | intervals a level may hold out of order before a fragmenting frame is refused |
+| `PROVIDER_TLS_ERROR_BASE` | `u64` | `0x10000` |  |
+| `PROVIDER_BINDING_CONFIG` | `u64` | `0x20001` |  |
+| `PROVIDER_BINDING_LEVEL` | `u64` | `0x20002` |  |
+| `PROVIDER_BINDING_OFFSET` | `u64` | `0x20003` |  |
+| `PROVIDER_BINDING_TIME` | `u64` | `0x20004` |  |
+| `PROVIDER_BINDING_DEADLINE` | `u64` | `0x20005` |  |
+| `PROVIDER_BINDING_STATE` | `u64` | `0x20006` |  |
+| `PROVIDER_BINDING_EVENT` | `u64` | `0x20007` |  |
+| `EVENT_CRYPTO` | `EventKind` | `1` |  |
+| `EVENT_TRAFFIC_SECRET` | `EventKind` | `2` |  |
+| `EVENT_PEER_TRANSPORT_PARAMETERS` | `EventKind` | `3` |  |
+| `EVENT_EARLY_DATA` | `EventKind` | `4` |  |
+| `EVENT_AUTHENTICATION` | `EventKind` | `5` |  |
+| `EVENT_HANDSHAKE_COMPLETE` | `EventKind` | `6` |  |
+| `EVENT_ALERT` | `EventKind` | `7` |  |
+| `DIRECTION_SEND` | `u8` | `1` |  |
+| `DIRECTION_RECEIVE` | `u8` | `2` |  |
+| `EARLY_NOT_OFFERED` | `u8` | `1` |  |
+| `EARLY_ACCEPTED` | `u8` | `2` |  |
+| `EARLY_REJECTED` | `u8` | `3` |  |
+| `AUTHENTICATED` | `u8` | `1` |  |
+| `AUTHENTICATION_FAILED` | `u8` | `2` |  |
+| `TERMINAL_ACKED` | `u8` | `1` |  |
+| `TERMINAL_LOST` | `u8` | `2` |  |
+| `RESTART_RETRY` | `u8` | `1` |  |
+| `RESTART_VERSION_NEGOTIATION` | `u8` | `2` |  |
+| `ATTEMPT_FREE` | `u8` | `0` |  |
+| `ATTEMPT_PREPARED` | `u8` | `1` |  |
+| `ATTEMPT_PUBLISHED` | `u8` | `2` |  |
+| `PROVIDER_RANGE_CAPACITY` | `usize` | `3` |  |
+
+## Types
+
+### Role
 
 ```mach
 pub def Role: u8
 ```
 
-| Name | Value | |
-| :--- | :--- | :--- |
-| `CLIENT` | `1` |  |
-| `SERVER` | `2` |  |
-
-## Level
+### Level
 
 ```mach
 pub def Level: u8
 ```
 
-| Name | Value | |
-| :--- | :--- | :--- |
-| `INITIAL` | `1` |  |
-| `EARLY` | `2` |  |
-| `HANDSHAKE` | `3` |  |
-| `APPLICATION` | `4` |  |
-
-## Status
+### Status
 
 ```mach
 pub def Status: u8
 ```
 
-| Name | Value | |
-| :--- | :--- | :--- |
-| `STATUS_OK` | `1` |  |
-| `STATUS_MORE` | `2` |  |
-| `STATUS_EMPTY` | `3` |  |
-| `STATUS_STALE` | `4` |  |
-| `STATUS_BLOCKED` | `5` |  |
-| `STATUS_CLOSED` | `6` |  |
-| `STATUS_ERROR` | `7` |  |
-| `STATUS_WAITING` | `8` | a provider refused for memory and consumed nothing |
-
-## Error
+### Error
 
 ```mach
 pub def Error: u8
 ```
 
-| Name | Value | |
-| :--- | :--- | :--- |
-| `ERROR_NONE` | `0` |  |
-| `ERROR_STATE` | `1` |  |
-| `ERROR_CONFIG` | `2` |  |
-| `ERROR_BUFFER` | `3` |  |
-| `ERROR_LIMIT` | `4` |  |
-| `ERROR_OFFSET` | `5` |  |
-| `ERROR_CONFLICT` | `6` |  |
-| `ERROR_PROVIDER` | `7` |  |
-| `ERROR_EVENT` | `8` |  |
-| `ERROR_TOKEN` | `9` |  |
-| `ERROR_SECRET` | `10` |  |
-| `ERROR_TRANSITION` | `11` |  |
-| `ERROR_REJECTED` | `12` |  |
-| `ERROR_OVERFLOW` | `13` |  |
-| `ERROR_STORAGE` | `14` | a crypto frame the adapter could not store, refused with nothing changed so its packet goes unacknowledged and the peer sends it again |
-
-## EventKind
+### EventKind
 
 ```mach
 pub def EventKind: u8
 ```
 
-| Name | Value | |
-| :--- | :--- | :--- |
-| `EVENT_CRYPTO` | `1` |  |
-| `EVENT_TRAFFIC_SECRET` | `2` |  |
-| `EVENT_PEER_TRANSPORT_PARAMETERS` | `3` |  |
-| `EVENT_EARLY_DATA` | `4` |  |
-| `EVENT_AUTHENTICATION` | `5` |  |
-| `EVENT_HANDSHAKE_COMPLETE` | `6` |  |
-| `EVENT_ALERT` | `7` |  |
-
-## View
+### View
 
 ```mach
 pub rec View       { data: *u8; length: usize; }
 ```
 
-## SecretView
+### SecretView
 
 ```mach
 pub rec SecretView { data: *^u8; length: usize; }
 ```
 
-## Start
+### Start
 
 ```mach
 pub rec Start {
@@ -192,7 +181,7 @@ pub rec Start {
 }
 ```
 
-## ProviderResult
+### ProviderResult
 
 ```mach
 pub rec ProviderResult {
@@ -201,7 +190,7 @@ pub rec ProviderResult {
 }
 ```
 
-## ProviderEvent
+### ProviderEvent
 
 ```mach
 pub rec ProviderEvent {
@@ -221,55 +210,55 @@ pub rec ProviderEvent {
 
 provider data and secrets remain borrowed until complete_event
 
-## StartFun
+### StartFun
 
 ```mach
 pub def StartFun:         fun(ptr, *^u8, *Start) ProviderResult
 ```
 
-## IngestFun
+### IngestFun
 
 ```mach
 pub def IngestFun:        fun(ptr, *^u8, Level, u64, *u8, usize, u64) ProviderResult
 ```
 
-## RestartFun
+### RestartFun
 
 ```mach
 pub def RestartFun:       fun(ptr, *^u8, u8, u32, u64) ProviderResult
 ```
 
-## PollFun
+### PollFun
 
 ```mach
 pub def PollFun:          fun(ptr, *^u8, u64) ProviderResult
 ```
 
-## NextEventFun
+### NextEventFun
 
 ```mach
 pub def NextEventFun:     fun(ptr, *^u8, *ProviderEvent) bool
 ```
 
-## CompleteEventFun
+### CompleteEventFun
 
 ```mach
 pub def CompleteEventFun: fun(ptr, *^u8, u64, bool) bool
 ```
 
-## CloseFun
+### CloseFun
 
 ```mach
 pub def CloseFun:         fun(ptr, *^u8, u64, u64) ProviderResult
 ```
 
-## DestroyFun
+### DestroyFun
 
 ```mach
 pub def DestroyFun:       fun(ptr, *^u8) bool
 ```
 
-## Protocol
+### Protocol
 
 ```mach
 pub rec Protocol {
@@ -289,7 +278,7 @@ pub rec Protocol {
 }
 ```
 
-## LevelState
+### LevelState
 
 ```mach
 pub rec LevelState {
@@ -308,7 +297,7 @@ receive_contiguous: bytes handed to the provider, whose chunks are released
 send_acked:         the acknowledged prefix, whose chunks are released
 discarded:          keys are gone, so the level stores nothing more
 
-## Attempt
+### Attempt
 
 ```mach
 pub rec Attempt {
@@ -321,7 +310,7 @@ pub rec Attempt {
 }
 ```
 
-## Storage
+### Storage
 
 ```mach
 pub rec Storage {
@@ -335,7 +324,7 @@ pub rec Storage {
 chunks:  where every level's crypto bytes come from
 account: whose budget they count against
 
-## Config
+### Config
 
 ```mach
 pub rec Config {
@@ -346,7 +335,7 @@ pub rec Config {
 }
 ```
 
-## Adapter
+### Adapter
 
 ```mach
 pub rec Adapter {
@@ -406,6 +395,91 @@ pub rec Adapter {
     owned_attempts: quic.connection.ownership.Range;
 }
 ```
+
+### EventToken
+
+```mach
+pub rec EventToken {
+    source:         u64;
+    generation:     u64;
+    provider_token: u64;
+}
+```
+
+### Event
+
+```mach
+pub rec Event {
+    status:         Status;
+    error:          Error;
+    provider_error: u64;
+    token:          EventToken;
+    kind:           EventKind;
+    level:          Level;
+    direction:      u8;
+    algorithm:      quic.crypto.protection.Algorithm;
+    generation:     u64;
+    data:           View;
+    secret:         SecretView;
+    disposition:    u8;
+    alert:          u64;
+}
+```
+
+### AttemptToken
+
+```mach
+pub rec AttemptToken {
+    source:     u64;
+    index:      usize;
+    generation: u64;
+}
+```
+
+### Prepared
+
+```mach
+pub rec Prepared {
+    status: Status;
+    error:  Error;
+    token:  AttemptToken;
+    level:  Level;
+    offset: u64;
+    data:   View;
+}
+```
+
+### Result
+
+```mach
+pub rec Result {
+    status:         Status;
+    error:          Error;
+    provider_error: u64;
+    consumed:       usize;
+}
+```
+
+### Snapshot
+
+```mach
+pub rec Snapshot {
+    role:                     Role;
+    version:                  u32;
+    event_active:             bool;
+    peer_parameters_received: bool;
+    early_data_received:      bool;
+    authentication_received:  bool;
+    handshake_complete:       bool;
+    terminal_alert:           u64;
+    initialized:              bool;
+    started:                  bool;
+    closing:                  bool;
+    destroyed:                bool;
+}
+```
+
+## Functions
 
 ### initialize
 
@@ -715,116 +789,4 @@ pub fun destroy_scoped(adapter: *Adapter, source: u64) bool
 ```mach
 pub fun snapshot(adapter: *Adapter) Snapshot
 ```
-
-## EventToken
-
-```mach
-pub rec EventToken {
-    source:         u64;
-    generation:     u64;
-    provider_token: u64;
-}
-```
-
-## Event
-
-```mach
-pub rec Event {
-    status:         Status;
-    error:          Error;
-    provider_error: u64;
-    token:          EventToken;
-    kind:           EventKind;
-    level:          Level;
-    direction:      u8;
-    algorithm:      quic.crypto.protection.Algorithm;
-    generation:     u64;
-    data:           View;
-    secret:         SecretView;
-    disposition:    u8;
-    alert:          u64;
-}
-```
-
-## AttemptToken
-
-```mach
-pub rec AttemptToken {
-    source:     u64;
-    index:      usize;
-    generation: u64;
-}
-```
-
-## Prepared
-
-```mach
-pub rec Prepared {
-    status: Status;
-    error:  Error;
-    token:  AttemptToken;
-    level:  Level;
-    offset: u64;
-    data:   View;
-}
-```
-
-## Result
-
-```mach
-pub rec Result {
-    status:         Status;
-    error:          Error;
-    provider_error: u64;
-    consumed:       usize;
-}
-```
-
-## Snapshot
-
-```mach
-pub rec Snapshot {
-    role:                     Role;
-    version:                  u32;
-    event_active:             bool;
-    peer_parameters_received: bool;
-    early_data_received:      bool;
-    authentication_received:  bool;
-    handshake_complete:       bool;
-    terminal_alert:           u64;
-    initialized:              bool;
-    started:                  bool;
-    closing:                  bool;
-    destroyed:                bool;
-}
-```
-
-## Constants
-
-| Name | Type | Value | |
-| :--- | :--- | :--- | :--- |
-| `RECEIVE_RANGE_CAP` | `usize` | `32` | intervals a level may hold out of order before a fragmenting frame is refused |
-| `PROVIDER_TLS_ERROR_BASE` | `u64` | `0x10000` |  |
-| `PROVIDER_BINDING_CONFIG` | `u64` | `0x20001` |  |
-| `PROVIDER_BINDING_LEVEL` | `u64` | `0x20002` |  |
-| `PROVIDER_BINDING_OFFSET` | `u64` | `0x20003` |  |
-| `PROVIDER_BINDING_TIME` | `u64` | `0x20004` |  |
-| `PROVIDER_BINDING_DEADLINE` | `u64` | `0x20005` |  |
-| `PROVIDER_BINDING_STATE` | `u64` | `0x20006` |  |
-| `PROVIDER_BINDING_EVENT` | `u64` | `0x20007` |  |
-| `DIRECTION_SEND` | `u8` | `1` |  |
-| `DIRECTION_RECEIVE` | `u8` | `2` |  |
-| `EARLY_NOT_OFFERED` | `u8` | `1` |  |
-| `EARLY_ACCEPTED` | `u8` | `2` |  |
-| `EARLY_REJECTED` | `u8` | `3` |  |
-| `AUTHENTICATED` | `u8` | `1` |  |
-| `AUTHENTICATION_FAILED` | `u8` | `2` |  |
-| `TERMINAL_ACKED` | `u8` | `1` |  |
-| `TERMINAL_LOST` | `u8` | `2` |  |
-| `RESTART_RETRY` | `u8` | `1` |  |
-| `RESTART_VERSION_NEGOTIATION` | `u8` | `2` |  |
-| `ATTEMPT_FREE` | `u8` | `0` |  |
-| `ATTEMPT_PREPARED` | `u8` | `1` |  |
-| `ATTEMPT_PUBLISHED` | `u8` | `2` |  |
-| `PROVIDER_RANGE_CAPACITY` | `usize` | `3` |  |
 

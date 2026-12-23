@@ -23,15 +23,13 @@ Uses types from [`quic.connection.ownership`](../connection/ownership.md), [`qui
 | [`ReceiveResult`](#receiveresult) | `rec` |  |
 | [`Prepared`](#prepared) | `rec` |  |
 | [`OperationResult`](#operationresult) | `rec` |  |
-| [`Snapshot`](#snapshot-1) | `rec` |  |
+| [`Snapshot`](#snapshot) | `rec` |  |
 
-| On `Storage` | |
+| Functions | |
 | :--- | :--- |
+| [`initiated_by_server`](#initiated_by_server), [`unidirectional`](#unidirectional) | |
 | [`lent_records`](#lent_records) | the caller-lent record array, empty when records come from the pool |
 | [`lent_attempts`](#lent_attempts) | the caller-lent attempt array, empty when attempts come from the pool |
-
-| On `Manager` | |
-| :--- | :--- |
 | [`initialize`](#initialize), [`lease_core`](#lease_core), [`release_core`](#release_core) | |
 | [`attempts_drained`](#attempts_drained) | whether no attempt is reserved or in flight |
 | [`handle_at`](#handle_at) | the handle of the live stream at `index`, with source 0 when there is none |
@@ -40,29 +38,62 @@ Uses types from [`quic.connection.ownership`](../connection/ownership.md), [`qui
 | [`storage_released`](#storage_released) | the pool gave chunks back, so every stream a refused chunk stopped may write |
 | [`open`](#open), [`accept`](#accept), [`update_max_data`](#update_max_data) | |
 | [`apply_peer_limits`](#apply_peer_limits) | binds the peer's authenticated initial transport limits exactly once |
-| [`update_max_stream_data`](#update_max_stream_data), [`receive_max_stream_data`](#receive_max_stream_data), [`update_max_streams`](#update_max_streams), [`write`](#write), [`finish`](#finish), [`cancel_send`](#cancel_send), [`cancel_receive`](#cancel_receive), [`prepare_control`](#prepare_control), [`prepare`](#prepare), [`cancel_prepared`](#cancel_prepared), [`publish`](#publish), [`on_terminal`](#on_terminal), [`receive_stream_data_blocked`](#receive_stream_data_blocked), [`receive_data_blocked`](#receive_data_blocked), [`receive_streams_blocked`](#receive_streams_blocked), [`receive_stream`](#receive_stream), [`receive_reset`](#receive_reset), [`acknowledge_reset`](#acknowledge_reset), [`receive_stop`](#receive_stop), [`read`](#read), [`credit`](#credit), [`snapshot`](#snapshot), [`release`](#release), [`begin_close`](#begin_close), [`finish_close`](#finish_close), [`apply_peer_limits_scoped`](#apply_peer_limits_scoped), [`update_max_data_scoped`](#update_max_data_scoped), [`receive_max_stream_data_scoped`](#receive_max_stream_data_scoped), [`update_max_streams_scoped`](#update_max_streams_scoped), [`prepare_control_scoped`](#prepare_control_scoped), [`prepare_scoped`](#prepare_scoped) | |
+| [`update_max_stream_data`](#update_max_stream_data), [`receive_max_stream_data`](#receive_max_stream_data), [`update_max_streams`](#update_max_streams), [`write`](#write), [`finish`](#finish), [`cancel_send`](#cancel_send), [`cancel_receive`](#cancel_receive), [`prepare_control`](#prepare_control), [`prepare`](#prepare), [`cancel_prepared`](#cancel_prepared), [`publish`](#publish), [`on_terminal`](#on_terminal), [`receive_stream_data_blocked`](#receive_stream_data_blocked), [`receive_data_blocked`](#receive_data_blocked), [`receive_streams_blocked`](#receive_streams_blocked), [`receive_stream`](#receive_stream), [`receive_reset`](#receive_reset), [`acknowledge_reset`](#acknowledge_reset), [`receive_stop`](#receive_stop), [`read`](#read), [`credit`](#credit), [`snapshot`](#snapshot-1), [`release`](#release), [`begin_close`](#begin_close), [`finish_close`](#finish_close), [`apply_peer_limits_scoped`](#apply_peer_limits_scoped), [`update_max_data_scoped`](#update_max_data_scoped), [`receive_max_stream_data_scoped`](#receive_max_stream_data_scoped), [`update_max_streams_scoped`](#update_max_streams_scoped), [`prepare_control_scoped`](#prepare_control_scoped), [`prepare_scoped`](#prepare_scoped) | |
 | [`peek_control_scoped`](#peek_control_scoped) | what prepare_control_scoped would answer, with no token and nothing changed |
 | [`peek_scoped`](#peek_scoped) | what prepare_scoped would answer on `value`, with no token and nothing changed |
 | [`attempts_held`](#attempts_held) | whether a prepare can claim an attempt without taking a chunk from the pool |
 | [`cancel_prepared_scoped`](#cancel_prepared_scoped), [`publish_scoped`](#publish_scoped), [`on_terminal_scoped`](#on_terminal_scoped), [`receive_stream_data_blocked_scoped`](#receive_stream_data_blocked_scoped), [`receive_data_blocked_scoped`](#receive_data_blocked_scoped), [`receive_streams_blocked_scoped`](#receive_streams_blocked_scoped), [`receive_stream_scoped`](#receive_stream_scoped), [`receive_reset_scoped`](#receive_reset_scoped), [`receive_stop_scoped`](#receive_stop_scoped), [`begin_close_scoped`](#begin_close_scoped), [`finish_close_scoped`](#finish_close_scoped) | |
 
-| Functions | |
-| :--- | :--- |
-| [`initiated_by_server`](#initiated_by_server), [`unidirectional`](#unidirectional) | |
-
-| Constants | |
-| :--- | :--- |
-| [`ROLE_CLIENT`](#constants), [`ROLE_SERVER`](#constants), [`DIRECTION_BIDIRECTIONAL`](#constants), [`DIRECTION_UNIDIRECTIONAL`](#constants), [`SEND_STREAM`](#constants), [`SEND_RESET`](#constants), [`SEND_STOP`](#constants), [`SEND_MAX_DATA`](#constants), [`SEND_MAX_STREAM_DATA`](#constants), [`SEND_MAX_STREAMS_BIDI`](#constants), [`SEND_MAX_STREAMS_UNI`](#constants), [`TERMINAL_ACKED`](#constants), [`TERMINAL_LOST`](#constants), [`STATUS_OK`](#constants), [`STATUS_EMPTY`](#constants), [`STATUS_BLOCKED`](#constants), [`STATUS_RESET`](#constants), [`STATUS_FINISHED`](#constants), [`STATUS_CANCELLED`](#constants), [`STATUS_STALE`](#constants), [`STATUS_ERROR`](#constants), [`ERROR_NONE`](#constants), [`ERROR_STATE`](#constants), [`ERROR_STREAM_LIMIT`](#constants), [`ERROR_CAPACITY`](#constants), [`ERROR_DIRECTION`](#constants), [`ERROR_FLOW_CONTROL`](#constants), [`ERROR_FINAL_SIZE`](#constants), [`ERROR_DATA_CONFLICT`](#constants), [`ERROR_TOKEN`](#constants), [`ERROR_OVERFLOW`](#constants), [`ERROR_CANCELLED`](#constants) | |
-| [`ERROR_STORAGE`](#constants) | a receive the connection cannot store right now: the caller refuses the packet unacknowledged and the peer retransmits it |
-| [`RECORDS_PER_BLOCK`](#constants) | records and attempts left unlent are taken from the pool a chunk at a time |
-| [`RECORDS_PACKED`](#constants) | the six h3 control streams an idle connection keeps open fit in one block |
-| [`RECORD_BLOCKS`](#constants), [`ATTEMPTS_PER_BLOCK`](#constants) | |
-| [`READY_READABLE`](#constants) | news an owner can act on for one stream |
-| [`READY_WRITABLE`](#constants), [`READY_RESET`](#constants) | |
-
 ---
 
-## Config
+## Constants
+
+| Name | Type | Value | |
+| :--- | :--- | :--- | :--- |
+| `ROLE_CLIENT` | `u8` | `1` |  |
+| `ROLE_SERVER` | `u8` | `2` |  |
+| `DIRECTION_BIDIRECTIONAL` | `u8` | `1` |  |
+| `DIRECTION_UNIDIRECTIONAL` | `u8` | `2` |  |
+| `SEND_STREAM` | `u8` | `1` |  |
+| `SEND_RESET` | `u8` | `2` |  |
+| `SEND_STOP` | `u8` | `3` |  |
+| `SEND_MAX_DATA` | `u8` | `4` |  |
+| `SEND_MAX_STREAM_DATA` | `u8` | `5` |  |
+| `SEND_MAX_STREAMS_BIDI` | `u8` | `6` |  |
+| `SEND_MAX_STREAMS_UNI` | `u8` | `7` |  |
+| `TERMINAL_ACKED` | `u8` | `1` |  |
+| `TERMINAL_LOST` | `u8` | `2` |  |
+| `STATUS_OK` | `u8` | `1` |  |
+| `STATUS_EMPTY` | `u8` | `2` |  |
+| `STATUS_BLOCKED` | `u8` | `3` |  |
+| `STATUS_RESET` | `u8` | `4` |  |
+| `STATUS_FINISHED` | `u8` | `5` |  |
+| `STATUS_CANCELLED` | `u8` | `6` |  |
+| `STATUS_STALE` | `u8` | `7` |  |
+| `STATUS_ERROR` | `u8` | `8` |  |
+| `ERROR_NONE` | `u8` | `0` |  |
+| `ERROR_STATE` | `u8` | `1` |  |
+| `ERROR_STREAM_LIMIT` | `u8` | `2` |  |
+| `ERROR_CAPACITY` | `u8` | `3` |  |
+| `ERROR_DIRECTION` | `u8` | `4` |  |
+| `ERROR_FLOW_CONTROL` | `u8` | `5` |  |
+| `ERROR_FINAL_SIZE` | `u8` | `6` |  |
+| `ERROR_DATA_CONFLICT` | `u8` | `7` |  |
+| `ERROR_TOKEN` | `u8` | `8` |  |
+| `ERROR_OVERFLOW` | `u8` | `9` |  |
+| `ERROR_CANCELLED` | `u8` | `10` |  |
+| `ERROR_STORAGE` | `u8` | `11` | a receive the connection cannot store right now: the caller refuses the packet unacknowledged and the peer retransmits it |
+| `RECORDS_PER_BLOCK` | `usize` | `supply.BYTES / $size_of(Stream)` | records and attempts left unlent are taken from the pool a chunk at a time |
+| `RECORDS_PACKED` | `usize` | `6` | the six h3 control streams an idle connection keeps open fit in one block |
+| `RECORD_BLOCKS` | `usize` | `8` |  |
+| `ATTEMPTS_PER_BLOCK` | `usize` | `supply.BYTES / $size_of(Attempt)` |  |
+| `READY_READABLE` | `u8` | `1` | news an owner can act on for one stream |
+| `READY_WRITABLE` | `u8` | `2` |  |
+| `READY_RESET` | `u8` | `4` |  |
+
+## Types
+
+### Config
 
 ```mach
 pub rec Config {
@@ -83,7 +114,7 @@ pub rec Config {
 }
 ```
 
-## Stream
+### Stream
 
 ```mach
 pub rec Stream {
@@ -147,7 +178,7 @@ pub rec Stream {
 laid out so RECORDS_PACKED records fit one chunk: flags share one run and
 nothing repeats a pointer its chunk already holds
 
-## Ready
+### Ready
 
 ```mach
 pub rec Ready {
@@ -159,7 +190,7 @@ pub rec Ready {
 }
 ```
 
-## Buffer
+### Buffer
 
 ```mach
 pub rec Buffer {
@@ -168,7 +199,7 @@ pub rec Buffer {
 }
 ```
 
-## Attempt
+### Attempt
 
 ```mach
 pub rec Attempt {
@@ -185,7 +216,7 @@ pub rec Attempt {
 }
 ```
 
-## Storage
+### Storage
 
 ```mach
 pub rec Storage {
@@ -205,23 +236,7 @@ chunks:            where every stream's bytes come from
 account:           whose budget they count against
 send_buffer_limit: bytes a stream may hold written and unacknowledged
 
-### lent_records
-
-```mach
-pub fun lent_records(storage: Storage) quic.connection.ownership.Range
-```
-
-the caller-lent record array, empty when records come from the pool
-
-### lent_attempts
-
-```mach
-pub fun lent_attempts(storage: Storage) quic.connection.ownership.Range
-```
-
-the caller-lent attempt array, empty when attempts come from the pool
-
-## Manager
+### Manager
 
 ```mach
 pub rec Manager {
@@ -275,6 +290,164 @@ pub rec Manager {
     owned: [2]quic.connection.ownership.Range;
 }
 ```
+
+### Handle
+
+```mach
+pub rec Handle {
+    source:     u64;
+    index:      usize;
+    generation: u64;
+    id:         u64;
+}
+```
+
+### AttemptToken
+
+```mach
+pub rec AttemptToken {
+    source:     u64;
+    index:      usize;
+    generation: u64;
+}
+```
+
+### CreateResult
+
+```mach
+pub rec CreateResult {
+    status:               u8;
+    error:                u8;
+    handle:               Handle;
+    stream_limit_blocked: bool;
+    storage_blocked:      bool;
+}
+```
+
+### WriteResult
+
+```mach
+pub rec WriteResult {
+    status:             u8;
+    error:              u8;
+    count:              usize;
+    connection_blocked: bool;
+    stream_blocked:     bool;
+    storage_blocked:    bool;
+}
+```
+
+### ReadResult
+
+```mach
+pub rec ReadResult {
+    status:                  u8;
+    error:                   u8;
+    count:                   usize;
+    final_size:              u64;
+    application_error:       u64;
+    receive_max_data:        u64;
+    receive_max_stream_data: u64;
+    receive_uncredited:      u64;
+    fin:                     bool;
+}
+```
+
+### ReceiveResult
+
+```mach
+pub rec ReceiveResult {
+    ok:                      bool;
+    error:                   u8;
+    handle:                  Handle;
+    new_streams:             usize;
+    connection_delta:        u64;
+    receive_max_stream_data: u64;
+    closed:                  bool;
+}
+```
+
+### Prepared
+
+```mach
+pub rec Prepared {
+    ok:                bool;
+    status:            u8;
+    error:             u8;
+    token:             AttemptToken;
+    handle:            Handle;
+    data:              quic.packet.packet.Span;
+    offset:            u64;
+    final_size:        u64;
+    application_error: u64;
+    maximum:           u64;
+    kind:              u8;
+    fin:               bool;
+}
+```
+
+### OperationResult
+
+```mach
+pub rec OperationResult {
+    status:                  u8;
+    error:                   u8;
+    receive_max_data:        u64;
+    receive_max_stream_data: u64;
+    peer_max_streams:        u64;
+}
+```
+
+### Snapshot
+
+```mach
+pub rec Snapshot {
+    ok:                 bool;
+    error:              u8;
+    id:                 u64;
+    send_offset:        u64;
+    receive_offset:     u64;
+    final_size:         u64;
+    send_error:         u64;
+    receive_error:      u64;
+    send_closed:        bool;
+    receive_closed:     bool;
+    send_cancelled:     bool;
+    receive_cancelled:  bool;
+    final_known:        bool;
+    receive_uncredited: u64;
+}
+```
+
+## Functions
+
+### initiated_by_server
+
+```mach
+pub fun initiated_by_server(id: u64) bool
+```
+
+### unidirectional
+
+```mach
+pub fun unidirectional(id: u64) bool
+```
+
+### lent_records
+
+```mach
+pub fun lent_records(storage: Storage) quic.connection.ownership.Range
+```
+
+the caller-lent record array, empty when records come from the pool
+
+### lent_attempts
+
+```mach
+pub fun lent_attempts(storage: Storage) quic.connection.ownership.Range
+```
+
+the caller-lent attempt array, empty when attempts come from the pool
 
 ### initialize
 
@@ -665,191 +838,4 @@ pub fun begin_close_scoped(manager: *Manager, source: u64) OperationResult
 ```mach
 pub fun finish_close_scoped(manager: *Manager, source: u64) OperationResult
 ```
-
-## Handle
-
-```mach
-pub rec Handle {
-    source:     u64;
-    index:      usize;
-    generation: u64;
-    id:         u64;
-}
-```
-
-## AttemptToken
-
-```mach
-pub rec AttemptToken {
-    source:     u64;
-    index:      usize;
-    generation: u64;
-}
-```
-
-## CreateResult
-
-```mach
-pub rec CreateResult {
-    status:               u8;
-    error:                u8;
-    handle:               Handle;
-    stream_limit_blocked: bool;
-    storage_blocked:      bool;
-}
-```
-
-## WriteResult
-
-```mach
-pub rec WriteResult {
-    status:             u8;
-    error:              u8;
-    count:              usize;
-    connection_blocked: bool;
-    stream_blocked:     bool;
-    storage_blocked:    bool;
-}
-```
-
-## ReadResult
-
-```mach
-pub rec ReadResult {
-    status:                  u8;
-    error:                   u8;
-    count:                   usize;
-    final_size:              u64;
-    application_error:       u64;
-    receive_max_data:        u64;
-    receive_max_stream_data: u64;
-    receive_uncredited:      u64;
-    fin:                     bool;
-}
-```
-
-## ReceiveResult
-
-```mach
-pub rec ReceiveResult {
-    ok:                      bool;
-    error:                   u8;
-    handle:                  Handle;
-    new_streams:             usize;
-    connection_delta:        u64;
-    receive_max_stream_data: u64;
-    closed:                  bool;
-}
-```
-
-## Prepared
-
-```mach
-pub rec Prepared {
-    ok:                bool;
-    status:            u8;
-    error:             u8;
-    token:             AttemptToken;
-    handle:            Handle;
-    data:              quic.packet.packet.Span;
-    offset:            u64;
-    final_size:        u64;
-    application_error: u64;
-    maximum:           u64;
-    kind:              u8;
-    fin:               bool;
-}
-```
-
-## OperationResult
-
-```mach
-pub rec OperationResult {
-    status:                  u8;
-    error:                   u8;
-    receive_max_data:        u64;
-    receive_max_stream_data: u64;
-    peer_max_streams:        u64;
-}
-```
-
-## Snapshot
-
-```mach
-pub rec Snapshot {
-    ok:                 bool;
-    error:              u8;
-    id:                 u64;
-    send_offset:        u64;
-    receive_offset:     u64;
-    final_size:         u64;
-    send_error:         u64;
-    receive_error:      u64;
-    send_closed:        bool;
-    receive_closed:     bool;
-    send_cancelled:     bool;
-    receive_cancelled:  bool;
-    final_known:        bool;
-    receive_uncredited: u64;
-}
-```
-
-## Functions
-
-### initiated_by_server
-
-```mach
-pub fun initiated_by_server(id: u64) bool
-```
-
-### unidirectional
-
-```mach
-pub fun unidirectional(id: u64) bool
-```
-
-## Constants
-
-| Name | Type | Value | |
-| :--- | :--- | :--- | :--- |
-| `ROLE_CLIENT` | `u8` | `1` |  |
-| `ROLE_SERVER` | `u8` | `2` |  |
-| `DIRECTION_BIDIRECTIONAL` | `u8` | `1` |  |
-| `DIRECTION_UNIDIRECTIONAL` | `u8` | `2` |  |
-| `SEND_STREAM` | `u8` | `1` |  |
-| `SEND_RESET` | `u8` | `2` |  |
-| `SEND_STOP` | `u8` | `3` |  |
-| `SEND_MAX_DATA` | `u8` | `4` |  |
-| `SEND_MAX_STREAM_DATA` | `u8` | `5` |  |
-| `SEND_MAX_STREAMS_BIDI` | `u8` | `6` |  |
-| `SEND_MAX_STREAMS_UNI` | `u8` | `7` |  |
-| `TERMINAL_ACKED` | `u8` | `1` |  |
-| `TERMINAL_LOST` | `u8` | `2` |  |
-| `STATUS_OK` | `u8` | `1` |  |
-| `STATUS_EMPTY` | `u8` | `2` |  |
-| `STATUS_BLOCKED` | `u8` | `3` |  |
-| `STATUS_RESET` | `u8` | `4` |  |
-| `STATUS_FINISHED` | `u8` | `5` |  |
-| `STATUS_CANCELLED` | `u8` | `6` |  |
-| `STATUS_STALE` | `u8` | `7` |  |
-| `STATUS_ERROR` | `u8` | `8` |  |
-| `ERROR_NONE` | `u8` | `0` |  |
-| `ERROR_STATE` | `u8` | `1` |  |
-| `ERROR_STREAM_LIMIT` | `u8` | `2` |  |
-| `ERROR_CAPACITY` | `u8` | `3` |  |
-| `ERROR_DIRECTION` | `u8` | `4` |  |
-| `ERROR_FLOW_CONTROL` | `u8` | `5` |  |
-| `ERROR_FINAL_SIZE` | `u8` | `6` |  |
-| `ERROR_DATA_CONFLICT` | `u8` | `7` |  |
-| `ERROR_TOKEN` | `u8` | `8` |  |
-| `ERROR_OVERFLOW` | `u8` | `9` |  |
-| `ERROR_CANCELLED` | `u8` | `10` |  |
-| `ERROR_STORAGE` | `u8` | `11` | a receive the connection cannot store right now: the caller refuses the packet unacknowledged and the peer retransmits it |
-| `RECORDS_PER_BLOCK` | `usize` | `supply.BYTES / $size_of(Stream)` | records and attempts left unlent are taken from the pool a chunk at a time |
-| `RECORDS_PACKED` | `usize` | `6` | the six h3 control streams an idle connection keeps open fit in one block |
-| `RECORD_BLOCKS` | `usize` | `8` |  |
-| `ATTEMPTS_PER_BLOCK` | `usize` | `supply.BYTES / $size_of(Attempt)` |  |
-| `READY_READABLE` | `u8` | `1` | news an owner can act on for one stream |
-| `READY_WRITABLE` | `u8` | `2` |  |
-| `READY_RESET` | `u8` | `4` |  |
 
