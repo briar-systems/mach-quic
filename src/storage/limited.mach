@@ -6,6 +6,8 @@
 
 use std.allocator;
 use std.allocator.testing;
+use io_error: std.io.error;
+use std.system.os;
 use std.types.bool.bool;
 use std.types.bool.false;
 use std.types.bool.true;
@@ -51,14 +53,17 @@ fun do_reallocate(ctx: ptr, p: ptr, old_size: usize, new_size: usize,
     ret opt[ptr].some{got.ok};
 }
 
-fun do_deallocate(ctx: ptr, p: ptr, size: usize, align: usize) i64 {
+fun do_deallocate(ctx: ptr, p: ptr, size: usize, align: usize) err[allocator.Error] {
     val state: *Limited = ctx::*Limited;
-    if (state.refuse_release) { ret -16; }
+    if (state.refuse_release) {
+        ret err[allocator.Error].err{allocator.Error.release{os.error(-16,
+            io_error.OP_RELEASE)}};
+    }
     val released: err[allocator.Error] = allocator.deallocate_raw(?state.inner.a, p,
         size, align);
-    if (sel released.err) { ret -22; }
+    if (sel released.err) { ret released; }
     state.live_bytes = state.live_bytes - size;
-    ret 0;
+    ret err[allocator.Error].ok{};
 }
 
 # the instance must not move after this, and must outlive what it hands out
@@ -74,6 +79,7 @@ pub fun make(state: *Limited, budget: usize) bool {
     state.a.fn_allocate   = do_allocate;
     state.a.fn_reallocate = do_reallocate;
     state.a.fn_deallocate = do_deallocate;
+    state.a.fn_zallocate  = nil;
     ret true;
 }
 

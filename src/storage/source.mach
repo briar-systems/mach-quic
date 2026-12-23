@@ -9,10 +9,12 @@
 
 use quic.storage.limited;
 
+use std.allocator;
 use std.memory.buffers;
 use std.types.bool.bool;
 use std.types.bool.false;
 use std.types.bool.true;
+use std.types.error.err;
 use std.types.size.usize;
 
 pub def Provider:       buffers.Source;
@@ -265,7 +267,9 @@ pub fun test_made(fixture: *TestPool) bool {
 # the next make
 #[testing]
 pub fun end_test(fixture: *TestPool) bool {
-    if (!test_made(fixture) || !buffers.dnit(?fixture.pool)) { ret false; }
+    if (!test_made(fixture)) { ret false; }
+    val ended: err[allocator.Error] = buffers.dnit(?fixture.pool);
+    if (sel ended.err) { ret false; }
     var none:      Provider;
     var no_secret: SecretProvider;
     fixture.provider = none;
@@ -294,7 +298,8 @@ test source__a_source_with_other_than_three_lanes_opens_no_account {
         open_connection(?wide.provider, ?account, 1, 4, 4, 4096, 0, nil, 0) || account.open) {
         ret 3;
     }
-    if (!buffers.dnit(?wide.pool)) { ret 4; }
+    val ended: err[allocator.Error] = buffers.dnit(?wide.pool);
+    if (sel ended.err) { ret 4; }
 
     var fixture: TestPool;
     if (!make_test(?fixture, 16)) { ret 5; }
