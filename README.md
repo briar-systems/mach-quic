@@ -601,9 +601,9 @@ handshake has handed everything over, the adapter moves tls's established
 core out of the engine and the engine holds no memory.
 
 Memory per connection is measured two ways, and tests pin the chunks it holds.
-The fixed records are `assembly.Storage` at 4,656 bytes and `Connection` at 16,976,
+The fixed records are `assembly.Storage` at 9,256 bytes and `Connection` at 12,744,
 which includes tls's established core and the expanded 1-RTT key contexts
-(1,992 bytes to send, 4,008 to receive). On a live connection that has gone
+(2,288 bytes to send, 4,784 to receive). On a live connection that has gone
 idle, an established connection with no streams holds no chunks at all, and
 tls holds nothing on its lane. The one exception is a connection whose 0-RTT
 keys were accepted, which keeps them and their secret chunk until teardown. With the six H3 control streams open and drained, it
@@ -860,7 +860,7 @@ true from that instant.
 
 ## Development
 
-quic requires mach 8. mach-std, mach-crypto, mach-tls and mach-pki are each
+quic requires mach 8.23.0 or later. mach-std, mach-crypto, mach-tls and mach-pki are each
 selected by a release range in `mach.toml` and pinned there by its `pin`.
 
 ```sh
