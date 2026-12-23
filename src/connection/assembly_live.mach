@@ -316,7 +316,7 @@ fun refused_start(clock: *u64, length: usize) i32 {
         transport.DRAINING) { ret 57; }
     # a draining client sends nothing more
     clock[0] = clock[0] + 1000;
-    val after: transport.Generated = checked_generate(?dialer, ?dialer_scope, ?wire[0], 1500, instants.instant(clock[0]), 0);
+    val after: transport.Generated = checked_generate(?dialer, ?dialer_scope, ?wire[0], 1500, instants.instant(clock[0]));
     if (after.status == transport.STATUS_OK) { ret 58; }
     if (!listener_api.begin_close(?front) || !listener_api.finish_close(?front) ||
         !admission.begin_close(?admission_manager) ||
@@ -392,7 +392,7 @@ fun unhog() bool {
 #[testing]
 fun starved_start(clock: *u64) i32 {
     clock[0] = clock[0] + 1000;
-    val waiting: transport.Generated = checked_generate(?dialer, ?dialer_scope, ?wire[0], 1500, instants.instant(clock[0]), 0);
+    val waiting: transport.Generated = checked_generate(?dialer, ?dialer_scope, ?wire[0], 1500, instants.instant(clock[0]));
     if (waiting.status == transport.STATUS_OK ||
         waiting.status == transport.STATUS_ERROR ||
         !core.snapshot(?dialer.storage.core).handshake_waiting ||
@@ -583,8 +583,6 @@ rec Public {
     account:           supply.Account;
     state:             transport.ConnectionState;
     last_now_ns:       u64;
-    pending_sends:     usize;
-    next_slot:         usize;
     closing:           bool;
     next_attempt:      usize;
     handshake_lease:   u64;
@@ -598,8 +596,6 @@ fun public_of(value: *assembly.Connection, output: *Public) {
     output.account           = value.account;
     output.state             = value.driver.state;
     output.last_now_ns       = value.driver.last_now_ns;
-    output.pending_sends     = value.driver.pending_sends;
-    output.next_slot         = value.driver.next_slot;
     output.closing           = value.driver.closing;
     output.next_attempt      = value.handshake.next_attempt;
     output.handshake_lease   = value.handshake.core_lease;
@@ -608,7 +604,7 @@ fun public_of(value: *assembly.Connection, output: *Public) {
 
 #[testing]
 fun checked_generate(value: *assembly.Connection, scope: *cancel.Scope, buffer: *u8,
-    capacity: usize, now: time.Instant, context: usize) transport.Generated {
+    capacity: usize, now: time.Instant) transport.Generated {
     val handshake_work: bool = core.handshake_pending(?value.storage.core);
     val refused:        bool = value.storage.core.send_refused;
     val cancelled:      bool = atomic.load(?value.driver.cancellation.pending) != 0;
@@ -627,7 +623,7 @@ fun checked_generate(value: *assembly.Connection, scope: *cancel.Scope, buffer: 
         ret touched;
     }
     var generated: transport.Generated = transport.generate[binding.Binding](?value.driver,
-        scope, buffer, capacity, now, context);
+        scope, buffer, capacity, now);
     val sent: bool = generated.status == transport.STATUS_OK;
     val edge: bool = handshake_work || cancelled || (value.storage.core.send_refused && !refused) ||
         capacity < value.storage.core.send_max_udp_payload;
@@ -638,7 +634,7 @@ fun checked_generate(value: *assembly.Connection, scope: *cancel.Scope, buffer: 
     ret generated;
 }
 
-# one generated datagram, completed on the sender and delivered to the peer,
+# one generated datagram, delivered to the peer,
 # exactly as an owner's scheduling loop would move it
 #[testing]
 fun carry(source: *assembly.Connection, sink: *assembly.Connection,
@@ -649,7 +645,7 @@ fun carry(source: *assembly.Connection, sink: *assembly.Connection,
         clock[0] = clock[0] + 1000;
         val generated: transport.Generated =
             checked_generate(source, source_scope,
-            ?wire[0], 1500, instants.instant(clock[0]), 0);
+            ?wire[0], 1500, instants.instant(clock[0]));
         if (generated.status == transport.STATUS_EMPTY ||
             generated.status == transport.STATUS_BLOCKED) { ret 0; }
         if (generated.status != transport.STATUS_OK) {
@@ -664,17 +660,6 @@ fun carry(source: *assembly.Connection, sink: *assembly.Connection,
         }
         watch();
         clock[0] = clock[0] + 1000;
-        val completed: transport.Completion =
-            transport.complete_send[binding.Binding](?source.driver,
-            generated.token, transport.SEND_SENT, generated.count,
-            instants.instant(clock[0]));
-        if (completed.status != transport.STATUS_OK) {
-            fault_step   = 3;
-            fault_status = completed.status::u64;
-            fault_error  = completed.error::u64;
-            ret 3;
-        }
-        watch();
         var input: transport.Datagram;
         input.local       = sink_local;
         input.peer        = sink_peer;
@@ -978,7 +963,7 @@ test assembly__production_h3_capacity_routing_and_close_share_one_binding {
         ?admission_manager, ?token_manager)) { ret 10; }
     var retry_bytes: [512]u8;
     clock = clock + 1000;
-    val first:   transport.Generated = checked_generate(?dialer, ?dialer_scope, ?wire[0], 1500, instants.instant(clock), 0);
+    val first:   transport.Generated = checked_generate(?dialer, ?dialer_scope, ?wire[0], 1500, instants.instant(clock));
     var request: listener_api.Request;
     request.peer   = dialer_endpoint();
     request.data   = ?wire[0];
@@ -994,10 +979,7 @@ test assembly__production_h3_capacity_routing_and_close_share_one_binding {
         ?request);
     clock = clock + 1000;
     if (first.status != transport.STATUS_OK || first.count < 1200 ||
-        challenged.action != listener_api.ACTION_RETRY ||
-        transport.complete_send[binding.Binding](?dialer.driver, first.token,
-        transport.SEND_SENT, first.count, instants.instant(clock)).status !=
-        transport.STATUS_OK) { ret 11; }
+        challenged.action != listener_api.ACTION_RETRY) { ret 11; }
     var retry_datagram: transport.Datagram;
     retry_datagram.local       = dialer_endpoint();
     retry_datagram.peer        = listener_endpoint();
@@ -1011,7 +993,7 @@ test assembly__production_h3_capacity_routing_and_close_share_one_binding {
     if (core.poll_handshake(?dialer.storage.core, ?dialer.secrets, clock).status ==
         transport.STATUS_ERROR) { ret 13; }
     clock = clock + 1000;
-    val second:         transport.Generated             = checked_generate(?dialer, ?dialer_scope, ?wire[0], 1500, instants.instant(clock), 0);
+    val second:         transport.Generated             = checked_generate(?dialer, ?dialer_scope, ?wire[0], 1500, instants.instant(clock));
     val routed_initial: listener_api.ClassifiedDatagram =
         listener_api.classify_datagram(?wire[0], second.count, 8);
     if (routed_initial.class != listener_api.DATAGRAM_INITIAL ||
@@ -1027,13 +1009,10 @@ test assembly__production_h3_capacity_routing_and_close_share_one_binding {
     if (second.status != transport.STATUS_OK) {
         ret (20 + second.status::i32);
     }
-    if (second.count < 1200)                                        { ret 13; }
-    if (reserved.action != listener_api.ACTION_ACCEPT)              { ret 16; }
-    if (accepted.action != listener_api.ACTION_ACCEPT)              { ret 17; }
-    if (!accepted.retry_source_present || !accepted.peer_validated) { ret 18; }
-    if (transport.complete_send[binding.Binding](?dialer.driver, second.token,
-        transport.SEND_SENT, second.count, instants.instant(clock)).status !=
-        transport.STATUS_OK) { ret 19; }
+    if (second.count < 1200)                                            { ret 13; }
+    if (reserved.action != listener_api.ACTION_ACCEPT)                  { ret 16; }
+    if (accepted.action != listener_api.ACTION_ACCEPT)                  { ret 17; }
+    if (!accepted.retry_source_present || !accepted.peer_validated)     { ret 18; }
     if (!assembly.apply_server_acceptance(?listener_config, ?accepted)) { ret 20; }
     val listener_encoded: usize = assembly.encode_parameters(?listener_config,
         transport.SERVER, ?listener_parameters[0], 512).count;
@@ -1177,7 +1156,7 @@ test assembly__production_h3_capacity_routing_and_close_share_one_binding {
     clock = clock + 1000;
     val ack_only: transport.Generated =
         checked_generate(?listener, ?listener_scope,
-        ?ack_wire[0], 1500, instants.instant(clock), 0);
+        ?ack_wire[0], 1500, instants.instant(clock));
     if (ack_only.status != transport.STATUS_OK || ack_only.count == 0) { ret 215; }
     stream_byte[0] = 0xA2;
     if (transport.write_stream[binding.Binding](?dialer.driver,
@@ -1185,11 +1164,7 @@ test assembly__production_h3_capacity_routing_and_close_share_one_binding {
     if (carry(?dialer, ?listener, ?dialer_scope, listener_endpoint(),
         dialer_endpoint(), ?clock, ?moved) != 0) { ret refusal(); }
     clock = clock + 1000;
-    val superseded: transport.Completion =
-        transport.complete_send[binding.Binding](?listener.driver,
-        ack_only.token, transport.SEND_SENT, ack_only.count, instants.instant(clock));
-    if (superseded.status != transport.STATUS_OK ||
-        transport.snapshot[binding.Binding](?listener.driver).state !=
+    if (transport.snapshot[binding.Binding](?listener.driver).state !=
         transport.ACTIVE) { ret 217; }
     # the ack-only packet is now the largest the dialer has received; when its
     # delayed ack fires it acknowledges that number, which the listener never
@@ -1207,13 +1182,9 @@ test assembly__production_h3_capacity_routing_and_close_share_one_binding {
     var reply_wire: [1500]u8;
     val reply:      transport.Generated =
         checked_generate(?dialer, ?dialer_scope,
-        ?reply_wire[0], 1500, instants.instant(clock), 0);
+        ?reply_wire[0], 1500, instants.instant(clock));
     if (reply.status != transport.STATUS_OK || reply.count == 0) { ret 219; }
     clock = clock + 1000;
-    if (transport.complete_send[binding.Binding](?dialer.driver, reply.token,
-        transport.SEND_SENT, reply.count, instants.instant(clock)).status != transport.STATUS_OK) {
-        ret 219;
-    }
     var reply_datagram: transport.Datagram;
     reply_datagram.local       = listener_endpoint();
     reply_datagram.peer        = dialer_endpoint();
@@ -1280,16 +1251,8 @@ test assembly__production_h3_capacity_routing_and_close_share_one_binding {
         instants.instant(clock + 1000));
     if (!redialed.ok || redialed.core.reason != core.INIT_OK) { ret 225; }
     clock = clock + 2000;
-    val third: transport.Generated = checked_generate(?dialer, ?dialer_scope, ?wire[0], 1500, instants.instant(clock), 0);
-    if (third.status != transport.STATUS_OK ||
-        third.token.index != first.token.index ||
-        third.token.generation == first.token.generation ||
-        transport.complete_send[binding.Binding](?dialer.driver, first.token,
-        transport.SEND_SENT, first.count, instants.instant(clock + 1000)).status !=
-        transport.STATUS_STALE ||
-        transport.complete_send[binding.Binding](?dialer.driver, third.token,
-        transport.SEND_SENT, third.count, instants.instant(clock + 2000)).status !=
-        transport.STATUS_OK) { ret 226; }
+    val third: transport.Generated = checked_generate(?dialer, ?dialer_scope, ?wire[0], 1500, instants.instant(clock));
+    if (third.status != transport.STATUS_OK) { ret 226; }
 
     var direct: listener_api.Accepted;
     direct.action               = listener_api.ACTION_ACCEPT;
@@ -1643,12 +1606,9 @@ fun establish_direct(dialer_payload: usize, listener_payload: usize,
     }
 
     clock[0] = clock[0] + 1000;
-    val first: transport.Generated = checked_generate(?dialer, ?dialer_scope, ?wire[0], 1500, instants.instant(clock[0]), 0);
+    val first: transport.Generated = checked_generate(?dialer, ?dialer_scope, ?wire[0], 1500, instants.instant(clock[0]));
     clock[0] = clock[0] + 1000;
-    if (first.status != transport.STATUS_OK || first.count < 1200 ||
-        transport.complete_send[binding.Binding](?dialer.driver, first.token,
-        transport.SEND_SENT, first.count, instants.instant(clock[0])).status !=
-        transport.STATUS_OK) { ret 8; }
+    if (first.status != transport.STATUS_OK || first.count < 1200) { ret 8; }
     if (refusing) {
         val closed: i32 = refused_start(clock, first.count);
         if (closed != 0) { ret closed; }
@@ -1867,11 +1827,8 @@ fun hop(source: *assembly.Connection, sink: *assembly.Connection,
     now_ns: u64) u8 {
     val generated: transport.Generated =
         checked_generate(source, source_scope,
-        ?wire[0], 1500, instants.instant(now_ns), 0);
+        ?wire[0], 1500, instants.instant(now_ns));
     if (generated.status != transport.STATUS_OK) { ret generated.status; }
-    if (transport.complete_send[binding.Binding](?source.driver,
-        generated.token, transport.SEND_SENT, generated.count,
-        instants.instant(now_ns)).status != transport.STATUS_OK) { ret transport.STATUS_ERROR; }
     var input: transport.Datagram;
     input.local       = sink_local;
     input.peer        = sink_peer;
@@ -1881,6 +1838,54 @@ fun hop(source: *assembly.Connection, sink: *assembly.Connection,
     if (transport.receive_datagram[binding.Binding](?sink.driver,
         ?input).status != transport.STATUS_OK) { ret transport.STATUS_ERROR; }
     ret transport.STATUS_OK;
+}
+
+# a datagram counts as sent once it is generated, so one instant yields as many
+# as the window and the pacer allow, with nothing owed between them
+test assembly__one_instant_generates_a_batch_and_its_last_datagram_may_be_acknowledged_at_once {
+    var clock:       u64   = 1000;
+    var moved:       usize = 0;
+    val established: i32   = establish_direct(1500, 1500, 8, ?clock, ?moved);
+    if (established != 0)             { ret established; }
+    if (pump(?clock, ?moved, 4) != 0) { ret refusal(); }
+    # a stream buffers one chunk, so the data comes from several
+    var i: usize = 0;
+    for (i < 6) {
+        val opened: transport.OpenResult = transport.open_stream[binding.Binding](
+            ?dialer.driver, transport.BIDIRECTIONAL);
+        if (opened.status != transport.STATUS_OK ||
+            transport.write_stream[binding.Binding](?dialer.driver, opened.stream,
+            ?bulk_bytes[0], 4096).count != 4096) { ret 20; }
+        i = i + 1;
+    }
+    clock = clock + 1000000;
+    val first: u64   = dialer.storage.core.packet_numbers[2];
+    var last:  usize = 0;
+    var built: usize = 0;
+    var next:  transport.Generated;
+    for (built < 64) {
+        next = checked_generate(?dialer, ?dialer_scope, ?wire[0], 1500, instants.instant(clock));
+        if (next.status != transport.STATUS_OK) { brk; }
+        last  = next.count;
+        built = built + 1;
+    }
+    # held by the window or the pacer, and every datagram is in flight
+    if (built <= 4 || next.status != transport.STATUS_BLOCKED ||
+        dialer.storage.core.packet_numbers[2] != first + built::u64 ||
+        dialer.storage.core.recovery_state.spaces[2].len < built) { ret 21; }
+    # all but the last are lost, and its acknowledgement is taken at the same instant
+    if (!deliver(?listener, listener_endpoint(), dialer_endpoint(), ?wire[0], last, clock)) { ret 22; }
+    var status: u8 = hop(?listener, ?dialer, ?listener_scope, dialer_endpoint(),
+        listener_endpoint(), clock);
+    if (status == transport.STATUS_EMPTY) {
+        clock  = clock + 30000000;
+        status = hop(?listener, ?dialer, ?listener_scope, dialer_endpoint(),
+            listener_endpoint(), clock);
+    }
+    if (status != transport.STATUS_OK || !dialer.storage.core.recovery_state.spaces[2].has_largest_acked ||
+        dialer.storage.core.recovery_state.spaces[2].largest_acked != first + built::u64 - 1 ||
+        transport.snapshot[binding.Binding](?dialer.driver).state != transport.ACTIVE) { ret 23; }
+    ret 0;
 }
 
 test assembly__a_pacing_delay_arms_the_connection_timer {
@@ -2020,7 +2025,7 @@ test assembly__connections_sharing_a_scratch_pair_cannot_run_at_once {
     if (!transport.pending_output[binding.Binding](?dialer.driver,
         instants.instant(clock))) { ret 24; }
     val refused: transport.Generated = transport.generate[binding.Binding](?dialer.driver,
-        ?dialer_scope, ?wire[0], 1500, instants.instant(clock), 0);
+        ?dialer_scope, ?wire[0], 1500, instants.instant(clock));
     scratch.give_back(?pump_scratch, ?pump_secret, listener.storage.core.config.source);
     if (refused.status != transport.STATUS_ERROR ||
         refused.error != transport.ERROR_STATE || refused.count != 0 ||
@@ -2381,14 +2386,10 @@ fun narrow_nat_round(bound: ip.Endpoint, also: ip.Endpoint, drops: *usize, ceili
     for (guard < 64) {
         clock[0] = clock[0] + 1000;
         val generated: transport.Generated = checked_generate(?listener, ?listener_scope,
-            ?wire[0], 1500, instants.instant(clock[0]), 0);
+            ?wire[0], 1500, instants.instant(clock[0]));
         if (generated.status == transport.STATUS_EMPTY ||
             generated.status == transport.STATUS_BLOCKED) { brk; }
-        clock[0] = clock[0] + 1000;
-        if (generated.status != transport.STATUS_OK ||
-            transport.complete_send[binding.Binding](?listener.driver, generated.token,
-            transport.SEND_SENT, generated.count, instants.instant(clock[0])).status !=
-            transport.STATUS_OK) {
+        if (generated.status != transport.STATUS_OK) {
             fault_side = 2;
             ret 3;
         }
@@ -2642,10 +2643,8 @@ test assembly__a_failed_recovery_event_still_settles_every_owner_and_close_compl
     broken.bytes = 60000;
     var ack_wire: [1500]u8;
     clock = clock + 1000;
-    val ack: transport.Generated = checked_generate(?dialer, ?dialer_scope, ?ack_wire[0], 1500, instants.instant(clock), 0);
-    if (ack.status != transport.STATUS_OK ||
-        transport.complete_send[binding.Binding](?dialer.driver, ack.token,
-        transport.SEND_SENT, ack.count, instants.instant(clock)).status != transport.STATUS_OK) { ret 23; }
+    val ack: transport.Generated = checked_generate(?dialer, ?dialer_scope, ?ack_wire[0], 1500, instants.instant(clock));
+    if (ack.status != transport.STATUS_OK) { ret 23; }
     var input: transport.Datagram;
     input.local       = listener_endpoint();
     input.peer        = dialer_endpoint();
@@ -2697,11 +2696,7 @@ test assembly__a_fired_ack_timer_is_not_reported_again {
 #[testing]
 fun generate_status(value: *assembly.Connection, scope: *cancel.Scope, now_ns: u64) u8 {
     var scratch:   [1500]u8;
-    val generated: transport.Generated = checked_generate(value, scope, ?scratch[0], 1500, instants.instant(now_ns), 0);
-    if (generated.status == transport.STATUS_OK) {
-        transport.complete_send[binding.Binding](?value.driver, generated.token,
-            transport.SEND_SENT, generated.count, instants.instant(now_ns));
-    }
+    val generated: transport.Generated = checked_generate(value, scope, ?scratch[0], 1500, instants.instant(now_ns));
     ret generated.status;
 }
 
@@ -2854,13 +2849,10 @@ fun lossy_carry(source: *assembly.Connection, sink: *assembly.Connection,
     for (guard < 64) {
         val generated: transport.Generated =
             checked_generate(source, source_scope,
-            ?wire[0], 1500, instants.instant(now_ns), 0);
+            ?wire[0], 1500, instants.instant(now_ns));
         if (generated.status == transport.STATUS_EMPTY ||
             generated.status == transport.STATUS_BLOCKED) { brk; }
-        if (generated.status != transport.STATUS_OK ||
-            transport.complete_send[binding.Binding](?source.driver, generated.token,
-            transport.SEND_SENT, generated.count, instants.instant(now_ns)).status !=
-            transport.STATUS_OK) { ret false; }
+        if (generated.status != transport.STATUS_OK) { ret false; }
         val roll: u64 = lossy_roll(lossy);
         if (roll < lossy.loss) {
             lossy.dropped = lossy.dropped + 1;
@@ -3338,7 +3330,7 @@ test assembly__a_connection_copied_after_its_lease_was_taken_is_refused {
 #[testing]
 val GUARD_HANDSHAKE_DIALER_SEND:   usize = 6;
 #[testing]
-val GUARD_HANDSHAKE_LISTENER_SEND: usize = 8;
+val GUARD_HANDSHAKE_LISTENER_SEND: usize = 7;
 #[testing]
 val GUARD_HANDSHAKE_DIALER_TLS:    usize = 8704;
 #[testing]
@@ -3420,22 +3412,19 @@ fun split_round(probe: ip.Endpoint, up: bool, clock: *u64, moved: *usize) i32 {
         var scope:     *cancel.Scope        = ?dialer_scope;
         var sink:      *assembly.Connection = ?listener;
         var generated: transport.Generated  = checked_generate(source, scope, ?wire[0], 1500,
-            instants.instant(clock[0]), 0);
+            instants.instant(clock[0]));
         if (generated.status == transport.STATUS_EMPTY ||
             generated.status == transport.STATUS_BLOCKED) {
             source    = ?listener;
             scope     = ?listener_scope;
             sink      = ?dialer;
             generated = checked_generate(source, scope, ?wire[0], 1500,
-                instants.instant(clock[0]), 0);
+                instants.instant(clock[0]));
             if (generated.status == transport.STATUS_EMPTY ||
                 generated.status == transport.STATUS_BLOCKED) { brk; }
         }
         clock[0] = clock[0] + 1000;
-        if (generated.status != transport.STATUS_OK ||
-            transport.complete_send[binding.Binding](?source.driver, generated.token,
-            transport.SEND_SENT, generated.count, instants.instant(clock[0])).status !=
-            transport.STATUS_OK) { ret 56; }
+        if (generated.status != transport.STATUS_OK) { ret 56; }
         var client: ip.Endpoint = dialer_endpoint();
         if (sink == ?listener && generated.local.port == probe.port) { client = probe; }
         if (sink == ?dialer && generated.peer.port == probe.port)    { client = probe; }
@@ -3651,13 +3640,10 @@ test assembly__a_probe_answered_after_200_ms_on_a_slower_path_validates {
     for (guard < 64) {
         clock = clock + 1000;
         val generated: transport.Generated = checked_generate(?dialer, ?dialer_scope,
-            ?wire[0], 1500, instants.instant(clock), 0);
+            ?wire[0], 1500, instants.instant(clock));
         if (generated.status == transport.STATUS_EMPTY ||
             generated.status == transport.STATUS_BLOCKED) { brk; }
-        if (generated.status != transport.STATUS_OK ||
-            transport.complete_send[binding.Binding](?dialer.driver, generated.token,
-            transport.SEND_SENT, generated.count, instants.instant(clock)).status !=
-            transport.STATUS_OK) { ret report_paths(81); }
+        if (generated.status != transport.STATUS_OK) { ret report_paths(81); }
         var client: ip.Endpoint = dialer_endpoint();
         if (generated.local.port == port.port) { client = port; }
         if (!deliver(?listener, listener_endpoint(), client, ?wire[0], generated.count,
@@ -3668,13 +3654,10 @@ test assembly__a_probe_answered_after_200_ms_on_a_slower_path_validates {
     for (guard < 64) {
         clock = clock + 1000;
         val generated: transport.Generated = checked_generate(?listener, ?listener_scope,
-            ?wire[0], 1500, instants.instant(clock), 0);
+            ?wire[0], 1500, instants.instant(clock));
         if (generated.status == transport.STATUS_EMPTY ||
             generated.status == transport.STATUS_BLOCKED) { brk; }
-        if (generated.status != transport.STATUS_OK ||
-            transport.complete_send[binding.Binding](?listener.driver, generated.token,
-            transport.SEND_SENT, generated.count, instants.instant(clock)).status !=
-            transport.STATUS_OK) { ret report_paths(83); }
+        if (generated.status != transport.STATUS_OK) { ret report_paths(83); }
         if (generated.peer.port == port.port && held < 4) {
             memory.copy[u8](?slow_held[held][0], ?wire[0], generated.count);
             slow_held_length[held] = generated.count;

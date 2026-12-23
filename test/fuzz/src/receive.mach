@@ -261,20 +261,16 @@ fun tick() time.Instant {
     ret instants.instant(clock);
 }
 
-# one datagram from source to sink, completed on the sender first
+# one datagram from source to sink
 fun carry(source: *assembly.Connection, sink: *assembly.Connection,
     source_scope: *cancel.Scope, sink_local: ip.Endpoint, sink_peer: ip.Endpoint) bool {
     var guard: usize = 0;
     for (guard < 64) {
         val generated: transport.Generated = transport.generate[binding.Binding](
-            ?source.driver, source_scope, ?wire[0], WIRE, tick(), 0);
+            ?source.driver, source_scope, ?wire[0], WIRE, tick());
         if (generated.status == transport.STATUS_EMPTY ||
             generated.status == transport.STATUS_BLOCKED) { ret true; }
         if (generated.status != transport.STATUS_OK || generated.count == 0) { ret false; }
-        if (transport.complete_send[binding.Binding](?source.driver, generated.token,
-            transport.SEND_SENT, generated.count, tick()).status != transport.STATUS_OK) {
-            ret false;
-        }
         var input: transport.Datagram;
         input.local       = sink_local;
         input.peer        = sink_peer;
@@ -316,10 +312,8 @@ fun establish() bool {
         ?pump_secret, chunk_pool.provider, chunk_pool.secret, ?dialer_tls, ?dialer_scope,
         instants.instant(clock)).ok) { ret false; }
     val first: transport.Generated = transport.generate[binding.Binding](?dialer.driver,
-        ?dialer_scope, ?wire[0], WIRE, tick(), 0);
-    if (first.status != transport.STATUS_OK || first.count < 1200 ||
-        transport.complete_send[binding.Binding](?dialer.driver, first.token,
-        transport.SEND_SENT, first.count, tick()).status != transport.STATUS_OK) {
+        ?dialer_scope, ?wire[0], WIRE, tick());
+    if (first.status != transport.STATUS_OK || first.count < 1200) {
         ret false;
     }
 
@@ -664,12 +658,8 @@ fun flush() bool {
     var guard: usize = 0;
     for (guard < 32) {
         val generated: transport.Generated = transport.generate[binding.Binding](
-            ?listener.driver, ?listener_scope, ?wire[0], WIRE, tick(), 0);
+            ?listener.driver, ?listener_scope, ?wire[0], WIRE, tick());
         if (generated.status != transport.STATUS_OK) { brk; }
-        if (transport.complete_send[binding.Binding](?listener.driver, generated.token,
-            transport.SEND_SENT, generated.count, tick()).status != transport.STATUS_OK) {
-            ret false;
-        }
         sent  = sent + 1;
         guard = guard + 1;
     }

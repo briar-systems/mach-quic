@@ -6,13 +6,9 @@ use datagram_api: quic.stream.datagram;
 use stream_api:   quic.stream.stream;
 
 use std.chrono.time;
-use io_error: std.io.error;
 use std.io.lifecycle;
-use io_runtime: std.io.runtime;
-use net_async:  std.net.async;
-use net_types:  std.net.async.types;
+use net_types: std.net.async.types;
 use std.net.ip;
-use std.net.udp;
 use std.sync.atomic;
 use std.sync.cancel;
 use std.sync.mutex;
@@ -20,7 +16,6 @@ use std.sync.thread;
 use std.types.bool.bool;
 use std.types.bool.false;
 use std.types.bool.true;
-use std.types.result.res;
 use std.types.size.usize;
 
 fun transition_ok(outcome: cancel.Transition) bool {
@@ -66,21 +61,10 @@ pub val ERROR_PROTOCOL:  Error = 7;
 pub val ERROR_STREAM:    Error = 8;
 pub val ERROR_DATAGRAM:  Error = 9;
 pub val ERROR_CANCELLED: Error = 10;
-pub val ERROR_NATIVE:    Error = 11;
-
-pub def SendStatus: u8;
-pub val SEND_SENT:      SendStatus = 1;
-pub val SEND_FAILED:    SendStatus = 2;
-pub val SEND_CANCELLED: SendStatus = 3;
-pub val SEND_TIMED_OUT: SendStatus = 4;
 
 pub def Direction: u8;
 pub val BIDIRECTIONAL:  Direction = 1;
 pub val UNIDIRECTIONAL: Direction = 2;
-
-val SLOT_FREE:      u8 = 0;
-val SLOT_PREPARED:  u8 = 1;
-val SLOT_SUBMITTED: u8 = 2;
 
 pub rec View { data: *u8; length: usize; }
 
@@ -128,7 +112,6 @@ pub rec CoreDatagram {
     local_destination:     ip.Addr;
     interface_index:       u32;
     count:                 usize;
-    owner:                 u64;
     ecn:                   u8;
     has_local_destination: bool;
     refusal:               Error;
@@ -157,7 +140,6 @@ pub rec Protocol[T] {
     receive:       fun(*T, *CoreInput) CoreResult;
     timeout:       fun(*T, u64, u64) CoreResult;
     generate:      fun(*T, *u8, usize, u64) CoreDatagram;
-    complete_send: fun(*T, u64, SendStatus, usize, u64) CoreResult;
     begin_close:   fun(*T, bool, u64, *u8, usize, u64) CoreResult;
     close_ready:   fun(*T) bool;
     finish_close:  fun(*T) bool;
@@ -181,34 +163,22 @@ pub rec Cancellation {
     attached:     bool;
 }
 
-pub rec Token { source: u64; index: u32; generation: u64; }
-
+# a datagram the driver built, sent as far as the connection is concerned.
+# getting it onto the wire is the caller's, and so is its buffer. one the
+# socket refuses is one the network lost, which loss recovery covers
 pub rec Generated {
     status:                Status;
     error:                 Error;
     protocol_error:        u64;
     provider_error:        u64;
-    token:                 Token;
     local:                 ip.Endpoint;
     peer:                  ip.Endpoint;
     local_destination:     ip.Addr;
     interface_index:       u32;
     buffer:                *u8;
     count:                 usize;
-    context:               usize;
     ecn:                   u8;
     has_local_destination: bool;
-}
-
-pub rec Completion {
-    status:         Status;
-    error:          Error;
-    protocol_error: u64;
-    provider_error: u64;
-    token:          Token;
-    send_status:    SendStatus;
-    count:          usize;
-    context:        usize;
 }
 
 pub rec OperationResult {
@@ -309,30 +279,12 @@ pub rec Snapshot {
     cancellation_reason: cancel.Reason;
     application_error:   u64;
     active_streams:      usize;
-    pending_sends:       usize;
     queued_datagrams:    usize;
     received_datagrams:  usize;
     initialized:         bool;
 }
 
 pub rec Config { source: u64; max_udp_payload: usize; max_close_reason: usize; }
-
-pub rec SendSlot {
-    state:        u8;
-    generation:   u64;
-    token:        Token;
-    buffer:       *u8;
-    capacity:     usize;
-    length:       usize;
-    context:      usize;
-    owner:        u64;
-    packet:       net_types.Packet;
-    native_token: io_runtime.Token;
-    # the buffer's range, set when the slot is claimed
-    range: ownership.Range;
-}
-
-pub rec Storage { sends: *SendSlot; send_capacity: usize; }
 
 pub rec Driver[T] {
     cancellation:        Cancellation;
@@ -341,11 +293,8 @@ pub rec Driver[T] {
     streams:             *stream_api.Manager;
     datagrams:           *datagram_api.Queue;
     operation_scope:     *cancel.Scope;
-    storage:             Storage;
     state:               ConnectionState;
     role:                Role;
-    next_slot:           usize;
-    pending_sends:       usize;
     cancellation_calls:  usize;
     last_now_ns:         u64;
     application_error:   u64;
@@ -381,9 +330,9 @@ fun protocol_valid[T](protocol: *Protocol[T]) bool {
         protocol.context_range == nil) { ret false; }
     if (!protocol.context_range(protocol.context).valid) { ret false; }
     ret protocol.receive != nil && protocol.timeout != nil &&
-        protocol.generate != nil && protocol.complete_send != nil &&
-        protocol.begin_close != nil && protocol.close_ready != nil &&
-        protocol.finish_close != nil && protocol.timer != nil &&
+        protocol.generate != nil && protocol.begin_close != nil &&
+        protocol.close_ready != nil && protocol.finish_close != nil &&
+        protocol.timer != nil &&
         protocol.storage_ready != nil && protocol.pending_output != nil;
 }
 
@@ -402,7 +351,6 @@ fun callback_intact[T](driver: *Driver[T], before: *Driver[T], caller: thread.To
         driver.protocol.receive == before.protocol.receive &&
         driver.protocol.timeout == before.protocol.timeout &&
         driver.protocol.generate == before.protocol.generate &&
-        driver.protocol.complete_send == before.protocol.complete_send &&
         driver.protocol.begin_close == before.protocol.begin_close &&
         driver.protocol.close_ready == before.protocol.close_ready &&
         driver.protocol.finish_close == before.protocol.finish_close &&
@@ -412,11 +360,7 @@ fun callback_intact[T](driver: *Driver[T], before: *Driver[T], caller: thread.To
         driver.streams == before.streams &&
         driver.datagrams == before.datagrams &&
         driver.operation_scope == before.operation_scope &&
-        driver.storage.sends == before.storage.sends &&
-        driver.storage.send_capacity == before.storage.send_capacity &&
         driver.state == before.state && driver.role == before.role &&
-        driver.next_slot == before.next_slot &&
-        driver.pending_sends == before.pending_sends &&
         driver.cancellation_calls == before.cancellation_calls &&
         driver.last_now_ns == before.last_now_ns &&
         driver.application_error == before.application_error &&
@@ -482,23 +426,6 @@ fun callback_generate[T](driver: *Driver[T], output: *u8, capacity: usize,
         refused.status = STATUS_ERROR;
         refused.state  = before.state;
         ret refused;
-    }
-    atomic.store(?driver.callback_owner, 0);
-    ret result;
-}
-
-fun callback_complete_send[T](driver: *Driver[T], owner: u64,
-    send_status: SendStatus, count: usize,
-    now_ns: u64) CoreResult {
-    val before: Driver[T]    = @driver;
-    val caller: thread.Token = thread.current_token();
-    atomic.store(?driver.callback_owner, caller);
-    val result: CoreResult = driver.protocol.complete_send(
-        driver.protocol.context, owner, send_status, count, now_ns);
-    if (!callback_intact[T](driver, ?before, caller)) {
-        restore_callback[T](driver, ?before);
-        ret CoreResult{status: STATUS_ERROR, error: 0,
-            provider_error: 0, state: before.state};
     }
     atomic.store(?driver.callback_owner, 0);
     ret result;
@@ -598,24 +525,21 @@ fun driver_extent[T](driver: *Driver[T]) ownership.Range {
 
 # the ranges a driver owns besides its own record, fixed from init on except the
 # scope, which finish_close hands back
-val OWNED_SENDS:            usize = 0;
-val OWNED_STREAMS:          usize = 1;
-val OWNED_STREAM_RECORDS:   usize = 2;
-val OWNED_STREAM_ATTEMPTS:  usize = 3;
-val OWNED_DATAGRAMS:        usize = 4;
-val OWNED_DATAGRAM_SENDS:   usize = 5;
-val OWNED_DATAGRAM_RECEIVE: usize = 6;
-val OWNED_SCOPE:            usize = 7;
-val OWNED_CONTEXT:          usize = 8;
-val OWNED_RANGES:           usize = 9;
+val OWNED_STREAMS:          usize = 0;
+val OWNED_STREAM_RECORDS:   usize = 1;
+val OWNED_STREAM_ATTEMPTS:  usize = 2;
+val OWNED_DATAGRAMS:        usize = 3;
+val OWNED_DATAGRAM_SENDS:   usize = 4;
+val OWNED_DATAGRAM_RECEIVE: usize = 5;
+val OWNED_SCOPE:            usize = 6;
+val OWNED_CONTEXT:          usize = 7;
+val OWNED_RANGES:           usize = 8;
 
 fun fill_owned[T](owned: *ownership.Range, protocol: *Protocol[T],
     streams: *stream_api.Manager, datagrams: *datagram_api.Queue,
-    scope: *cancel.Scope, storage: *Storage) {
+    scope: *cancel.Scope) {
     var datagram_zero: ownership.ZeroPolicy = ownership.ZERO_FORBIDDEN;
     if (!datagrams.config.enabled) { datagram_zero = ownership.ZERO_ALLOWED; }
-    owned[OWNED_SENDS] = ownership.array(storage.sends::*u8, storage.send_capacity,
-        $size_of(SendSlot), ownership.ZERO_FORBIDDEN);
     owned[OWNED_STREAMS]         = ownership.record[stream_api.Manager](streams);
     owned[OWNED_STREAM_RECORDS]  = stream_api.lent_records(streams.storage);
     owned[OWNED_STREAM_ATTEMPTS] = stream_api.lent_attempts(streams.storage);
@@ -632,13 +556,12 @@ fun fill_owned[T](owned: *ownership.Range, protocol: *Protocol[T],
 
 fun ownership_valid[T](driver: *Driver[T], protocol: *Protocol[T],
     streams: *stream_api.Manager,
-    datagrams: *datagram_api.Queue, scope: *cancel.Scope,
-    storage: *Storage) bool {
+    datagrams: *datagram_api.Queue, scope: *cancel.Scope) bool {
     if (driver == nil || protocol == nil || streams == nil || datagrams == nil ||
-        scope == nil || storage == nil) { ret false; }
+        scope == nil) { ret false; }
     var ranges: [OWNED_RANGES + 1]ownership.Range;
     ranges[0] = driver_extent[T](driver);
-    fill_owned[T](?ranges[1], protocol, streams, datagrams, scope, storage);
+    fill_owned[T](?ranges[1], protocol, streams, datagrams, scope);
     ret ownership.all_disjoint(?ranges[0], OWNED_RANGES + 1);
 }
 
@@ -657,14 +580,6 @@ fun borrowed_all_disjoint[T](driver: *Driver[T], borrowed: *ownership.Range,
         var i: usize = 0;
         for (i < OWNED_RANGES) {
             if (!ownership.disjoint(borrowed[b], driver.owned[i])) { ret false; }
-            i = i + 1;
-        }
-        i = 0;
-        for (i < driver.storage.send_capacity) {
-            if (driver.storage.sends[i].state != SLOT_FREE &&
-                !ownership.disjoint(borrowed[b], driver.storage.sends[i].range)) {
-                ret false;
-            }
             i = i + 1;
         }
         b = b + 1;
@@ -870,19 +785,17 @@ fun apply_cancellation[T](driver: *Driver[T]) {
 
 fun init_driver[T](driver: *Driver[T], role: Role, config: Config, protocol: Protocol[T],
     streams: *stream_api.Manager, datagrams: *datagram_api.Queue,
-    scope: *cancel.Scope, storage: Storage) bool {
+    scope: *cancel.Scope) bool {
     if (driver == nil || !driver_extent[T](driver).valid || driver.initialized ||
         !valid_role(role) || config.source == 0 ||
         config.max_udp_payload < 1200 || config.max_udp_payload > 65527 ||
         !protocol_valid[T](?protocol) || streams == nil || !streams.valid ||
         datagrams == nil || !datagrams.valid || scope == nil ||
-        !scope_active(scope) || storage.sends == nil ||
-        storage.send_capacity == 0 || storage.send_capacity > 0xffffffff ||
+        !scope_active(scope) ||
         streams.config.source != config.source || datagrams.config.source != config.source ||
         (role == CLIENT && streams.config.role != stream_api.ROLE_CLIENT) ||
         (role == SERVER && streams.config.role != stream_api.ROLE_SERVER) ||
-        !ownership_valid[T](driver, ?protocol, streams, datagrams, scope,
-        ?storage)) { ret false; }
+        !ownership_valid[T](driver, ?protocol, streams, datagrams, scope)) { ret false; }
     val original:  Driver[T] = @driver;
     var candidate: Driver[T];
     candidate.config              = config;
@@ -890,7 +803,6 @@ fun init_driver[T](driver: *Driver[T], role: Role, config: Config, protocol: Pro
     candidate.streams             = streams;
     candidate.datagrams           = datagrams;
     candidate.operation_scope     = scope;
-    candidate.storage             = storage;
     candidate.state               = HANDSHAKING;
     candidate.role                = role;
     candidate.close_mode          = lifecycle.GRACEFUL;
@@ -898,7 +810,7 @@ fun init_driver[T](driver: *Driver[T], role: Role, config: Config, protocol: Pro
     candidate.terminal_cause      = lifecycle.EXPLICIT;
     candidate.cancellation_reason = cancel.Reason.active{};
     candidate.lock                = mutex.make();
-    fill_owned[T](?candidate.owned[0], ?protocol, streams, datagrams, scope, ?storage);
+    fill_owned[T](?candidate.owned[0], ?protocol, streams, datagrams, scope);
     cancel.registration_make(?candidate.cancellation.registration);
     candidate.initialized           = true;
     candidate.cancellation.attached = true;
@@ -912,89 +824,20 @@ fun init_driver[T](driver: *Driver[T], role: Role, config: Config, protocol: Pro
         @driver = original;
         ret false;
     }
-    var i: usize = 0;
-    for (i < storage.send_capacity) {
-        val generation: u64 = storage.sends[i].generation;
-        var clean:      SendSlot;
-        clean.generation = generation;
-        storage.sends[i] = clean;
-        i                = i + 1;
-    }
     mutex.unlock(?driver.lock);
     ret true;
 }
 
 pub fun init_client[T](driver: *Driver[T], config: Config, protocol: Protocol[T],
     streams: *stream_api.Manager, datagrams: *datagram_api.Queue,
-    scope: *cancel.Scope, storage: Storage) bool {
-    ret init_driver[T](driver, CLIENT, config, protocol, streams, datagrams, scope, storage);
+    scope: *cancel.Scope) bool {
+    ret init_driver[T](driver, CLIENT, config, protocol, streams, datagrams, scope);
 }
 
 pub fun init_server[T](driver: *Driver[T], config: Config, protocol: Protocol[T],
     streams: *stream_api.Manager, datagrams: *datagram_api.Queue,
-    scope: *cancel.Scope, storage: Storage) bool {
-    ret init_driver[T](driver, SERVER, config, protocol, streams, datagrams, scope, storage);
-}
-
-pub fun token_equal(a: Token, b: Token) bool {
-    ret a.source == b.source && a.index == b.index && a.generation == b.generation;
-}
-
-fun token_context(token: Token) usize {
-    ret (token.index::u64 + 1)::usize;
-}
-
-fun context_index[T](driver: *Driver[T], context: usize) usize {
-    val raw: u64 = context::u64;
-    if (raw == 0 || raw - 1 >= driver.storage.send_capacity::u64) {
-        ret driver.storage.send_capacity;
-    }
-    ret (raw - 1)::usize;
-}
-
-fun slot_for[T](driver: *Driver[T], token: Token) *SendSlot {
-    if (token.source != driver.config.source || token.index::usize >= driver.storage.send_capacity) { ret nil; }
-    val slot: *SendSlot = ?driver.storage.sends[token.index::usize];
-    if (slot.state == SLOT_FREE || !token_equal(slot.token, token)) { ret nil; }
-    ret slot;
-}
-
-fun claim_slot[T](driver: *Driver[T], buffer: *u8, capacity: usize,
-    context: usize) *SendSlot {
-    var offset: usize = 0;
-    for (offset < driver.storage.send_capacity) {
-        val index: usize     = (driver.next_slot + offset) % driver.storage.send_capacity;
-        val slot:  *SendSlot = ?driver.storage.sends[index];
-        if (slot.state == SLOT_FREE) {
-            slot.generation = next_generation(slot.generation);
-            slot.token      = Token{source: driver.config.source, index: index::u32,
-                generation: slot.generation};
-            slot.state           = SLOT_PREPARED;
-            slot.buffer          = buffer;
-            slot.capacity        = capacity;
-            slot.length          = 0;
-            slot.context         = context;
-            slot.owner           = 0;
-            slot.range           = ownership.bytes(buffer, capacity, ownership.ZERO_FORBIDDEN);
-            driver.next_slot     = (index + 1) % driver.storage.send_capacity;
-            driver.pending_sends = driver.pending_sends + 1;
-            ret slot;
-        }
-        offset = offset + 1;
-    }
-    ret nil;
-}
-
-fun release_slot[T](driver: *Driver[T], slot: *SendSlot) {
-    var no_range: ownership.Range;
-    slot.state    = SLOT_FREE;
-    slot.buffer   = nil;
-    slot.capacity = 0;
-    slot.range    = no_range;
-    slot.length   = 0;
-    slot.context  = 0;
-    slot.owner    = 0;
-    if (driver.pending_sends > 0) { driver.pending_sends = driver.pending_sends - 1; }
+    scope: *cancel.Scope) bool {
+    ret init_driver[T](driver, SERVER, config, protocol, streams, datagrams, scope);
 }
 
 pub fun receive_datagram[T](driver: *Driver[T], input: *Datagram) OperationResult {
@@ -1135,8 +978,21 @@ pub fun on_timeout[T](driver: *Driver[T], value: Timer, now: time.Instant) Opera
     ret result;
 }
 
+# builds the connection's next datagram in `buffer`. once this returns
+# STATUS_OK the datagram counts as sent, so call it until it does not to fill
+# a batch, and put what it built on the wire in that order
+# ---
+# driver:   the driver
+# scope:    the driver's operation scope or one under it
+# buffer:   where the datagram goes, the caller's again at once
+# capacity: at least 1200 bytes, and the peer's maximum UDP payload for a
+#           full datagram
+# now:      the time it is sent, no earlier than the driver's last call
+# ret:      STATUS_OK with the datagram, STATUS_EMPTY with nothing to send,
+#           STATUS_BLOCKED while the window, the pacer or storage holds back
+#           what there is, STATUS_CLOSED or STATUS_CANCELLED, or STATUS_ERROR
 pub fun generate[T](driver: *Driver[T], scope: *cancel.Scope, buffer: *u8,
-    capacity: usize, now: time.Instant, context: usize) Generated {
+    capacity: usize, now: time.Instant) Generated {
     val now_ns: u64 = clock.nanos(now);
     var result: Generated;
     if (callback_reentry[T](driver)) {
@@ -1179,23 +1035,13 @@ pub fun generate[T](driver: *Driver[T], scope: *cancel.Scope, buffer: *u8,
     }
     # max_udp_payload bounds what this endpoint accepts, and the core bounds
     # what it sends by its own storage and the peer's limit
-    val available: usize     = capacity;
-    val slot:      *SendSlot = claim_slot[T](driver, buffer, available, context);
-    if (slot == nil) {
-        mutex.unlock(?driver.lock);
-        result.status = STATUS_BLOCKED;
-        result.error  = ERROR_CAPACITY;
-        ret result;
-    }
-    val core: CoreDatagram = callback_generate[T](driver, buffer, available,
-        now_ns);
+    val core: CoreDatagram = callback_generate[T](driver, buffer, capacity, now_ns);
     result.provider_error = core.provider_error;
     val status_ok:   bool = core.status >= STATUS_OK && core.status <= STATUS_ERROR;
     val state_ok:    bool = state_transition(driver.state, core.state);
     val empty_shape: bool = core.status != STATUS_OK && core.count == 0;
     if (!status_ok || !state_ok || (core.status == STATUS_OK &&
-        (core.count == 0 || core.count > available)) || !empty_shape && core.status != STATUS_OK) {
-        release_slot[T](driver, slot);
+        (core.count == 0 || core.count > capacity)) || !empty_shape && core.status != STATUS_OK) {
         result.status         = STATUS_ERROR;
         result.error          = ERROR_PROTOCOL;
         result.protocol_error = core.error;
@@ -1203,229 +1049,42 @@ pub fun generate[T](driver: *Driver[T], scope: *cancel.Scope, buffer: *u8,
         ret result;
     }
     if (!apply_state[T](driver, core.state)) {
-        release_slot[T](driver, slot);
         result.status = STATUS_ERROR;
         result.error  = ERROR_PROTOCOL;
         mutex.unlock(?driver.lock);
         ret result;
     }
     if (core.status != STATUS_OK) {
-        release_slot[T](driver, slot);
         result.status         = core.status;
         result.protocol_error = core.error;
         if (core.status == STATUS_ERROR) { result.error = core_error(core.refusal); }
         mutex.unlock(?driver.lock);
         ret result;
     }
-    slot.length                       = core.count;
-    slot.owner                        = core.owner;
-    slot.packet.buffer                = buffer;
-    slot.packet.capacity              = core.count;
-    slot.packet.length                = core.count;
-    slot.packet.peer                  = core.peer;
-    slot.packet.local_destination     = core.local_destination;
-    slot.packet.interface_index       = core.interface_index;
-    slot.packet.has_local_destination = core.has_local_destination;
-    slot.packet.truncated             = false;
-    slot.packet.zero_length           = false;
-    result.status                     = STATUS_OK;
-    result.token                      = slot.token;
-    result.local                      = core.local;
-    result.peer                       = core.peer;
-    result.local_destination          = core.local_destination;
-    result.interface_index            = core.interface_index;
-    result.buffer                     = buffer;
-    result.count                      = core.count;
-    result.context                    = context;
-    result.ecn                        = core.ecn;
-    result.has_local_destination      = core.has_local_destination;
+    result.status                = STATUS_OK;
+    result.local                 = core.local;
+    result.peer                  = core.peer;
+    result.local_destination     = core.local_destination;
+    result.interface_index       = core.interface_index;
+    result.buffer                = buffer;
+    result.count                 = core.count;
+    result.ecn                   = core.ecn;
+    result.has_local_destination = core.has_local_destination;
     mutex.unlock(?driver.lock);
     ret result;
 }
 
-fun complete_locked[T](driver: *Driver[T], slot: *SendSlot, send_status: SendStatus,
-    count: usize, now_ns: u64) Completion {
-    var completion: Completion;
-    completion.token       = slot.token;
-    completion.send_status = send_status;
-    completion.count       = count;
-    completion.context     = slot.context;
-    if (send_status < SEND_SENT || send_status > SEND_TIMED_OUT || count > slot.length ||
-        (send_status == SEND_SENT && count != slot.length) ||
-        (send_status != SEND_SENT && count != 0) || !update_now[T](driver, now_ns)) {
-        completion.status = STATUS_ERROR;
-        completion.error  = ERROR_NATIVE;
-        ret completion;
-    }
-    val core: CoreResult = callback_complete_send[T](driver, slot.owner,
-        send_status, count, now_ns);
-    val normalized: OperationResult = normalize_core[T](driver, core);
-    completion.status         = normalized.status;
-    completion.error          = normalized.error;
-    completion.protocol_error = normalized.protocol_error;
-    completion.provider_error = normalized.provider_error;
-    release_slot[T](driver, slot);
-    ret completion;
-}
-
-# settles a datagram the caller sent through its own adapter. one that went
-# out whole is SEND_SENT with its full length, even if the operation was
-# cancelled or timed out afterwards, since the peer may acknowledge it
-pub fun complete_send[T](driver: *Driver[T], token: Token, send_status: SendStatus,
-    count: usize, now: time.Instant) Completion {
-    val now_ns: u64 = clock.nanos(now);
-    var result: Completion;
-    result.token = token;
-    if (callback_reentry[T](driver)) {
-        result.status = STATUS_ERROR;
-        result.error  = ERROR_STATE;
-        ret result;
-    }
-    if (driver == nil || !driver.initialized) {
-        result.status = STATUS_ERROR;
-        result.error  = ERROR_STATE;
-        ret result;
-    }
-    mutex.lock(?driver.lock);
-    apply_cancellation[T](driver);
-    val slot: *SendSlot = slot_for[T](driver, token);
-    if (slot == nil || slot.state != SLOT_PREPARED) {
-        mutex.unlock(?driver.lock);
-        result.status = STATUS_STALE;
-        result.error  = ERROR_TOKEN;
-        ret result;
-    }
-    result = complete_locked[T](driver, slot, send_status, count, now_ns);
-    mutex.unlock(?driver.lock);
-    ret result;
-}
-
-pub fun cancel_send[T](driver: *Driver[T], token: Token, now: time.Instant) Completion {
-    ret complete_send[T](driver, token, SEND_CANCELLED, 0, now);
-}
-
-pub fun submit_native[T](driver: *Driver[T], network: *net_async.Driver, socket: *udp.Socket,
-    scope: *cancel.Scope, token: Token) res[io_runtime.Token, io_error.Error] {
-    # these refusals are the adapter's own, so each names its kind and carries
-    # no native code
-    if (callback_reentry[T](driver)) {
-        ret res[io_runtime.Token, io_error.Error].err{io_error.make(io_error.BUSY, io_error.OP_SEND)};
-    }
-    if (driver == nil || !driver.initialized || network == nil || socket == nil || scope == nil) {
-        ret res[io_runtime.Token, io_error.Error].err{io_error.make(io_error.INVALID, io_error.OP_SEND)};
-    }
-    mutex.lock(?driver.lock);
-    apply_cancellation[T](driver);
-    val slot: *SendSlot = slot_for[T](driver, token);
-    if (slot == nil || slot.state != SLOT_PREPARED ||
-        !source_scope(scope, driver.operation_scope)) {
-        mutex.unlock(?driver.lock);
-        ret res[io_runtime.Token, io_error.Error].err{io_error.make(io_error.INVALID, io_error.OP_SEND)};
-    }
-    if (!scope_active(scope)) {
-        mutex.unlock(?driver.lock);
-        ret res[io_runtime.Token, io_error.Error].err{io_error.make(io_error.CANCELLED, io_error.OP_SEND)};
-    }
-    val submitted: res[io_runtime.Token, io_error.Error] = net_async.submit_send_batch(
-        network, scope, socket, ?slot.packet, 1, token_context(token));
-    if (sel submitted.err) {
-        val failure: io_error.Error = submitted.err;
-        complete_locked[T](driver, slot, SEND_FAILED, 0, driver.last_now_ns);
-        mutex.unlock(?driver.lock);
-        ret res[io_runtime.Token, io_error.Error].err{failure};
-    }
-    slot.native_token = submitted.ok;
-    slot.state        = SLOT_SUBMITTED;
-    val result: io_runtime.Token = slot.native_token;
-    mutex.unlock(?driver.lock);
-    ret res[io_runtime.Token, io_error.Error].ok{result};
-}
-
-pub fun complete_native[T](driver: *Driver[T], native: *io_runtime.Completion,
-    now: time.Instant) Completion {
-    val now_ns: u64 = clock.nanos(now);
-    var result: Completion;
-    if (callback_reentry[T](driver)) {
-        result.status = STATUS_ERROR;
-        result.error  = ERROR_STATE;
-        ret result;
-    }
-    if (driver == nil || !driver.initialized || native == nil ||
-        native.kind != io_runtime.SEND_TO) {
-        result.status = STATUS_ERROR;
-        result.error  = ERROR_NATIVE;
-        ret result;
-    }
-    mutex.lock(?driver.lock);
-    apply_cancellation[T](driver);
-    val index: usize = context_index[T](driver, native.context);
-    if (index == driver.storage.send_capacity) {
-        mutex.unlock(?driver.lock);
-        result.status = STATUS_STALE;
-        result.error  = ERROR_TOKEN;
-        ret result;
-    }
-    val slot: *SendSlot = ?driver.storage.sends[index];
-    result.token = slot.token;
-    if (slot.state != SLOT_SUBMITTED ||
-        slot.native_token.index != native.token.index ||
-        slot.native_token.generation != native.token.generation) {
-        mutex.unlock(?driver.lock);
-        result.status = STATUS_STALE;
-        result.error  = ERROR_TOKEN;
-        ret result;
-    }
-    # a cancelled or timed-out operation still reports what went out before it
-    # stopped, and a datagram that went out whole was sent. anything less than
-    # the whole datagram is no packet at all
-    val whole:   bool = native.items == 1 && native.bytes == slot.length;
-    val stopped: bool = native.has_error &&
-        (native.error.kind == io_error.CANCELLED || native.error.kind == io_error.TIMEOUT);
-    var send_status: SendStatus = SEND_SENT;
-    var count:       usize      = slot.length;
-    if (!whole || (native.has_error && !stopped)) {
-        send_status = SEND_FAILED;
-        count       = 0;
-        if (stopped && native.error.kind == io_error.CANCELLED) { send_status = SEND_CANCELLED; }
-        if (stopped && native.error.kind == io_error.TIMEOUT)   { send_status = SEND_TIMED_OUT; }
-    }
-    result = complete_locked[T](driver, slot, send_status, count, now_ns);
-    mutex.unlock(?driver.lock);
-    ret result;
-}
-
-pub fun operation_snapshot[T](driver: *Driver[T], token: Token) Generated {
-    var result: Generated;
-    result.token = token;
-    if (callback_reentry[T](driver)) {
-        result.status = STATUS_ERROR;
-        result.error  = ERROR_STATE;
-        ret result;
-    }
-    if (driver == nil || !driver.initialized) {
-        result.status = STATUS_ERROR;
-        result.error  = ERROR_STATE;
-        ret result;
-    }
-    mutex.lock(?driver.lock);
-    apply_cancellation[T](driver);
-    val slot: *SendSlot = slot_for[T](driver, token);
-    if (slot != nil) {
-        result.status                = STATUS_OK;
-        result.buffer                = slot.buffer;
-        result.count                 = slot.length;
-        result.context               = slot.context;
-        result.peer                  = slot.packet.peer;
-        result.local_destination     = slot.packet.local_destination;
-        result.interface_index       = slot.packet.interface_index;
-        result.has_local_destination = slot.packet.has_local_destination;
-    }
-    or {
-        result.status = STATUS_STALE;
-        result.error  = ERROR_TOKEN;
-    }
-    mutex.unlock(?driver.lock);
-    ret result;
+# a generated datagram as std.net.async sends one, still in the caller's buffer
+pub fun native_packet(generated: *Generated) net_types.Packet {
+    var packet: net_types.Packet;
+    packet.buffer                = generated.buffer;
+    packet.capacity              = generated.count;
+    packet.length                = generated.count;
+    packet.peer                  = generated.peer;
+    packet.local_destination     = generated.local_destination;
+    packet.interface_index       = generated.interface_index;
+    packet.has_local_destination = generated.has_local_destination;
+    ret packet;
 }
 
 fun app_available[T](driver: *Driver[T]) bool {
@@ -1927,7 +1586,7 @@ pub fun finish_close[T](driver: *Driver[T]) OperationResult {
         mutex.unlock(?driver.lock);
         ret operation_error(ERROR_STATE);
     }
-    if (driver.pending_sends != 0 || driver.cancellation_calls != 0 ||
+    if (driver.cancellation_calls != 0 ||
         !stream_storage_drained(driver.streams) ||
         driver.datagrams.send_count != 0 || driver.datagrams.delivered_count != 0 ||
         !callback_close_ready[T](driver)) {
@@ -1958,7 +1617,7 @@ pub fun finish_close[T](driver: *Driver[T]) OperationResult {
 
 fun release_ready_locked[T](driver: *Driver[T]) bool {
     if (!driver.initialized || !driver.closing || driver.state != CLOSED ||
-        driver.pending_sends != 0 || driver.cancellation_calls != 0 ||
+        driver.cancellation_calls != 0 ||
         driver.operation_scope != nil || driver.cancellation.attached ||
         atomic.load(?driver.cancellation.pending) != 0 ||
         atomic.load(?driver.callback_owner) != 0 || driver.streams == nil ||
@@ -1969,17 +1628,11 @@ fun release_ready_locked[T](driver: *Driver[T]) bool {
         driver.datagrams.delivered_count != 0) {
         ret false;
     }
-    var i: usize = 0;
-    for (i < driver.storage.send_capacity) {
-        if (driver.storage.sends[i].state != SLOT_FREE) { ret false; }
-        i = i + 1;
-    }
     ret true;
 }
 
 # a successfully released driver is the only uninitialized terminal state for
-# which release is idempotent. send-slot generations remain caller-owned so a
-# delayed token cannot target the next initialization of the same record
+# which release is idempotent
 pub fun release_ready[T](driver: *Driver[T]) bool {
     if (callback_reentry[T](driver) || driver == nil) { ret false; }
     if (!driver.initialized)                          { ret driver.released; }
@@ -2008,27 +1661,15 @@ pub fun release_closed[T](driver: *Driver[T]) OperationResult {
         mutex.unlock(?driver.lock);
         ret operation_result(STATUS_BLOCKED, ERROR_CAPACITY, 0, 0, CLOSED);
     }
-    var i: usize = 0;
-    for (i < driver.storage.send_capacity) {
-        val generation: u64 = driver.storage.sends[i].generation;
-        var clean:      SendSlot;
-        clean.generation        = generation;
-        driver.storage.sends[i] = clean;
-        i                       = i + 1;
-    }
     var empty_protocol: Protocol[T];
     driver.protocol                = empty_protocol;
     driver.streams                 = nil;
     driver.datagrams               = nil;
     driver.operation_scope         = nil;
-    driver.storage.sends           = nil;
-    driver.storage.send_capacity   = 0;
     driver.config.source           = 0;
     driver.config.max_udp_payload  = 0;
     driver.config.max_close_reason = 0;
     driver.role                    = 0;
-    driver.next_slot               = 0;
-    driver.pending_sends           = 0;
     driver.cancellation_calls      = 0;
     driver.application_error       = 0;
     atomic.store(?driver.callback_owner, 0);
@@ -2058,7 +1699,6 @@ pub fun snapshot[T](driver: *Driver[T]) Snapshot {
     result.cancellation_reason = driver.cancellation_reason;
     result.application_error   = driver.application_error;
     result.active_streams      = driver.streams.active_streams;
-    result.pending_sends       = driver.pending_sends;
     result.queued_datagrams    = driver.datagrams.send_count;
     result.received_datagrams  = driver.datagrams.receive_count;
     result.initialized         = true;
@@ -2066,23 +1706,14 @@ pub fun snapshot[T](driver: *Driver[T]) Snapshot {
     ret result;
 }
 
-fun slot_free[T](driver: *Driver[T]) bool {
-    var i: usize = 0;
-    for (i < driver.storage.send_capacity) {
-        if (driver.storage.sends[i].state == SLOT_FREE) { ret true; }
-        i = i + 1;
-    }
-    ret false;
-}
-
 # whether generate at `now` would produce a datagram, answered with nothing
 # changed and nothing allocated, for a buffer of at least the connection's
 # maximum UDP payload. a host's audit uses it to find a connection that holds
 # output nobody will generate.
 #
-# false for a closed or abortively closing driver, a scope no longer active,
-# a time before the driver's last call, or no free send slot, where generate
-# answers without a datagram. true for a cancellation recorded but not yet
+# false for a closed or abortively closing driver, a scope no longer active
+# or a time before the driver's last call, where generate answers without a
+# datagram. true for a cancellation recorded but not yet
 # applied: the next call applies it, an abortive close the host must give the
 # connection a turn for, though the generate that applies it sends nothing.
 # otherwise the protocol answers, and connection.core's answer is exact but
@@ -2099,7 +1730,7 @@ pub fun pending_output[T](driver: *Driver[T], now: time.Instant) bool {
             result = true;
         }
         or (driver.operation_scope != nil && scope_active(driver.operation_scope) &&
-            now_ns >= driver.last_now_ns && slot_free[T](driver)) {
+            now_ns >= driver.last_now_ns) {
             result = callback_pending_output[T](driver, now_ns);
         }
     }

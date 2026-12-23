@@ -536,32 +536,28 @@ fun secret_clear(data: *^u8, length: usize) bool {
     ret true;
 }
 
-test core__initial_send_ownership_is_padded_and_transactional {
+test core__an_initial_is_padded_sent_once_and_sent_again_by_its_probe {
     var fixture: Fixture;
     if (!initialize(?fixture, transport.CLIENT, true, 1)) { ret 1; }
     var output:    [1200]u8;
     val generated: transport.CoreDatagram = core.generate(?fixture.engine,
         ?fixture.secrets, ?output[0], 1200, 2);
     if (generated.status != transport.STATUS_OK || generated.count != 1200 ||
-        generated.owner == 0 || fixture.adapter_attempts[0].state !=
-        handshake.ATTEMPT_PREPARED) { ret 40 + generated.error::i32; }
+        fixture.adapter_attempts[0].state != handshake.ATTEMPT_PUBLISHED ||
+        fixture.engine.recovery_state.spaces[0].len != 1) { ret 40 + generated.error::i32; }
     if (!secret_clear(?fixture.secret_send[0], 1200)) { ret 2; }
+    # the flight is sent, so there is nothing more until its probe is due. a
+    # datagram the socket dropped comes back by that same probe
     if (core.generate(?fixture.engine, ?fixture.secrets, ?output[0], 1200,
-        2).status != transport.STATUS_BLOCKED) { ret 3; }
-    if (core.complete_send(?fixture.engine, ?fixture.secrets, generated.owner,
-        transport.SEND_FAILED, 0, 3).status != transport.STATUS_OK ||
-        fixture.adapter_attempts[0].state != handshake.ATTEMPT_FREE) { ret 4; }
+        2).status != transport.STATUS_EMPTY) { ret 3; }
+    fixture.engine.idle_timer_enabled = false;
+    val pto: transport.CoreTimer = core.timer(?fixture.engine);
+    if (!pto.armed || core.on_timeout(?fixture.engine, ?fixture.secrets, pto.generation,
+        pto.deadline_ns).status != transport.STATUS_OK) { ret 4; }
     val retried: transport.CoreDatagram = core.generate(?fixture.engine,
-        ?fixture.secrets, ?output[0], 1200, 4);
+        ?fixture.secrets, ?output[0], 1200, pto.deadline_ns);
     if (retried.status != transport.STATUS_OK || retried.count != 1200 ||
-        !controller.set_limited(?fixture.path_values[0].congestion, true, false,
-        4).ok ||
-        !pacer.sync(?fixture.path_values[0].pacer, 4,
-        fixture.path_values[0].congestion.congestion_window,
-        fixture.engine.recovery_state.rtt.smoothed_ns).ok ||
-        core.complete_send(?fixture.engine, ?fixture.secrets, retried.owner,
-        transport.SEND_SENT, retried.count, 5).status != transport.STATUS_OK ||
-        fixture.engine.recovery_state.spaces[0].len != 1) { ret 5; }
+        fixture.engine.recovery_state.spaces[0].len != 2) { ret 5; }
     var published:     usize = 0;
     var attempt_index: usize = 0;
     for (attempt_index < 8) {
@@ -569,7 +565,7 @@ test core__initial_send_ownership_is_padded_and_transactional {
             handshake.ATTEMPT_PUBLISHED) { published = published + 1; }
         attempt_index = attempt_index + 1;
     }
-    if (published != 1) { ret 6; }
+    if (published != 2) { ret 6; }
     ret 0;
 }
 
@@ -587,31 +583,11 @@ test core__unvalidated_server_send_is_amplification_bounded {
     val generated: transport.CoreDatagram = core.generate(?fixture.engine,
         ?fixture.secrets, ?output[0], 1200, 4);
     if (generated.status != transport.STATUS_OK || generated.count != 1200 ||
-        core.complete_send(?fixture.engine, ?fixture.secrets, generated.owner,
-        transport.SEND_SENT, 1200, 5).status != transport.STATUS_OK ||
         fixture.path_values[0].sent_bytes != 1200) { ret 4; }
     ret 0;
 }
 
-test core__partial_udp_success_cancels_every_prepared_owner {
-    var fixture: Fixture;
-    if (!initialize(?fixture, transport.CLIENT, true, 1)) { ret 1; }
-    var output:    [1200]u8;
-    val generated: transport.CoreDatagram = core.generate(?fixture.engine,
-        ?fixture.secrets, ?output[0], 1200, 2);
-    if (generated.status != transport.STATUS_OK || generated.count == 0) { ret 2; }
-    val completed: transport.CoreResult = core.complete_send(?fixture.engine,
-        ?fixture.secrets, generated.owner, transport.SEND_SENT,
-        generated.count - 1, 3);
-    if (completed.status != transport.STATUS_ERROR ||
-        completed.state != transport.CLOSING ||
-        core.snapshot(?fixture.engine).active_owners != 0 ||
-        fixture.path_values[0].reserved_bytes != 0 ||
-        fixture.adapter_attempts[0].state != handshake.ATTEMPT_FREE) { ret 3; }
-    ret 0;
-}
-
-test core__graceful_close_preserves_send_completion_before_draining {
+test core__a_graceful_close_drains_after_its_deadline {
     var fixture: Fixture;
     if (!initialize(?fixture, transport.CLIENT, true, 1)) { ret 1; }
     var output:    [1200]u8;
@@ -619,10 +595,7 @@ test core__graceful_close_preserves_send_completion_before_draining {
         ?fixture.secrets, ?output[0], 1200, 2);
     if (generated.status != transport.STATUS_OK ||
         core.begin_close(?fixture.engine, ?fixture.secrets, false, 0, nil, 0,
-        3).state != transport.CLOSING ||
-        core.complete_send(?fixture.engine, ?fixture.secrets, generated.owner,
-        transport.SEND_SENT, generated.count, 4).status !=
-        transport.STATUS_OK) { ret 2; }
+        3).state != transport.CLOSING) { ret 2; }
     val closing: transport.CoreTimer = core.timer(?fixture.engine);
     if (!closing.armed || closing.deadline_ns != 303 ||
         core.on_timeout(?fixture.engine, ?fixture.secrets, closing.generation,
@@ -634,24 +607,22 @@ test core__graceful_close_preserves_send_completion_before_draining {
     ret 0;
 }
 
-test core__version_negotiation_releases_sent_and_prepared_initial_ownership {
+test core__version_negotiation_releases_sent_initial_ownership {
     var fixture: Fixture;
     if (!initialize(?fixture, transport.CLIENT, true, 1)) { ret 1; }
     var output: [1200]u8;
     val sent:   transport.CoreDatagram = core.generate(?fixture.engine,
         ?fixture.secrets, ?output[0], 1200, 2);
-    if (sent.status != transport.STATUS_OK ||
-        core.complete_send(?fixture.engine, ?fixture.secrets, sent.owner,
-        transport.SEND_SENT, sent.count, 3).status != transport.STATUS_OK) {
+    if (sent.status != transport.STATUS_OK) {
         ret 2;
     }
     fixture.engine.idle_timer_enabled = false;
     val pto: transport.CoreTimer = core.timer(?fixture.engine);
     if (!pto.armed || core.on_timeout(?fixture.engine, ?fixture.secrets,
         pto.generation, pto.deadline_ns).status != transport.STATUS_OK) { ret 3; }
-    val prepared: transport.CoreDatagram = core.generate(?fixture.engine,
+    val probed: transport.CoreDatagram = core.generate(?fixture.engine,
         ?fixture.secrets, ?output[0], 1200, pto.deadline_ns);
-    if (prepared.status != transport.STATUS_OK) { ret 4; }
+    if (probed.status != transport.STATUS_OK) { ret 4; }
 
     var offered: [4]u8;
     binary.put_uint(?offered[0], packet.VERSION_2::u64, 4, binary.BIG);
@@ -691,9 +662,7 @@ test core__authenticated_retry_rotates_initial_identity_and_ownership {
     var output: [1200]u8;
     val sent:   transport.CoreDatagram = core.generate(?fixture.engine,
         ?fixture.secrets, ?output[0], 1200, 2);
-    if (sent.status != transport.STATUS_OK ||
-        core.complete_send(?fixture.engine, ?fixture.secrets, sent.owner,
-        transport.SEND_SENT, sent.count, 3).status != transport.STATUS_OK) {
+    if (sent.status != transport.STATUS_OK) {
         ret 2;
     }
 
@@ -754,9 +723,7 @@ test core__abortive_close_drains_ownership_before_secret_teardown {
     var output:    [1200]u8;
     val generated: transport.CoreDatagram = core.generate(?fixture.engine,
         ?fixture.secrets, ?output[0], 1200, 2);
-    if (generated.status != transport.STATUS_OK ||
-        core.complete_send(?fixture.engine, ?fixture.secrets, generated.owner,
-        transport.SEND_SENT, generated.count, 3).status != transport.STATUS_OK) {
+    if (generated.status != transport.STATUS_OK) {
         ret 2;
     }
     val closed: transport.CoreResult = core.begin_close(?fixture.engine,
@@ -1054,46 +1021,16 @@ test core__a_refusal_reports_every_field_it_did_not_set {
     ret 0;
 }
 
-test core__send_completion_after_space_discard_does_not_fail_protocol {
-    var fixture: Fixture;
-    if (!initialize(?fixture, transport.CLIENT, true, 1)) { ret 1; }
-    var output:    [1200]u8;
-    val generated: transport.CoreDatagram = core.generate(?fixture.engine,
-        ?fixture.secrets, ?output[0], 1200, 2);
-    if (generated.status != transport.STATUS_OK || generated.count == 0) { ret 2; }
-    val discarded: recovery.DiscardResult = recovery.discard_space(
-        ?fixture.engine.recovery_state, packet.SPACE_INITIAL, 3,
-        ?fixture.recovery_events[0], 8);
-    if (!discarded.ok || fixture.engine.recovery_state.spaces[0].active) { ret 3; }
-    val completed: transport.CoreResult = core.complete_send(?fixture.engine,
-        ?fixture.secrets, generated.owner, transport.SEND_SENT,
-        generated.count, 4);
-    if (completed.status != transport.STATUS_OK ||
-        core.snapshot(?fixture.engine).active_owners != 0 ||
-        fixture.path_values[0].recovery_bytes_in_flight != 0 ||
-        fixture.path_values[0].recovery_owners != 0 ||
-        fixture.adapter_attempts[0].state != handshake.ATTEMPT_FREE) { ret 4; }
-    ret 0;
-}
-
 test core__owner_and_history_chunks_are_held_only_while_packets_are_in_flight {
     var fixture: Fixture;
     if (!initialize_with_fault(?fixture, transport.CLIENT, true, 1, MODE_ON_DEMAND) ||
         fixture.engine.owners != nil || fixture.engine.owner_capacity != 0 ||
         fixture.engine.recovery_state.spaces[0].packets != nil) { ret 1; }
-    val baseline: usize                  = supply.held(?fixture.chunk_account, supply.SEND);
+    # the handshake's first poll takes a chunk of its own, before any is spent
+    if (core.poll_handshake(?fixture.engine, ?fixture.secrets, 2).status !=
+        transport.STATUS_OK) { ret 2; }
+    val baseline: usize = supply.held(?fixture.chunk_account, supply.SEND);
     var output:   [1200]u8;
-    val first:    transport.CoreDatagram = core.generate(?fixture.engine,
-        ?fixture.secrets, ?output[0], 1200, 2);
-    if (first.status != transport.STATUS_OK || fixture.engine.owners == nil ||
-        fixture.engine.history_blocks[0].data == nil ||
-        fixture.engine.history_blocks[2].data != nil ||
-        supply.held(?fixture.chunk_account, supply.SEND) != baseline + 3) { ret 2; }
-    # a failed send leaves nothing in flight, so both chunks go back
-    if (core.complete_send(?fixture.engine, ?fixture.secrets, first.owner,
-        transport.SEND_FAILED, 0, 3).status != transport.STATUS_OK ||
-        fixture.engine.owners != nil || fixture.engine.history_blocks[0].data != nil ||
-        supply.held(?fixture.chunk_account, supply.SEND) != baseline + 1) { ret 3; }
     # with the send budget spent, the frame goes back and generate waits
     var from: ranges.Source = ranges.Source{provider: ?fixture.chunk_pool.provider,
         account: ?fixture.chunk_account, lane: supply.SEND};
@@ -1133,22 +1070,27 @@ test core__owner_and_history_chunks_are_held_only_while_packets_are_in_flight {
     val sent: transport.CoreDatagram = core.generate(?fixture.engine,
         ?fixture.secrets, ?output[0], 1200, 6);
     if (sent.status != transport.STATUS_OK ||
-        core.complete_send(?fixture.engine, ?fixture.secrets, sent.owner,
-        transport.SEND_SENT, sent.count, 7).status != transport.STATUS_OK ||
         fixture.engine.owners == nil || fixture.engine.owners_active != 1 ||
-        fixture.engine.recovery_state.spaces[0].len != 1) { ret 6; }
+        fixture.engine.recovery_state.spaces[0].len != 1 ||
+        fixture.engine.history_blocks[0].data == nil ||
+        fixture.engine.history_blocks[2].data != nil) { ret 6; }
     for (count > 0) {
         count = count - 1;
         supply.give(?from, held[count]);
     }
+    if (supply.held(?fixture.chunk_account, supply.SEND) != baseline + 2) { ret 9; }
+    # an abortive close settles the flight, so both chunks go back
+    if (core.begin_close(?fixture.engine, ?fixture.secrets, true, 0, nil, 0,
+        8).state != transport.CLOSED || fixture.engine.owners != nil ||
+        fixture.engine.history_blocks[0].data != nil ||
+        supply.held(?fixture.chunk_account, supply.SEND) > baseline) { ret 10; }
     ret 0;
 }
 
 #[testing]
 fun same_datagram(a: transport.CoreDatagram, b: transport.CoreDatagram,
     a_bytes: *u8, b_bytes: *u8) bool {
-    if (a.status != b.status || a.count != b.count || a.owner != b.owner ||
-        a.error != b.error) { ret false; }
+    if (a.status != b.status || a.count != b.count || a.error != b.error) { ret false; }
     var i: usize = 0;
     for (i < a.count) {
         if (a_bytes[i] != b_bytes[i]) { ret false; }
@@ -1176,56 +1118,34 @@ test core__asking_whether_output_is_pending_changes_nothing_generate_sends {
         core.generate(?plain.engine, ?plain.secrets, ?plain_out[0], 1200, 2),
         ?asked_out[0], ?plain_out[0])) { ret 3; }
     # the provider was polled quiet, so the answer is the plan's from here: the
-    # prepared Initial holds the next send back
+    # Initial is sent and nothing waits behind it
     if (core.handshake_pending(?asked.engine) ||
         core.pending_output(?asked.engine, ?asked.secrets, 3)) { ret 4; }
     val held: transport.CoreDatagram = core.generate(?asked.engine, ?asked.secrets,
         ?asked_out[0], 1200, 3);
-    if (held.status != transport.STATUS_BLOCKED || !same_datagram(held,
+    if (held.status != transport.STATUS_EMPTY || !same_datagram(held,
         core.generate(?plain.engine, ?plain.secrets, ?plain_out[0], 1200, 3),
         ?asked_out[0], ?plain_out[0])) { ret 5; }
-    # a failed send gives the crypto back to be sent again
-    if (core.complete_send(?asked.engine, ?asked.secrets, first.owner,
-        transport.SEND_FAILED, 0, 4).status != transport.STATUS_OK ||
-        core.complete_send(?plain.engine, ?plain.secrets, first.owner,
-        transport.SEND_FAILED, 0, 4).status != transport.STATUS_OK) { ret 6; }
-    var now: u64 = 5;
-    for (now < 8) {
+    # the probe sends the crypto again
+    asked.engine.idle_timer_enabled = false;
+    plain.engine.idle_timer_enabled = false;
+    val pto: transport.CoreTimer = core.timer(?asked.engine);
+    if (!pto.armed || core.on_timeout(?asked.engine, ?asked.secrets,
+        pto.generation, pto.deadline_ns).status != transport.STATUS_OK ||
+        core.on_timeout(?plain.engine, ?plain.secrets, core.timer(?plain.engine).generation,
+        pto.deadline_ns).status != transport.STATUS_OK) { ret 6; }
+    val due: u64 = pto.deadline_ns;
+    var now: u64 = due;
+    for (now < due + 3) {
         core.pending_output(?asked.engine, ?asked.secrets, now + 100);
         now = now + 1;
     }
-    if (!core.pending_output(?asked.engine, ?asked.secrets, 8)) { ret 7; }
+    if (!core.pending_output(?asked.engine, ?asked.secrets, due + 3)) { ret 7; }
     val again: transport.CoreDatagram = core.generate(?asked.engine, ?asked.secrets,
-        ?asked_out[0], 1200, 8);
+        ?asked_out[0], 1200, due + 3);
     if (again.status != transport.STATUS_OK || !same_datagram(again,
-        core.generate(?plain.engine, ?plain.secrets, ?plain_out[0], 1200, 8),
+        core.generate(?plain.engine, ?plain.secrets, ?plain_out[0], 1200, due + 3),
         ?asked_out[0], ?plain_out[0])) { ret 8; }
-    ret 0;
-}
-
-test core__a_receive_before_the_send_completion_keeps_the_history_lent {
-    var fixture: Fixture;
-    if (!initialize_with_fault(?fixture, transport.CLIENT, true, 1, MODE_ON_DEMAND)) { ret 1; }
-    var output: [1200]u8;
-    val first:  transport.CoreDatagram = core.generate(?fixture.engine,
-        ?fixture.secrets, ?output[0], 1200, 2);
-    if (first.status != transport.STATUS_OK || fixture.engine.history_blocks[0].data == nil) {
-        ret 2;
-    }
-    # nothing is tracked yet, and a datagram lands before the host reports the send
-    var ignored: [1]u8;
-    var input:   transport.CoreInput = transport.CoreInput{
-        local: fixture.engine.config.local, peer: fixture.engine.config.peer,
-        data:  ?ignored[0], length: 1, received_at_ns: 3, ecn: 0
-    };
-    val received: transport.CoreResult = core.receive(?fixture.engine, ?fixture.secrets, ?input);
-    if (received.status == transport.STATUS_ERROR ||
-        fixture.engine.history_blocks[0].data == nil ||
-        fixture.engine.recovery_state.spaces[0].packets == nil) { ret 3; }
-    if (core.complete_send(?fixture.engine, ?fixture.secrets, first.owner,
-        transport.SEND_SENT, first.count, 4).status != transport.STATUS_OK ||
-        fixture.engine.recovery_state.spaces[0].len != 1 ||
-        fixture.engine.history_blocks[0].data == nil) { ret 4; }
     ret 0;
 }
 
