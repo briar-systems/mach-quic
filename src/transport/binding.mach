@@ -221,18 +221,6 @@ fun on_generate(binding: *Binding, output: *u8, capacity: usize,
     ret result;
 }
 
-fun on_complete_send(binding: *Binding, owner: u64,
-    status: transport_api.SendStatus, count: usize,
-    now_ns: u64) transport_api.CoreResult {
-    if (!bound(binding)) { ret refused(); }
-    if (!lend(binding))  { ret busy(binding); }
-    val result: transport_api.CoreResult = core_api.complete_send(binding.core,
-        binding.secrets, owner, status, count, now_ns);
-    give_back(binding);
-    reconcile_routes(binding);
-    ret result;
-}
-
 fun on_begin_close(binding: *Binding, abortive: bool, application_error: u64,
     reason: *u8, reason_length: usize,
     now_ns: u64) transport_api.CoreResult {
@@ -483,7 +471,6 @@ pub fun protocol(binding: *Binding) transport_api.Protocol[Binding] {
     value.receive        = on_receive;
     value.timeout        = on_timeout;
     value.generate       = on_generate;
-    value.complete_send  = on_complete_send;
     value.begin_close    = on_begin_close;
     value.close_ready    = on_close_ready;
     value.finish_close   = on_finish_close;

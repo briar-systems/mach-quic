@@ -60,7 +60,6 @@ pub val CONNECTION_ID_CAPACITY:       usize = binding_api.ROUTING_ID_CAPACITY;
 pub val OWNER_CAPACITY:               usize = 16;
 pub val TOKEN_CAPACITY:               usize = 512;
 pub val PARAMETER_CAPACITY:           usize = 512;
-pub val SEND_CAPACITY:                usize = 4;
 
 pub def Stage: u8;
 pub val STAGE_OK:             Stage = 0;
@@ -213,7 +212,6 @@ pub rec Storage {
     datagrams: datagram_api.Queue;
     # handshake-only state, held until the core confirms the handshake
     handshake_block:          chunks_api.Block;
-    sends:                    [SEND_CAPACITY]transport_api.SendSlot;
     supported_versions:       [2]u32;
     close_reason:             [256]u8;
     ack_application:          [32]ack_api.Range;
@@ -996,19 +994,16 @@ fun finish(c: *Connection, config: *Config, role: transport_api.Role,
         source:           config.source, max_udp_payload: config.max_udp_payload,
         max_close_reason: 256
     };
-    val driver_storage: transport_api.Storage = transport_api.Storage{
-        sends: ?c.storage.sends[0], send_capacity: SEND_CAPACITY
-    };
     var started: bool = false;
     if (role == transport_api.CLIENT) {
         started = transport_api.init_client[binding_api.Binding](?c.driver,
             driver_config, binding_api.protocol(?c.binding), ?c.storage.streams,
-            ?c.storage.datagrams, scope, driver_storage);
+            ?c.storage.datagrams, scope);
     }
     or {
         started = transport_api.init_server[binding_api.Binding](?c.driver,
             driver_config, binding_api.protocol(?c.binding), ?c.storage.streams,
-            ?c.storage.datagrams, scope, driver_storage);
+            ?c.storage.datagrams, scope);
     }
     if (!started) {
         value.stage = STAGE_DRIVER;

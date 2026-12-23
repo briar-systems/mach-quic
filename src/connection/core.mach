@@ -34,6 +34,7 @@ use std.types.bool.false;
 use std.types.bool.true;
 use std.types.error.err;
 use std.types.size.usize;
+use tls.secret_copy;
 
 pub val NO_ERROR:                  u64 = 0x00;
 pub val INTERNAL_ERROR:            u64 = 0x01;
@@ -316,7 +317,6 @@ pub rec Core {
     retry_source_connection_id: packet.ConnectionId;
     packet_numbers:             [3]u64;
     expected_packet_numbers:    [3]u64;
-    ack_prepared:               [3]bool;
     # NEW_TOKEN payloads, each in a chunk held only while it is waiting: the
     # client's until the owner takes it, the server's until it is acknowledged
     received_token:            supply.Chunk;
@@ -388,7 +388,6 @@ pub rec Core {
     handshake_done_queued:  bool;
     peer_close_received:    bool;
     send_token_queued:      bool;
-    send_token_prepared:    bool;
     idle_timer_enabled:     bool;
     initialized:            bool;
     closing:                bool;
@@ -1947,21 +1946,7 @@ fun history_ready(core: *Core, space: u8) bool {
     ret true;
 }
 
-# a prepared owner in `space` still has to enter the history at its send
-# completion, so the history is spoken for until every owner there has settled
-fun space_has_prepared_owner(core: *Core, space: u8) bool {
-    var i: usize = 0;
-    for (i < core.owner_capacity) {
-        if (core.owners[i].state == OWNER_PREPARED && core.owners[i].space == space) {
-            ret true;
-        }
-        i = i + 1;
-    }
-    ret false;
-}
-
-# gives back taken tables once nothing is in them. a space's history is
-# reclaimable only when nothing sent or about to be sent is tracked in it
+# gives back taken tables once nothing is in them
 fun settle_flight(core: *Core) {
     if (core.owner_block.data != nil && core.owners_active == 0) {
         core.owners         = nil;
@@ -1973,8 +1958,7 @@ fun settle_flight(core: *Core) {
     for (i < 3) {
         val space: u8 = packet.SPACE_INITIAL + i::u8;
         if (core.history_blocks[i].data != nil &&
-            recovery.tracked(?core.recovery_state, space) == 0 &&
-            !space_has_prepared_owner(core, space)) {
+            recovery.tracked(?core.recovery_state, space) == 0) {
             recovery.reclaim_history(?core.recovery_state, space);
             chunks.give_block(source_of(core), ?core.history_blocks[i]);
             refresh_owned(core, OWNED_HISTORY + i);
@@ -2204,7 +2188,6 @@ fun terminal_owner(core: *Core, secrets: *Secrets,
         core.handshake_done_queued = true;
     }
     if (owner.kind == OWNER_NEW_TOKEN) {
-        core.send_token_prepared = false;
         if (event.kind == recovery.EVENT_ACKED) {
             give_token(core, supply.SEND, ?core.send_token);
             core.send_token_length = 0;
@@ -2301,42 +2284,6 @@ fun apply_mtu(core: *Core, transport_path: *path_api.Path,
         pacer_config(mtu.current_mtu::u64), now_ns,
         transport_path.congestion.congestion_window,
         core.recovery_state.rtt.smoothed_ns).ok;
-}
-
-fun terminal_discarded_owner(core: *Core, secrets: *Secrets,
-    owner: *Owner, now_ns: u64) bool {
-    if (owner.kind == OWNER_CRYPTO &&
-        handshake_api.on_terminal_scoped(secrets.handshake, core.config.source,
-        owner.token.handshake, handshake_api.TERMINAL_LOST).status !=
-        handshake_api.STATUS_OK) { ret false; }
-    if (owner.kind == OWNER_STREAM &&
-        stream_api.on_terminal_scoped(core.streams, core.config.source,
-        owner.token.stream, stream_api.TERMINAL_LOST).status !=
-        stream_api.STATUS_OK) { ret false; }
-    if (owner.kind == OWNER_CID_RETIREMENT &&
-        cid_api.retirement_terminal_scoped(core.cids, core.config.source,
-        owner.token.cid_retirement, false).status != cid_api.STATUS_OK) {
-        ret false;
-    }
-    if (owner.kind == OWNER_NEW_CID &&
-        cid_api.advertisement_terminal_scoped(core.cids, core.config.source,
-        owner.token.cid_retirement, false).status != cid_api.STATUS_OK) {
-        ret false;
-    }
-    if (owner.kind == OWNER_HANDSHAKE_DONE) {
-        core.handshake_done_queued = true;
-    }
-    if (owner.kind == OWNER_NEW_TOKEN) {
-        core.send_token_prepared = false;
-        core.send_token_queued   = true;
-    }
-    if (core.role == transport_api.SERVER &&
-        owner.level == handshake_api.HANDSHAKE &&
-        !discard_initial_keys(core, secrets)) {
-        ret false;
-    }
-    free_owner(core, owner);
-    ret true;
 }
 
 fun apply_recovery_events(core: *Core, secrets: *Secrets, count: usize, now_ns: u64,
@@ -2778,13 +2725,6 @@ fun apply_plaintext(core: *Core, secrets: *Secrets,
 fun restart_client(core: *Core, secrets: *Secrets, value: negotiation_api.Result,
     now_ns: u64) bool {
     if (value.status != negotiation_api.STATUS_RESTART) { ret false; }
-    var owner_index: usize = 0;
-    for (owner_index < core.owner_capacity) {
-        if (core.owners[owner_index].state == OWNER_PREPARED &&
-            !cancel_payload(core, secrets,
-            ?core.owners[owner_index])) { ret false; }
-        owner_index = owner_index + 1;
-    }
     val before:  u64                    = core.recovery_state.bytes_in_flight::u64;
     val retried: recovery.DiscardResult = recovery.on_retry(?core.recovery_state,
         now_ns, core.storage.recovery_events, core.storage.recovery_event_capacity);
@@ -3153,8 +3093,7 @@ pub fun queue_new_token(core: *Core, data: *u8, length: usize) transport_api.Sta
         length == 0 || length > supply.BYTES || !borrowed_disjoint(core, input)) {
         ret transport_api.STATUS_ERROR;
     }
-    if (core.send_token_queued || core.send_token_prepared ||
-        core.send_token.data != nil) { ret transport_api.STATUS_EARLY; }
+    if (core.send_token_queued || core.send_token.data != nil) { ret transport_api.STATUS_EARLY; }
     if (!take_token(core, supply.SEND, length, ?core.send_token)) {
         ret transport_api.STATUS_BLOCKED;
     }
@@ -3542,20 +3481,8 @@ fun place_owner(core: *Core, claimed: *Owner) *Owner {
     ret nil;
 }
 
-fun has_prepared_owner(core: *Core) bool {
-    var i: usize = 0;
-    for (i < core.owner_capacity) {
-        if (core.owners[i].state == OWNER_PREPARED) { ret true; }
-        i = i + 1;
-    }
-    ret false;
-}
-
 fun cancel_payload(core: *Core, secrets: *Secrets, owner: *Owner) bool {
     var ok: bool = true;
-    if (owner.kind == OWNER_ACK) {
-        core.ack_prepared[space_index(owner.space)] = false;
-    }
     if (owner.kind == OWNER_CRYPTO) {
         ok = handshake_api.cancel_prepared_scoped(secrets.handshake, core.config.source, owner.token.handshake).status == handshake_api.STATUS_OK;
     }
@@ -3590,8 +3517,7 @@ fun cancel_payload(core: *Core, secrets: *Secrets, owner: *Owner) bool {
         core.handshake_done_queued = true;
     }
     if (owner.kind == OWNER_NEW_TOKEN) {
-        core.send_token_prepared = false;
-        core.send_token_queued   = true;
+        core.send_token_queued = true;
     }
     if (owner.kind == OWNER_MTU_PROBE) {
         if (owner.path_send.source != 0) {
@@ -3808,8 +3734,7 @@ fun select_frame(core: *Core, secrets: *Secrets, now_ns: u64, maximum: usize,
     for (space <= packet.SPACE_APPLICATION) {
         val index: usize               = space_index(space);
         val level: handshake_api.Level = level_for_space(core, secrets, space);
-        if (level != 0 && !core.ack_prepared[index] &&
-            ack_api.ack_due(?core.acknowledgements, space, now_ns)) {
+        if (level != 0 && ack_api.ack_due(?core.acknowledgements, space, now_ns)) {
             choice.ack_size = ack_api.frame_size(?core.acknowledgements, space, now_ns,
                 core.storage.frame_ack_capacity);
             if (choice.ack_size == 0) { ret false; }
@@ -3858,8 +3783,7 @@ fun select_frame(core: *Core, secrets: *Secrets, now_ns: u64, maximum: usize,
         ret true;
     }
 
-    if (application == handshake_api.APPLICATION && core.send_token_queued &&
-        !core.send_token_prepared) {
+    if (application == handshake_api.APPLICATION && core.send_token_queued) {
         choice.value.kind = frame.NEW_TOKEN;
         choice.value.data = packet.Span{data: core.send_token.data,
             len: core.send_token_length};
@@ -4020,7 +3944,6 @@ fun take_frame(core: *Core, secrets: *Secrets, owner: *Owner, choice: *Choice,
         owner.ack_largest           = built.largest_acknowledged;
         owner.ack_update_generation = pending_update_generation(core,
             secrets, choice.space, built.largest_acknowledged);
-        core.ack_prepared[space_index(choice.space)] = true;
         ret TAKEN;
     }
     if (source == SOURCE_CRYPTO) {
@@ -4048,8 +3971,7 @@ fun take_frame(core: *Core, secrets: *Secrets, owner: *Owner, choice: *Choice,
         ret TAKEN;
     }
     if (source == SOURCE_NEW_TOKEN) {
-        core.send_token_queued   = false;
-        core.send_token_prepared = true;
+        core.send_token_queued = false;
         ret TAKEN;
     }
     if (source == SOURCE_NEW_CID) {
@@ -4376,10 +4298,6 @@ pub fun generate(core: *Core, secrets: *Secrets, output: *u8,
             ret result;
         }
     }
-    if (has_prepared_owner(core)) {
-        result.status = transport_api.STATUS_BLOCKED;
-        ret result;
-    }
     # the caller is generating now, so a pacing wake has served its purpose
     core.pace_deadline_ns = 0;
     val available: usize = send_available(core, capacity);
@@ -4537,12 +4455,7 @@ pub fun generate(core: *Core, secrets: *Secrets, output: *u8,
     owner.path_send = reserved.token;
     # the secret plaintext lives only across the seal: the scratch it sits in
     # is shared with every connection on this pump
-    var secret_index: usize = 0;
-    for (secret_index < plaintext.len) {
-        secrets.storage.send_plaintext[secret_index] =
-            core.storage.send_plaintext[secret_index];
-        secret_index = secret_index + 1;
-    }
+    secret_copy.conceal(secrets.storage.send_plaintext, core.storage.send_plaintext, plaintext.len);
     var sealed: protection.Result;
     if (owner.level == handshake_api.APPLICATION) {
         owner.send_generation = secrets.application_send.generation;
@@ -4569,13 +4482,12 @@ pub fun generate(core: *Core, secrets: *Secrets, output: *u8,
         ret result;
     }
     core.packet_numbers[index] = number + 1;
-    recovery.note_prepared(?core.recovery_state, plan.space, number);
-    owner.packet_number    = number;
-    owner.bytes            = packet_size;
-    owner.space            = plan.space;
-    owner.ack_eliciting    = ack_eliciting;
-    owner.in_flight        = in_flight;
-    owner.growth_permitted = in_flight &&
+    owner.packet_number        = number;
+    owner.bytes                = packet_size;
+    owner.space                = plan.space;
+    owner.ack_eliciting        = ack_eliciting;
+    owner.in_flight            = in_flight;
+    owner.growth_permitted     = in_flight &&
         (owner.pto_probe || packet_size::u64 >=
         transport_path.congestion.congestion_window -
         transport_path.recovery_bytes_in_flight);
@@ -4586,12 +4498,20 @@ pub fun generate(core: *Core, secrets: *Secrets, output: *u8,
         result.error  = NO_VIABLE_PATH;
         ret result;
     }
+    if (!record_sent(core, secrets, owner, now_ns)) {
+        if (owner.state == OWNER_PREPARED) { cancel_payload(core, secrets, owner); }
+        val failed: transport_api.CoreResult = fail(core, INTERNAL_ERROR, now_ns);
+        result.status = transport_api.STATUS_ERROR;
+        result.error  = INTERNAL_ERROR;
+        result.state  = failed.state;
+        ret result;
+    }
+    settle_flight(core);
     result.status = transport_api.STATUS_OK;
     result.state  = core.state;
     result.local  = ip_endpoint(endpoint.local);
     result.peer   = ip_endpoint(endpoint.peer);
     result.count  = sealed.written;
-    result.owner  = owner.owner;
     ret result;
 }
 
@@ -4642,7 +4562,6 @@ pub fun pending_output(core: *Core, secrets: *Secrets, now_ns: u64) bool {
     if (core.state == transport_api.CLOSED || (core.closing && !core.close_queued)) { ret false; }
     if (still_idle(core, now_ns))                                                   { ret false; }
     if (handshake_pending(core))                                                    { ret true; }
-    if (has_prepared_owner(core))                                                   { ret false; }
     val selected: path_api.PathResult = selected_path(core);
     if (selected.status != path_api.STATUS_OK ||
         selected.handle.index >= core.paths.storage.path_capacity) { ret false; }
@@ -4684,14 +4603,8 @@ fun confirm_update_response(secrets: *Secrets, owner: *Owner) bool {
 fun publish_payload(core: *Core, secrets: *Secrets, owner: *Owner,
     now_ns: u64) bool {
     if (owner.kind == OWNER_ACK) {
-        core.ack_prepared[space_index(owner.space)] = false;
-        if (!confirm_update_response(secrets, owner)) { ret false; }
-        # a packet received between preparing this ack and its completion
-        # supersedes its generation; the sent ack stays valid and the newer
-        # pending state must survive, so a stale publication is not a failure
-        ack_api.on_ack_sent(?core.acknowledgements, owner.space,
-            owner.ack_generation);
-        ret true;
+        ret confirm_update_response(secrets, owner) &&
+            ack_api.on_ack_sent(?core.acknowledgements, owner.space, owner.ack_generation);
     }
     if (owner.kind == OWNER_CRYPTO) {
         ret handshake_api.publish_scoped(secrets.handshake, core.config.source, owner.token.handshake).status == handshake_api.STATUS_OK;
@@ -4717,47 +4630,11 @@ fun publish_payload(core: *Core, secrets: *Secrets, owner: *Owner,
     ret true;
 }
 
-pub fun complete_send(core: *Core, secrets: *Secrets, owner_id: u64,
-    status: transport_api.SendStatus, count: usize,
-    now_ns: u64) transport_api.CoreResult {
-    val result: transport_api.CoreResult = complete_send_unsettled(core, secrets, owner_id, status, count, now_ns);
-    if (core_record_valid(core) && core.initialized) { settle_flight(core); }
-    ret result;
-}
-
-fun complete_send_unsettled(core: *Core, secrets: *Secrets, owner_id: u64,
-    status: transport_api.SendStatus, count: usize,
-    now_ns: u64) transport_api.CoreResult {
-    if (!core_record_valid(core) || !secret_record_valid(secrets) || !core.initialized ||
-        !secrets.initialized || core.destroyed || secrets.destroyed ||
-        now_ns < core.last_now_ns) {
-        ret core_refused(INTERNAL_ERROR);
-    }
-    val owner: *Owner = owner_by_id(core, owner_id);
+# commits a sealed packet as sent: its frames, its congestion and pacing cost
+# and its place in the history. false when a component refuses, which leaves
+# the connection to be failed
+fun record_sent(core: *Core, secrets: *Secrets, owner: *Owner, now_ns: u64) bool {
     core.last_now_ns = now_ns;
-    wake(core);
-    if (owner == nil || owner.state != OWNER_PREPARED) {
-        ret core_result(core, transport_api.STATUS_STALE, 0);
-    }
-    if (status != transport_api.SEND_SENT) {
-        if (!cancel_payload(core, secrets, owner)) {
-            ret fail(core, INTERNAL_ERROR, now_ns);
-        }
-        ret core_result(core, transport_api.STATUS_OK, 0);
-    }
-    if (count != owner.bytes) {
-        if (!cancel_payload(core, secrets, owner)) {
-            ret fail(core, INTERNAL_ERROR, now_ns);
-        }
-        ret fail(core, INTERNAL_ERROR, now_ns);
-    }
-    if (owner.path.source == 0 || owner.path.index >=
-        core.paths.storage.path_capacity ||
-        !core.paths.storage.paths[owner.path.index].valid ||
-        core.paths.storage.paths[owner.path.index].generation !=
-        owner.path.generation) {
-        ret fail(core, INTERNAL_ERROR, now_ns);
-    }
     val transport_path: *path_api.Path =
         ?core.paths.storage.paths[owner.path.index];
     if (pacer_api.publish(?transport_path.pacer, owner.pacer, now_ns,
@@ -4766,7 +4643,7 @@ fun complete_send_unsettled(core: *Core, secrets: *Secrets, owner_id: u64,
         path_api.publish_send_scoped(core.paths, core.config.source,
         owner.path_send).status != path_api.STATUS_OK ||
         !publish_payload(core, secrets, owner, now_ns)) {
-        ret fail(core, INTERNAL_ERROR, now_ns);
+        ret false;
     }
     if (owner.ack_eliciting &&
         core.last_received_ns >= core.last_activity_ns) {
@@ -4775,21 +4652,14 @@ fun complete_send_unsettled(core: *Core, secrets: *Secrets, owner_id: u64,
     if (!owner.ack_eliciting && owner.kind == OWNER_CLOSE) {
         core.close_transmissions = core.close_transmissions + 1;
     }
-    val space_idx: usize = space_index(owner.space);
-    if (!core.recovery_state.spaces[space_idx].active) {
-        if (!terminal_discarded_owner(core, secrets, owner, now_ns)) {
-            ret fail(core, INTERNAL_ERROR, now_ns);
-        }
-        ret core_result(core, transport_api.STATUS_OK, 0);
-    }
     if (!owner.ack_eliciting) {
         # the peer may acknowledge this number, so recovery must know it was sent
         if (!recovery.on_untracked_sent(?core.recovery_state, owner.space,
             owner.packet_number, now_ns).ok) {
-            ret fail(core, INTERNAL_ERROR, now_ns);
+            ret false;
         }
         free_owner(core, owner);
-        ret core_result(core, transport_api.STATUS_OK, 0);
+        ret true;
     }
     val recovery_path: path_api.Handle = path_api.Handle{
         source:     owner.path_send.source, index: owner.path_send.path_index,
@@ -4797,12 +4667,12 @@ fun complete_send_unsettled(core: *Core, secrets: *Secrets, owner_id: u64,
     };
     if (path_api.retain_recovery_scoped(core.paths, core.config.source,
         recovery_path).status != path_api.STATUS_OK) {
-        ret fail(core, INTERNAL_ERROR, now_ns);
+        ret false;
     }
     if (path_api.recovery_sent_scoped(core.paths, core.config.source, recovery_path,
         owner.bytes::u64).status != path_api.STATUS_OK) {
         path_api.release_recovery_scoped(core.paths, core.config.source, recovery_path);
-        ret fail(core, INTERNAL_ERROR, now_ns);
+        ret false;
     }
     val sent: recovery.OperationResult = recovery.on_packet_sent(
         ?core.recovery_state, owner.space, recovery.SentPacket{
@@ -4818,15 +4688,15 @@ fun complete_send_unsettled(core: *Core, secrets: *Secrets, owner_id: u64,
         path_api.recovery_terminal_scoped(core.paths, core.config.source, recovery_path,
             owner.bytes::u64);
         path_api.release_recovery_scoped(core.paths, core.config.source, recovery_path);
-        ret fail(core, INTERNAL_ERROR, now_ns);
+        ret false;
     }
     owner.state = OWNER_SENT;
     if (core.role == transport_api.SERVER &&
         owner.level == handshake_api.HANDSHAKE &&
         !discard_initial_keys(core, secrets)) {
-        ret fail(core, INTERNAL_ERROR, now_ns);
+        ret false;
     }
-    ret core_result(core, transport_api.STATUS_OK, 0);
+    ret true;
 }
 
 fun timer_candidate(armed: *bool, deadline: *u64, kind: *u8,
@@ -4934,19 +4804,12 @@ fun compute_timer(core: *Core) transport_api.CoreTimer {
 # releases every owner and closes the managers even when a step fails, so a
 # draining connection always reaches CLOSED and the owner can finish it
 fun terminal_drain(core: *Core, secrets: *Secrets, now_ns: u64) bool {
-    var ok: bool  = true;
-    var i:  usize = 0;
-    for (i < core.owner_capacity) {
-        if (core.owners[i].state == OWNER_PREPARED) {
-            ok = cancel_payload(core, secrets, ?core.owners[i]) && ok;
-        }
-        i = i + 1;
-    }
     val discarded: recovery.DiscardResult = recovery.discard_all(
         ?core.recovery_state, now_ns, core.storage.recovery_events,
         core.storage.recovery_event_capacity);
     if (!discarded.ok) { ret false; }
-    i = 0;
+    var ok: bool  = true;
+    var i:  usize = 0;
     for (i < discarded.event_count) {
         ok = terminal_owner(core, secrets,
             ?core.storage.recovery_events[i], now_ns, false) && ok;

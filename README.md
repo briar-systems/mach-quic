@@ -508,22 +508,21 @@ packet numbers and unauthenticated paths publish no frame effects. The core
 enforces per-path pre-authentication amplification limits, peer transport
 parameters, stream and connection flow control, connection-ID limits, path
 validation, congestion admission, pacing, DPLPMTUD, and packet-history capacity.
-Generated datagrams have one opaque owner. `complete_send` either cancels the
-entire preparation or atomically transfers its frame, path, pacing, and recovery
-ownership after a full UDP send. RTT, congestion, or migration changes between
-generation and completion do not invalidate that exact send transaction. ACK,
+A datagram is sent once `generate` returns it: its frame, path, pacing, and
+recovery ownership are committed in the same call, at the instant the caller
+gave. Nothing is owed for it afterwards. One the local socket refuses is a
+datagram the network dropped, and loss recovery sends its frames again. ACK,
 loss, Retry, key discard, and teardown settle each owner exactly once.
 
 Timers are generation-tagged and cover idle timeout, closing, draining, recovery,
 delayed ACK, and path validation. Graceful close can retransmit CONNECTION_CLOSE until
 draining begins. Draining and abortive close reject all further receive and
 non-close generation work. Both
-paths first drain prepared and recovery-owned work. `finish_close` then destroys
+paths first drain recovery-owned work. `finish_close` then destroys
 the TLS provider and all packet keys, zeroes secret scratch, and invalidates CID
 and path storage.
 
-The core exposes direct transport-shaped `receive`, `generate`, `complete_send`,
-`timer`, `on_timeout`, `begin_close`, `close_ready`, and `finish_close`
+The core exposes direct transport-shaped `receive`, `generate`, `timer`, `on_timeout`, `begin_close`, `close_ready`, and `finish_close`
 operations. It also exposes lease-safe path probing, validation work, active
 migration, and authenticated Packet Too Big handling without releasing manager
 ownership. A UDP or application driver owns the stable `Core` and `Secrets`
@@ -615,7 +614,7 @@ flight, plus one data chunk, since a stream buffers at most one chunk of
 unacknowledged bytes. A NEW_TOKEN holds a chunk only while it waits, on the server until it is
 acknowledged and on the client until the owner takes it. The scratch pair is paid once per
 pump, not per connection. During the handshake the dialer holds at most six
-send-lane chunks and 8,704 tls bytes after any call, and the listener eight and
+send-lane chunks and 8,704 tls bytes after any call, and the listener seven and
 18,944. Those chunks include one secret chunk for each handshake level whose
 keys are live, given back when that level's keys are discarded. The caller's
 `mach-tls` handshake record, 6,424 bytes for a client and 6,224 for a server, must stay put until `assembly.tls_released(c)`. From then
@@ -682,15 +681,14 @@ through `connection.assembly` — the construction of all of them from one
 configuration.
 
 **The consumer owns** the socket, the clock and the pump. It decides when to call
-`generate` and where to send the bytes, when a send completed or failed, when a
-timer fired, and when a received datagram arrives. It also owns the `Core` and
+`generate` and where to send the bytes, when a timer fired, and when a received datagram arrives. It also owns the `Core` and
 `Secrets` records themselves, at fixed addresses, with `Secrets` in secret-welded
 storage.
 
 `transport.Driver[T]` sits between the two. `transport.binding` supplies the
 production `Protocol[Binding]` over a real `Core` and `Secrets`, and the assembly
 constructs the driver over it, so an owner pumps datagrams through
-`transport.generate`, `complete_send` and `receive_datagram` and reaches streams
+`transport.generate` and `receive_datagram` and reaches streams
 and DATAGRAMs through the driver's public handles.
 
 `release_stream` reports `STATUS_BLOCKED` while either stream direction or
@@ -744,19 +742,15 @@ copy into application storage and return no flow-control credit; `credit_stream`
 returns it once the caller has finished with those exact bytes. Received application DATAGRAM views remain borrowed
 until their exact `DatagramToken` is released.
 
-`generate` writes one protected QUIC datagram into caller storage and transfers
-that buffer to its generation-tagged token. The caller may submit it with any
-descendant of the connection cancellation scope through `submit_native`, use
-another UDP adapter, or cancel it before submission. Exactly one successful
-`complete_send`, `complete_native`, or `cancel_send` returns buffer ownership and
-settles the protocol core's opaque recovery owner. UDP success is atomic and must
-report the full datagram length. A datagram that went out whole is sent, even when
-the operation was then cancelled or timed out: `complete_native` reads the transfer
-a cancelled or timed-out mach-std completion reports, and an adapter calling
-`complete_send` must report such a datagram as `SEND_SENT`. Failures, cancellation,
-and timeout of anything less than the whole datagram report zero bytes. Duplicate and foreign completions are stale and cannot settle a reused
-slot. Native completion routing additionally verifies the mach-std runtime token,
-so a delayed completion cannot target a later generation.
+`generate` writes one protected QUIC datagram into caller storage, and the
+protocol counts it as sent at the instant it was given. The buffer is the
+caller's again at once and the driver keeps nothing about it, so a caller calls
+`generate` until it stops answering `STATUS_OK` and submits everything it built
+as one batch. `native_packet` turns a generated datagram into the
+`std.net.async.types.Packet` that `submit_send_batch` takes. The caller puts the
+datagrams on the wire in the order they were generated, and may drop one it
+cannot send. The connection learns of that as it learns of any loss, from the
+peer's acknowledgements or its own probe.
 
 Timers are absolute monotonic deadlines carrying the driver source and protocol
 generation. `on_timeout` revalidates both the deadline and generation before
@@ -769,8 +763,7 @@ thread std spawned may call into a driver, since the token reads a thread pointe
 that std installs on those threads alone. Immutable driver anchors and
 lifecycle state are snapshotted around each callback, and unauthorized callback
 mutation is restored and reported as a protocol error. Callbacks must be
-transactional on non-OK returns. Successful generation owns exactly one opaque
-send owner until its terminal callback.
+transactional on non-OK returns.
 
 The connection cancellation scope may be a child of a process or listener scope.
 Cancellation and deadline propagation begin abortive close under the same lock as
@@ -853,8 +846,7 @@ It is exact but for these edges:
 These answer false, as `generate` produces nothing for them: a closed or
 abortively closing driver, a scope no longer active once its cancellation is
 applied, an instant before the
-driver's last call, no free send slot, a prepared datagram not yet completed,
-and output held by congestion, the pacer or the amplification limit. The
+driver's last call, and output held by congestion, the pacer or the amplification limit. The
 pacer's hold ends at its deadline, which `timer` reports, and the query answers
 true from that instant.
 

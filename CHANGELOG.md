@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking:** a datagram is sent once `transport.generate` returns it (#320). The buffer is the caller's again at once and nothing is owed for it, so one connection turn can generate as many datagrams as the window and the pacer allow and submit them as one batch. Before, no second datagram was generated until the first one's completion had been reported. A datagram the local socket refuses is a loss, which recovery covers. `complete_send`, `cancel_send`, `submit_native`, `complete_native`, `operation_snapshot`, `SendStatus`, `Completion`, `SendSlot`, `Token`, `Storage`, `ERROR_NATIVE`, `Protocol.complete_send`, `CoreDatagram.owner`, `Generated.token`, `Generated.context`, `Snapshot.pending_sends` and `recovery.note_prepared` are gone. `init_client` and `init_server` take no storage and `generate` takes no context.
+- tls `^0.20.1` is required.
+
+### Added
+
+- `transport.native_packet` turns a generated datagram into the packet std's `submit_send_batch` takes (#320).
+
+### Fixed
+
+- A packet's payload is moved to secret storage in blocks instead of a byte at a time (#320).
+
 ## [0.30.0] - 2026-12-22
 
 ### Changed

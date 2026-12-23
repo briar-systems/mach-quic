@@ -23,7 +23,6 @@ use std.sync.thread;
 use std.types.bool.bool;
 use std.types.bool.false;
 use std.types.bool.true;
-use std.types.error.err;
 use std.types.option.opt;
 use std.types.result.res;
 use std.types.size.usize;
@@ -45,16 +44,8 @@ rec Core {
     datagrams:         *datagram_api.Queue;
     outbound:          usize;
     storage_wakes:     usize;
-    next_owner:        u64;
-    active_owners:     [64]bool;
-    active_count:      usize;
+    built:             u64;
     received:          usize;
-    completed:         usize;
-    sent:              usize;
-    sent_bytes:        usize;
-    failed:            usize;
-    cancelled:         usize;
-    timed_out:         usize;
     timer_deadline_ns: u64;
     timer_generation:  u64;
     timer_armed:       bool;
@@ -75,7 +66,6 @@ rec Fixture {
     send_entries:    [8]datagram_api.Entry;
     receive_entries: [8]datagram_api.Entry;
     datagrams:       datagram_api.Queue;
-    sends:           [4]transport_api.SendSlot;
     core:            Core;
     scope:           cancel.Scope;
     driver:          transport_api.Driver[Core];
@@ -201,58 +191,23 @@ fun core_generate(core: *Core, output: *u8, capacity: usize,
         result.count  = capacity + 1;
         ret result;
     }
-    if (output == nil || capacity < 5 || core.next_owner == 0 - 1::u64) {
+    if (output == nil || capacity < 5) {
         result.status = transport_api.STATUS_BLOCKED;
         result.error  = 4;
         ret result;
     }
-    val owner: u64   = core.next_owner;
-    val index: usize = (owner % 64)::usize;
-    if (core.active_owners[index]) {
-        result.status = transport_api.STATUS_BLOCKED;
-        result.error  = 5;
-        ret result;
-    }
-    output[0]                 = 1;
-    output[1]                 = owner::u8;
-    output[2]                 = (owner >> 8)::u8;
-    output[3]                 = now_ns::u8;
-    output[4]                 = 0xa5;
-    core.active_owners[index] = true;
-    core.active_count         = core.active_count + 1;
-    core.next_owner           = core.next_owner + 1;
-    core.outbound             = core.outbound - 1;
-    result.status             = transport_api.STATUS_OK;
-    result.owner              = owner;
-    result.count              = 5;
-    result.local              = ip.endpoint(127, 0, 0, 1, 4433);
-    result.peer               = ip.endpoint(127, 0, 0, 1, 4434);
+    output[0]     = 1;
+    output[1]     = core.built::u8;
+    output[2]     = (core.built >> 8)::u8;
+    output[3]     = now_ns::u8;
+    output[4]     = 0xa5;
+    core.built    = core.built + 1;
+    core.outbound = core.outbound - 1;
+    result.status = transport_api.STATUS_OK;
+    result.count  = 5;
+    result.local  = ip.endpoint(127, 0, 0, 1, 4433);
+    result.peer   = ip.endpoint(127, 0, 0, 1, 4434);
     ret result;
-}
-
-#[testing]
-fun core_complete(core: *Core, owner: u64, status: u8, count: usize,
-    now_ns: u64) transport_api.CoreResult {
-    val index: usize = (owner % 64)::usize;
-    if (!core.active_owners[index] || count > 5 || now_ns == 0 - 1::u64) {
-        ret core_outcome(transport_api.STATUS_ERROR, 6, transport_api.ACTIVE);
-    }
-    core.active_owners[index] = false;
-    core.active_count         = core.active_count - 1;
-    core.completed            = core.completed + 1;
-    if (status == transport_api.SEND_SENT) {
-        core.sent       = core.sent + 1;
-        core.sent_bytes = core.sent_bytes + count;
-    }
-    if (status == transport_api.SEND_FAILED) {
-        core.failed = core.failed + 1;
-        if (!core.closing) { core.outbound = core.outbound + 1; }
-    }
-    if (status == transport_api.SEND_CANCELLED) { core.cancelled = core.cancelled + 1; }
-    if (status == transport_api.SEND_TIMED_OUT) { core.timed_out = core.timed_out + 1; }
-    var state: u8 = transport_api.ACTIVE;
-    if (core.closing) { state = transport_api.DRAINING; }
-    ret core_result(transport_api.STATUS_OK, state);
 }
 
 #[testing]
@@ -276,7 +231,7 @@ fun core_storage_ready(core: *Core) {
 
 #[testing]
 fun core_ready(core: *Core) bool {
-    ret core.closing && core.active_count == 0 && core.outbound == 0;
+    ret core.closing && core.outbound == 0;
 }
 
 #[testing]
@@ -292,8 +247,7 @@ fun core_finish(core: *Core) bool {
 # what core_generate would answer, given a buffer it accepts
 #[testing]
 fun core_pending(core: *Core, now_ns: u64) bool {
-    ret core.outbound != 0 && !core.oversize && core.next_owner != 0 - 1::u64 &&
-        !core.active_owners[(core.next_owner % 64)::usize];
+    ret core.outbound != 0 && !core.oversize;
 }
 
 #[testing]
@@ -334,29 +288,25 @@ fun make_fixture(fixture: *Fixture, source: u64, role: u8) bool {
     candidate.streams          = ?fixture.streams;
     candidate.datagrams        = ?fixture.datagrams;
     candidate.driver           = ?fixture.driver;
-    candidate.next_owner       = 1;
     candidate.timer_generation = 1;
     fixture.core               = candidate;
     if (!operation_ok(cancel.make_root(?fixture.scope, opt[time.Instant].none{}))) { ret false; }
     val protocol: transport_api.Protocol[Core] = transport_api.Protocol[Core]{
         context:       ?fixture.core, context_range: core_range,
         receive:       core_receive, timeout: core_timeout,
-        generate:      core_generate, complete_send: core_complete,
-        begin_close:   core_begin_close, close_ready: core_ready,
-        finish_close:  core_finish, timer: core_timer,
+        generate:      core_generate, begin_close: core_begin_close,
+        close_ready:   core_ready, finish_close: core_finish,
+        timer:         core_timer,
         storage_ready: core_storage_ready, pending_output: core_pending
     };
     val config: transport_api.Config = transport_api.Config{source: source,
         max_udp_payload: 1500, max_close_reason: 64};
-    val storage: transport_api.Storage = transport_api.Storage{
-        sends: ?fixture.sends[0], send_capacity: 4
-    };
     if (role == stream_api.ROLE_CLIENT) {
         ret transport_api.init_client[Core](?fixture.driver, config, protocol,
-            ?fixture.streams, ?fixture.datagrams, ?fixture.scope, storage);
+            ?fixture.streams, ?fixture.datagrams, ?fixture.scope);
     }
     ret transport_api.init_server[Core](?fixture.driver, config, protocol,
-        ?fixture.streams, ?fixture.datagrams, ?fixture.scope, storage);
+        ?fixture.streams, ?fixture.datagrams, ?fixture.scope);
 }
 
 #[testing]
@@ -437,61 +387,48 @@ test transport__client_and_server_expose_only_application_contracts {
     ret 0;
 }
 
-test transport__output_saturation_loss_reordering_and_stale_tokens_preserve_ownership {
+test transport__generate_fills_a_batch_until_the_protocol_has_nothing_more {
     var fixture: Fixture;
     if (!make_fixture(?fixture, 103, stream_api.ROLE_CLIENT)) { ret 1; }
-    var queue: [2]u8 = [2]u8{4, 4};
-    if (input(?fixture.driver, ?queue[0], 2, 1).status != transport_api.STATUS_OK) { ret 2; }
-    var buffers:   [5][8]u8;
-    var generated: [4]transport_api.Generated;
-    var i:         usize = 0;
-    for (i < 4) {
-        generated[i] = transport_api.generate[Core](?fixture.driver, ?fixture.scope,
-            ?buffers[i][0], 8, clock.instant(2 + i::u64), 10 + i);
-        if (generated[i].status != transport_api.STATUS_OK || generated[i].count != 5 ||
-            transport_api.operation_snapshot[Core](?fixture.driver, generated[i].token).buffer !=
-            ?buffers[i][0]) { ret 3; }
+    fixture.core.outbound = 6;
+    var buffers: [8][8]u8;
+    var packets: [8]net_types.Packet;
+    var i:       usize = 0;
+    for (i < 6) {
+        val generated: transport_api.Generated = transport_api.generate[Core](?fixture.driver,
+            ?fixture.scope, ?buffers[i][0], 8, clock.instant(2));
+        if (generated.status != transport_api.STATUS_OK || generated.count != 5) { ret 2; }
+        packets[i] = transport_api.native_packet(?generated);
+        i          = i + 1;
+    }
+    if (transport_api.generate[Core](?fixture.driver, ?fixture.scope, ?buffers[6][0], 8,
+        clock.instant(2)).status != transport_api.STATUS_EMPTY) { ret 3; }
+    # in order, each still in the buffer it was built in
+    i = 0;
+    for (i < 6) {
+        if (packets[i].buffer != ?buffers[i][0] || packets[i].length != 5 ||
+            packets[i].peer.port != 4434 || buffers[i][1] != i::u8) { ret 4; }
         i = i + 1;
     }
-    if (transport_api.generate[Core](?fixture.driver, ?fixture.scope, ?buffers[4][0], 8,
-        clock.instant(6), 99).status != transport_api.STATUS_BLOCKED) { ret 4; }
-    if (transport_api.complete_send[Core](?fixture.driver, generated[2].token,
-        transport_api.SEND_FAILED, 0, clock.instant(7)).status != transport_api.STATUS_OK ||
-        transport_api.complete_send[Core](?fixture.driver, generated[0].token,
-        transport_api.SEND_SENT, 5, clock.instant(8)).status != transport_api.STATUS_OK ||
-        transport_api.cancel_send[Core](?fixture.driver, generated[3].token, clock.instant(9)).status !=
-        transport_api.STATUS_OK ||
-        transport_api.complete_send[Core](?fixture.driver, generated[1].token,
-        transport_api.SEND_TIMED_OUT, 0, clock.instant(10)).status != transport_api.STATUS_OK) { ret 5; }
-    if (transport_api.complete_send[Core](?fixture.driver, generated[0].token,
-        transport_api.SEND_SENT, 5, clock.instant(11)).status != transport_api.STATUS_STALE ||
-        fixture.core.failed != 1 || fixture.core.cancelled != 1 ||
-        fixture.core.timed_out != 1 || fixture.core.active_count != 0) { ret 6; }
-    val retried: transport_api.Generated = transport_api.generate[Core](?fixture.driver,
-        ?fixture.scope, ?buffers[4][0], 8, clock.instant(12), 77);
-    if (retried.status != transport_api.STATUS_OK ||
-        transport_api.cancel_send[Core](?fixture.driver, retried.token, clock.instant(13)).status !=
-        transport_api.STATUS_OK) { ret 7; }
-    fixture.core.outbound = 0;
-    if (!close_fixture(?fixture, 14)) { ret 8; }
+    # a buffer is the caller's again at once, so one may be used for them all
+    fixture.core.outbound = 2;
+    i                     = 0;
+    for (i < 2) {
+        if (transport_api.generate[Core](?fixture.driver, ?fixture.scope, ?buffers[0][0], 8,
+            clock.instant(3)).status != transport_api.STATUS_OK) { ret 5; }
+        i = i + 1;
+    }
+    if (!close_fixture(?fixture, 14)) { ret 6; }
     ret 0;
 }
 
-test transport__terminal_release_preserves_generations_across_record_reuse {
+test transport__a_released_driver_is_made_again_in_the_same_record {
     var fixture: Fixture;
     if (!make_fixture(?fixture, 119, stream_api.ROLE_CLIENT)) { ret 1; }
     if (transport_api.release_closed[Core](?fixture.driver).status !=
         transport_api.STATUS_ERROR || !fixture.driver.initialized ||
         fixture.driver.released) { ret 2; }
-    fixture.core.outbound = 1;
-    var first_buffer: [8]u8;
-    val first:        transport_api.Generated = transport_api.generate[Core](
-        ?fixture.driver, ?fixture.scope, ?first_buffer[0], 8, clock.instant(1), 1);
-    if (first.status != transport_api.STATUS_OK ||
-        transport_api.complete_send[Core](?fixture.driver, first.token,
-        transport_api.SEND_SENT, first.count, clock.instant(2)).status !=
-        transport_api.STATUS_OK ||
-        transport_api.begin_close[Core](?fixture.driver, 0, nil, 0, clock.instant(3)).status !=
+    if (transport_api.begin_close[Core](?fixture.driver, 0, nil, 0, clock.instant(3)).status !=
         transport_api.STATUS_OK ||
         transport_api.release_closed[Core](?fixture.driver).status !=
         transport_api.STATUS_ERROR || !fixture.driver.initialized ||
@@ -505,50 +442,35 @@ test transport__terminal_release_preserves_generations_across_record_reuse {
     if (!transport_api.release_ready[Core](?fixture.driver) ||
         transport_api.release_closed[Core](?fixture.driver).status !=
         transport_api.STATUS_OK || fixture.driver.initialized ||
-        !fixture.driver.released || fixture.sends[first.token.index::usize].generation !=
-        first.token.generation ||
-        fixture.sends[first.token.index::usize].token.source != 0 ||
-        fixture.sends[first.token.index::usize].packet.buffer != nil ||
+        !fixture.driver.released ||
         transport_api.release_closed[Core](?fixture.driver).status !=
         transport_api.STATUS_OK || !operation_ok(cancel.dnit(?fixture.scope))) { ret 4; }
     if (!make_fixture(?fixture, 119, stream_api.ROLE_CLIENT)) { ret 5; }
     fixture.core.outbound = 1;
-    var second_buffer: [8]u8;
-    val second:        transport_api.Generated = transport_api.generate[Core](
-        ?fixture.driver, ?fixture.scope, ?second_buffer[0], 8, clock.instant(4), 2);
-    if (second.status != transport_api.STATUS_OK ||
-        second.token.index != first.token.index ||
-        second.token.generation == first.token.generation ||
-        transport_api.complete_send[Core](?fixture.driver, first.token,
-        transport_api.SEND_SENT, first.count, clock.instant(5)).status !=
-        transport_api.STATUS_STALE ||
-        transport_api.complete_send[Core](?fixture.driver, second.token,
-        transport_api.SEND_SENT, second.count, clock.instant(6)).status !=
-        transport_api.STATUS_OK || !close_fixture(?fixture, 7)) { ret 6; }
+    var buffer: [8]u8;
+    if (transport_api.generate[Core](?fixture.driver, ?fixture.scope, ?buffer[0], 8,
+        clock.instant(4)).status != transport_api.STATUS_OK ||
+        !close_fixture(?fixture, 7)) { ret 6; }
     ret 0;
 }
 
-test transport__malformed_generation_and_scope_inputs_publish_no_owner {
+test transport__malformed_generation_and_scope_inputs_build_nothing {
     var fixture: Fixture;
     if (!make_fixture(?fixture, 109, stream_api.ROLE_CLIENT)) { ret 1; }
     fixture.core.outbound = 1;
     fixture.core.oversize = true;
     var bytes: [2048]u8;
     if (transport_api.generate[Core](?fixture.driver, ?fixture.scope, ?bytes[0], 2048,
-        clock.instant(1), 1).status != transport_api.STATUS_ERROR || fixture.core.outbound != 1 ||
-        fixture.core.active_count != 0 || transport_api.snapshot[Core](?fixture.driver).pending_sends != 0) { ret 2; }
-    fixture.core.oversize       = false;
-    fixture.sends[0].generation = 0 - 1::u64;
+        clock.instant(1)).status != transport_api.STATUS_ERROR || fixture.core.outbound != 1) { ret 2; }
+    fixture.core.oversize = false;
     val generated: transport_api.Generated = transport_api.generate[Core](?fixture.driver,
-        ?fixture.scope, ?bytes[0], 2048, clock.instant(2), 2);
-    if (generated.status != transport_api.STATUS_OK || generated.token.generation != 1 ||
-        generated.count != 5) { ret 3; }
+        ?fixture.scope, ?bytes[0], 2048, clock.instant(2));
+    if (generated.status != transport_api.STATUS_OK || generated.count != 5) { ret 3; }
     var unrelated: cancel.Scope;
     if (!operation_ok(cancel.make_root(?unrelated, opt[time.Instant].none{})) ||
-        transport_api.generate[Core](?fixture.driver, ?unrelated, ?bytes[0], 8, clock.instant(3), 3).status !=
+        transport_api.generate[Core](?fixture.driver, ?unrelated, ?bytes[0], 8, clock.instant(3)).status !=
         transport_api.STATUS_CANCELLED || !operation_ok(cancel.dnit(?unrelated))) { ret 4; }
-    if (transport_api.cancel_send[Core](?fixture.driver, generated.token, clock.instant(4)).status !=
-        transport_api.STATUS_OK || !close_fixture(?fixture, 5)) { ret 5; }
+    if (!close_fixture(?fixture, 5)) { ret 5; }
     ret 0;
 }
 
@@ -583,26 +505,25 @@ fun cancel_worker(arg: *u8) {
     atomic.store(race.result, result);
 }
 
-test transport__send_completion_and_connection_cancellation_race_exactly_once {
+test transport__a_generate_and_a_connection_cancellation_race_to_one_close {
     var fixture: Fixture;
     if (!make_fixture(?fixture, 110, stream_api.ROLE_CLIENT)) { ret 1; }
     fixture.core.outbound = 1;
-    var bytes:     [8]u8;
-    val generated: transport_api.Generated = transport_api.generate[Core](?fixture.driver,
-        ?fixture.scope, ?bytes[0], 8, clock.instant(1), 44);
-    if (generated.status != transport_api.STATUS_OK) { ret 2; }
     var go:        i64        = 0;
     var cancelled: i64        = 0;
     var race:      CancelRace = CancelRace{driver: ?fixture.driver, go: ?go, result: ?cancelled};
     var worker:    thread.Thread;
     thread.spawn_with(cancel_worker, (?race)::*u8, ?worker);
-    if (worker.tid < 0) { ret 3; }
+    if (worker.tid < 0) { ret 2; }
     atomic.store(?go, 1);
-    val completed: transport_api.Completion = transport_api.complete_send[Core](?fixture.driver,
-        generated.token, transport_api.SEND_SENT, 5, clock.instant(2));
+    var bytes:     [8]u8;
+    val generated: transport_api.Generated = transport_api.generate[Core](?fixture.driver,
+        ?fixture.scope, ?bytes[0], 8, clock.instant(1));
     thread.join(?worker);
-    if (completed.status != transport_api.STATUS_OK || atomic.load(?cancelled) != 1 ||
-        fixture.core.completed != 1 || fixture.core.active_count != 0 ||
+    # the datagram went first or the close did, and neither was half seen
+    val whole: bool = generated.status == transport_api.STATUS_OK && fixture.core.built == 1;
+    val none:  bool = generated.status == transport_api.STATUS_CLOSED && fixture.core.built == 0;
+    if ((!whole && !none) || atomic.load(?cancelled) != 1 ||
         transport_api.snapshot[Core](?fixture.driver).state != transport_api.DRAINING ||
         transport_api.finish_close[Core](?fixture.driver).status != transport_api.STATUS_OK ||
         !operation_ok(cancel.dnit(?fixture.scope))) { ret 4; }
@@ -626,10 +547,8 @@ test transport__timers_reject_early_and_stale_work_transactionally {
         transport_api.STATUS_OK || fixture.core.outbound != 1) { ret 4; }
     var bytes:     [8]u8;
     val generated: transport_api.Generated = transport_api.generate[Core](?fixture.driver,
-        ?fixture.scope, ?bytes[0], 8, clock.instant(31), 1);
-    if (generated.status != transport_api.STATUS_OK ||
-        transport_api.cancel_send[Core](?fixture.driver, generated.token, clock.instant(32)).status !=
-        transport_api.STATUS_OK || !close_fixture(?fixture, 33)) { ret 5; }
+        ?fixture.scope, ?bytes[0], 8, clock.instant(31));
+    if (generated.status != transport_api.STATUS_OK || !close_fixture(?fixture, 33)) { ret 5; }
     ret 0;
 }
 
@@ -640,16 +559,14 @@ test transport__cancellation_and_graceful_close_retain_exact_borrowers {
     input(?cancelled.driver, ?queue[0], 2, 1);
     var output:  [8]u8;
     val pending: transport_api.Generated = transport_api.generate[Core](?cancelled.driver,
-        ?cancelled.scope, ?output[0], 8, clock.instant(2), 55);
+        ?cancelled.scope, ?output[0], 8, clock.instant(2));
     if (pending.status != transport_api.STATUS_OK ||
         !transport_api.cancel_connection[Core](?cancelled.driver)) { ret 2; }
     val state: transport_api.Snapshot = transport_api.snapshot[Core](?cancelled.driver);
     if (state.state != transport_api.DRAINING || state.close_mode != io_lifecycle.ABORTIVE ||
-        !(sel state.cancellation_reason.cancelled) ||
-        transport_api.finish_close[Core](?cancelled.driver).status != transport_api.STATUS_BLOCKED ||
-        transport_api.operation_snapshot[Core](?cancelled.driver, pending.token).buffer != ?output[0]) { ret 3; }
-    if (transport_api.cancel_send[Core](?cancelled.driver, pending.token, clock.instant(3)).status !=
-        transport_api.STATUS_OK || transport_api.finish_close[Core](?cancelled.driver).status !=
+        !(sel state.cancellation_reason.cancelled)) { ret 3; }
+    # a datagram already built is the caller's and holds no close open
+    if (transport_api.finish_close[Core](?cancelled.driver).status !=
         transport_api.STATUS_OK || !operation_ok(cancel.dnit(?cancelled.scope))) { ret 4; }
 
     var graceful: Fixture;
@@ -711,14 +628,12 @@ test native__loopback_udp_preserves_generated_and_received_datagrams {
     fixture.core.outbound = 1;
     var output:    [8]u8;
     val generated: transport_api.Generated = transport_api.generate[Core](?fixture.driver,
-        ?fixture.scope, ?output[0], 8, clock.instant(1), 9);
+        ?fixture.scope, ?output[0], 8, clock.instant(1));
     val sent: res[usize, io_error.Error] = udp.send_to(?sender, generated.buffer,
         generated.count, receiver_endpoint.ok);
     if (generated.status != transport_api.STATUS_OK) { ret 4; }
     if (sel sent.err)                                { ret 4; }
-    if (sent.ok != 5 ||
-        transport_api.complete_send[Core](?fixture.driver, generated.token,
-        transport_api.SEND_SENT, 5, clock.instant(2)).status != transport_api.STATUS_OK) { ret 4; }
+    if (sent.ok != 5)                                { ret 4; }
     var received_bytes: [16]u8;
     var peer:           ip.Endpoint;
     val received:       res[usize, io_error.Error] = udp.recv_from(?receiver,
@@ -777,243 +692,14 @@ test transport__a_datagram_above_max_udp_payload_is_dropped_without_failing {
     ret 0;
 }
 
-test transport__native_submission_refusals_name_their_kind {
-    var fixture: Fixture;
-    if (!make_fixture(?fixture, 111, stream_api.ROLE_CLIENT)) { ret 1; }
-    var token:   transport_api.Token;
-    val refused: res[io_runtime.Token, io_error.Error] = transport_api.submit_native[Core](
-        ?fixture.driver, nil, nil, ?fixture.scope, token);
-    if (!(sel refused.err)) { ret 2; }
-    val failure: io_error.Error = refused.err;
-    if (failure.kind != io_error.INVALID || failure.code != 0 ||
-        failure.operation != io_error.OP_SEND) { ret 3; }
-    if (!close_fixture(?fixture, 2)) { ret 4; }
-    ret 0;
-}
-
-# std 4.0.1 refuses a whole send batch whose packet is malformed, before any
-# native call. the refusal settles the send as failed and nothing else changes
-test native__a_refused_native_send_batch_fails_only_that_send {
-    var fixture: Fixture;
-    if (!make_fixture(?fixture, 112, stream_api.ROLE_CLIENT)) { ret 1; }
-    var pages:      allocator.Allocator;
-    val made_pages: err[allocator.Error] = page.make(?pages);
-    if (sel made_pages.err) { ret 2; }
-    var runtime:      io_runtime.Runtime;
-    val made_runtime: err[io_error.Error] = io_runtime.init(?runtime, ?pages, 4);
-    if (sel made_runtime.err) { ret 2; }
-    var network:      net_async.Driver;
-    val made_network: err[io_error.Error] = net_async.init(?network, ?runtime);
-    if (sel made_network.err) { ret 3; }
-    val bound: res[udp.Socket, io_error.Error] = udp.bind(ip.endpoint(127, 0, 0, 1, 0));
-    val made:  res[udp.Socket, io_error.Error] = udp.bind(ip.endpoint(127, 0, 0, 1, 0));
-    if (sel bound.err) { ret 4; }
-    if (sel made.err)  { ret 4; }
-    var receiver: udp.Socket                       = bound.ok;
-    var sender:   udp.Socket                       = made.ok;
-    val target:   res[ip.Endpoint, io_error.Error] = udp.socket_local_endpoint(?receiver);
-    if (sel target.err) { ret 5; }
-
-    fixture.core.outbound = 1;
-    var output:    [8]u8;
-    val generated: transport_api.Generated = transport_api.generate[Core](?fixture.driver,
-        ?fixture.scope, ?output[0], 8, clock.instant(1), 9);
-    if (generated.status != transport_api.STATUS_OK) { ret 6; }
-    # the slot's packet claims more bytes than its buffer holds
-    val slot: *transport_api.SendSlot = ?fixture.sends[generated.token.index::usize];
-    slot.packet.peer   = target.ok;
-    slot.packet.length = slot.packet.capacity + 4;
-    val submitted: res[io_runtime.Token, io_error.Error] = transport_api.submit_native[Core](
-        ?fixture.driver, ?network, ?sender, ?fixture.scope, generated.token);
-    if (!(sel submitted.err)) {
-        var completions: [4]io_runtime.Completion;
-        var settled:     bool  = false;
-        var rounds:      usize = 0;
-        for (!settled && rounds < 8) {
-            val waited: res[usize, io_error.Error] = net_async.wait(?network,
-                ?completions[0], 4, 250);
-            if (sel waited.err) { ret 7; }
-            var j: usize = 0;
-            for (j < waited.ok) {
-                if (transport_api.complete_native[Core](?fixture.driver,
-                    ?completions[j], clock.instant(2)).status != transport_api.STATUS_OK) { ret 8; }
-                settled = true;
-                j       = j + 1;
-            }
-            rounds = rounds + 1;
-        }
-        if (!settled) { ret 9; }
-    }
-    val snapshot: transport_api.Snapshot = transport_api.snapshot[Core](?fixture.driver);
-    if (fixture.core.failed != 1 || fixture.core.active_count != 0 ||
-        snapshot.pending_sends != 0 || snapshot.state != transport_api.ACTIVE) { ret 10; }
-    # the connection still sends: the failed datagram is generated again
-    val retried: transport_api.Generated = transport_api.generate[Core](?fixture.driver,
-        ?fixture.scope, ?output[0], 8, clock.instant(3), 10);
-    if (retried.status != transport_api.STATUS_OK ||
-        transport_api.complete_send[Core](?fixture.driver, retried.token,
-        transport_api.SEND_SENT, retried.count, clock.instant(4)).status != transport_api.STATUS_OK) { ret 11; }
-    udp.socket_close(?sender);
-    udp.socket_close(?receiver);
-    val destroyed: err[io_error.Error] = net_async.dnit(?network);
-    if (sel destroyed.err) { ret 12; }
-    val closed: res[bool, io_error.Error] = io_runtime.close(?runtime);
-    if (sel closed.err) { ret 13; }
-    val released: err[io_error.Error] = io_runtime.dnit(?runtime);
-    if (sel released.err)            { ret 14; }
-    if (!close_fixture(?fixture, 5)) { ret 15; }
-    ret 0;
-}
-
-# a real native send, completed by the runtime, for a test to reshape
-#[testing]
-rec NativeSend {
-    completion: io_runtime.Completion;
-    length:     usize;
-    ok:         bool;
-}
-
-#[testing]
-fun native_send(fixture: *Fixture, network: *net_async.Driver, sender: *udp.Socket,
-    target: ip.Endpoint, output: *u8, at: u64) NativeSend {
-    var result: NativeSend;
-    fixture.core.outbound = 1;
-    val generated: transport_api.Generated = transport_api.generate[Core](?fixture.driver,
-        ?fixture.scope, output, 8, clock.instant(at), 9);
-    if (generated.status != transport_api.STATUS_OK) { ret result; }
-    fixture.sends[generated.token.index::usize].packet.peer = target;
-    val submitted: res[io_runtime.Token, io_error.Error] = transport_api.submit_native[Core](
-        ?fixture.driver, network, sender, ?fixture.scope, generated.token);
-    if (sel submitted.err) { ret result; }
-    var rounds: usize = 0;
-    for (rounds < 8) {
-        val waited: res[usize, io_error.Error] = net_async.wait(network,
-            ?result.completion, 1, 250);
-        if (sel waited.err) { ret result; }
-        if (waited.ok == 1) {
-            result.length = generated.count;
-            result.ok     = !result.completion.has_error &&
-                result.completion.items == 1 &&
-                result.completion.bytes == generated.count;
-            ret result;
-        }
-        rounds = rounds + 1;
-    }
-    ret result;
-}
-
-# mach-std 5.3 reports a cancelled or timed-out completion with the transfer
-# that finished first. a datagram that went out whole was sent, whatever
-# stopped the operation after it, and nothing less than whole counts as sent.
-# the sends are real, but each completion's error and transfer are set by
-# hand, so this proves quic reads that completion shape correctly. that std
-# produces the shape on this path is proven by std's own tests
-test native__a_cancelled_send_that_went_out_whole_is_sent {
-    var fixture: Fixture;
-    if (!make_fixture(?fixture, 113, stream_api.ROLE_CLIENT)) { ret 1; }
-    var pages:      allocator.Allocator;
-    val made_pages: err[allocator.Error] = page.make(?pages);
-    if (sel made_pages.err) { ret 2; }
-    var runtime:      io_runtime.Runtime;
-    val made_runtime: err[io_error.Error] = io_runtime.init(?runtime, ?pages, 4);
-    if (sel made_runtime.err) { ret 2; }
-    var network:      net_async.Driver;
-    val made_network: err[io_error.Error] = net_async.init(?network, ?runtime);
-    if (sel made_network.err) { ret 3; }
-    val bound: res[udp.Socket, io_error.Error] = udp.bind(ip.endpoint(127, 0, 0, 1, 0));
-    val made:  res[udp.Socket, io_error.Error] = udp.bind(ip.endpoint(127, 0, 0, 1, 0));
-    if (sel bound.err) { ret 4; }
-    if (sel made.err)  { ret 4; }
-    var receiver: udp.Socket                       = bound.ok;
-    var sender:   udp.Socket                       = made.ok;
-    val target:   res[ip.Endpoint, io_error.Error] = udp.socket_local_endpoint(?receiver);
-    if (sel target.err) { ret 5; }
-    var output: [8]u8;
-
-    # whole datagram out, then cancelled: sent, with its full length
-    var whole: NativeSend = native_send(?fixture, ?network, ?sender, target.ok, ?output[0], 1);
-    if (!whole.ok) { ret 6; }
-    whole.completion.has_error = true;
-    whole.completion.error     = io_error.make(io_error.CANCELLED, io_error.OP_SEND);
-    val sent: transport_api.Completion = transport_api.complete_native[Core](?fixture.driver,
-        ?whole.completion, clock.instant(2));
-    if (sent.status != transport_api.STATUS_OK ||
-        sent.send_status != transport_api.SEND_SENT || sent.count != whole.length ||
-        fixture.core.sent != 1 || fixture.core.sent_bytes != whole.length ||
-        fixture.core.cancelled != 0) { ret 7; }
-
-    # whole datagram out, then timed out: sent as well
-    var late: NativeSend = native_send(?fixture, ?network, ?sender, target.ok, ?output[0], 3);
-    if (!late.ok) { ret 8; }
-    late.completion.has_error = true;
-    late.completion.error     = io_error.make(io_error.TIMEOUT, io_error.OP_SEND);
-    val timed: transport_api.Completion = transport_api.complete_native[Core](?fixture.driver,
-        ?late.completion, clock.instant(4));
-    if (timed.send_status != transport_api.SEND_SENT || fixture.core.sent != 2 ||
-        fixture.core.timed_out != 0) { ret 9; }
-
-    # nothing out before the cancellation: cancelled, as before
-    var none: NativeSend = native_send(?fixture, ?network, ?sender, target.ok, ?output[0], 5);
-    if (!none.ok) { ret 10; }
-    none.completion.has_error = true;
-    none.completion.error     = io_error.make(io_error.CANCELLED, io_error.OP_SEND);
-    none.completion.items     = 0;
-    none.completion.bytes     = 0;
-    val cancelled: transport_api.Completion = transport_api.complete_native[Core](
-        ?fixture.driver, ?none.completion, clock.instant(6));
-    if (cancelled.send_status != transport_api.SEND_CANCELLED || cancelled.count != 0 ||
-        fixture.core.cancelled != 1 || fixture.core.sent != 2) { ret 11; }
-
-    # part of a datagram is not a packet: a timed-out partial stays timed out,
-    # and a partial with no error still fails
-    var part: NativeSend = native_send(?fixture, ?network, ?sender, target.ok, ?output[0], 7);
-    if (!part.ok) { ret 12; }
-    part.completion.has_error = true;
-    part.completion.error     = io_error.make(io_error.TIMEOUT, io_error.OP_SEND);
-    part.completion.items     = 0;
-    part.completion.bytes     = part.length - 1;
-    val partial: transport_api.Completion = transport_api.complete_native[Core](
-        ?fixture.driver, ?part.completion, clock.instant(8));
-    if (partial.send_status != transport_api.SEND_TIMED_OUT || partial.count != 0 ||
-        fixture.core.timed_out != 1 || fixture.core.sent != 2) { ret 13; }
-    var short: NativeSend = native_send(?fixture, ?network, ?sender, target.ok, ?output[0], 9);
-    if (!short.ok) { ret 14; }
-    short.completion.bytes = short.length - 1;
-    val failed: transport_api.Completion = transport_api.complete_native[Core](
-        ?fixture.driver, ?short.completion, clock.instant(10));
-    if (failed.send_status != transport_api.SEND_FAILED || failed.count != 0 ||
-        fixture.core.failed != 1 || fixture.core.sent != 2) { ret 15; }
-    # the failed datagram is generated again and goes out
-    val retried: transport_api.Generated = transport_api.generate[Core](?fixture.driver,
-        ?fixture.scope, ?output[0], 8, clock.instant(11), 10);
-    if (retried.status != transport_api.STATUS_OK ||
-        transport_api.complete_send[Core](?fixture.driver, retried.token,
-        transport_api.SEND_SENT, retried.count, clock.instant(12)).status !=
-        transport_api.STATUS_OK) { ret 20; }
-
-    udp.socket_close(?sender);
-    udp.socket_close(?receiver);
-    val destroyed: err[io_error.Error] = net_async.dnit(?network);
-    if (sel destroyed.err) { ret 16; }
-    val closed: res[bool, io_error.Error] = io_runtime.close(?runtime);
-    if (sel closed.err) { ret 17; }
-    val released: err[io_error.Error] = io_runtime.dnit(?runtime);
-    if (sel released.err)             { ret 18; }
-    if (!close_fixture(?fixture, 13)) { ret 19; }
-    ret 0;
-}
-
 test transport__a_settled_close_answers_closed_to_every_later_call {
     var fixture: Fixture;
     if (!make_fixture(?fixture, 131, stream_api.ROLE_CLIENT)) { ret 1; }
     fixture.core.outbound = 1;
     var buffer: [8]u8;
     val first:  transport_api.Generated = transport_api.generate[Core](
-        ?fixture.driver, ?fixture.scope, ?buffer[0], 8, clock.instant(1), 1);
+        ?fixture.driver, ?fixture.scope, ?buffer[0], 8, clock.instant(1));
     if (first.status != transport_api.STATUS_OK ||
-        transport_api.complete_send[Core](?fixture.driver, first.token,
-        transport_api.SEND_SENT, first.count, clock.instant(2)).status !=
-        transport_api.STATUS_OK ||
         transport_api.begin_close[Core](?fixture.driver, 0, nil, 0,
         clock.instant(3)).status != transport_api.STATUS_OK ||
         transport_api.finish_close[Core](?fixture.driver).status !=
@@ -1030,7 +716,7 @@ test transport__a_settled_close_answers_closed_to_every_later_call {
         ?fixture.driver, 7, ?reason[0], 4, clock.instant(5));
     if (with_reason.status != transport_api.STATUS_CLOSED) { ret 4; }
     val generated: transport_api.Generated = transport_api.generate[Core](
-        ?fixture.driver, ?fixture.scope, ?buffer[0], 8, clock.instant(6), 1);
+        ?fixture.driver, ?fixture.scope, ?buffer[0], 8, clock.instant(6));
     if (generated.status != transport_api.STATUS_CLOSED) { ret 5; }
     var datagram: transport_api.Datagram;
     datagram.data        = ?buffer[0];
@@ -1057,33 +743,30 @@ fun pending(fixture: *Fixture, now_ns: u64) bool {
 test transport__the_driver_answers_for_output_it_would_refuse_and_for_a_recorded_cancellation {
     var fixture: Fixture;
     if (!make_fixture(?fixture, 112, stream_api.ROLE_CLIENT)) { ret 1; }
-    var buffers: [5][16]u8;
+    var buffer: [16]u8;
     fixture.core.outbound = 0;
     if (pending(?fixture, 10)) { ret 2; }
     fixture.core.outbound = 6;
     if (!pending(?fixture, 10)) { ret 3; }
-    # every send slot taken leaves nothing generate could send into
-    var tokens: [4]transport_api.Token;
-    var i:      usize = 0;
-    for (i < 4) {
-        val generated: transport_api.Generated = transport_api.generate[Core](?fixture.driver,
-            ?fixture.scope, ?buffers[i][0], 16, clock.instant(10), 0);
-        if (generated.status != transport_api.STATUS_OK) { ret 4; }
-        tokens[i] = generated.token;
-        i         = i + 1;
+    var i: usize = 0;
+    for (i < 6) {
+        if (!pending(?fixture, 10) || transport_api.generate[Core](?fixture.driver,
+            ?fixture.scope, ?buffer[0], 16, clock.instant(10)).status !=
+            transport_api.STATUS_OK) { ret 4; }
+        i = i + 1;
     }
     if (pending(?fixture, 10) || transport_api.generate[Core](?fixture.driver, ?fixture.scope,
-        ?buffers[4][0], 16, clock.instant(10), 0).status != transport_api.STATUS_BLOCKED) { ret 5; }
-    if (transport_api.complete_send[Core](?fixture.driver, tokens[0], transport_api.SEND_SENT,
-        5, clock.instant(11)).status != transport_api.STATUS_OK || !pending(?fixture, 11)) { ret 6; }
+        ?buffer[0], 16, clock.instant(11)).status != transport_api.STATUS_EMPTY) { ret 5; }
+    fixture.core.outbound = 1;
+    if (!pending(?fixture, 11)) { ret 6; }
     # an instant before the driver's last call is refused, as generate refuses it
     if (pending(?fixture, 10)) { ret 7; }
     # a recorded cancellation is work for the next call, which applies it and
     # closes abortively, so nothing is pending once it has
     if (!transition_ok(cancel.cancel(?fixture.scope)) || !pending(?fixture, 11) ||
         fixture.core.closing) { ret 8; }
-    if (transport_api.generate[Core](?fixture.driver, ?fixture.scope, ?buffers[4][0], 16,
-        clock.instant(11), 0).status != transport_api.STATUS_CLOSED ||
+    if (transport_api.generate[Core](?fixture.driver, ?fixture.scope, ?buffer[0], 16,
+        clock.instant(11)).status != transport_api.STATUS_CLOSED ||
         !fixture.core.abortive || pending(?fixture, 11)) { ret 9; }
     ret 0;
 }
