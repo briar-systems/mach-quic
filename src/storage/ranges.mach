@@ -16,11 +16,13 @@
 use quic.storage.limited;
 use supply: quic.storage.source;
 
+use std.allocator;
 use std.memory;
 use std.memory.buffers;
 use std.types.bool.bool;
 use std.types.bool.false;
 use std.types.bool.true;
+use std.types.error.err;
 use std.types.size.usize;
 
 pub val INLINE: usize = 4;
@@ -299,8 +301,11 @@ fun test_pool(fixture: *Fixture) bool {
 
 #[testing]
 fun test_done(fixture: *Fixture) bool {
-    val done: bool = supply.close(?fixture.provider, ?fixture.account) &&
-        buffers.dnit(?fixture.pool) && limited.clean(?fixture.memory);
+    var done: bool = supply.close(?fixture.provider, ?fixture.account);
+    if (done) {
+        val ended: err[allocator.Error] = buffers.dnit(?fixture.pool);
+        done = sel ended.ok && limited.clean(?fixture.memory);
+    }
     limited.dnit(?fixture.memory);
     ret done;
 }
