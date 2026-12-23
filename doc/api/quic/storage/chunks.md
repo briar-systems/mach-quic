@@ -23,12 +23,17 @@ Uses types from [`quic.storage.ranges`](ranges.md), [`quic.storage.source`](sour
 | [`Reserved`](#reserved) | `rec` | the chunks one span needs, taken before anything else changes so a refusal leaves the buffer as it was |
 | [`Block`](#block) | `rec` | one whole chunk laid out by its holder, such as state a connection needs only until its handshake is confirmed |
 
-| On `Chunks` | |
+| Functions | |
 | :--- | :--- |
+| [`take_block`](#take_block) | takes a zeroed chunk into an empty block |
+| [`give_block`](#give_block) | wipes and gives back a held block |
+| [`number_of`](#number_of) | |
+| [`room`](#room) | bytes from `offset` to the end of its chunk |
 | [`count`](#count), [`spilled`](#spilled) | |
 | [`find`](#find) | the chunk numbered `number`, or nil |
 | [`address`](#address) | the byte at `offset`, or nil when its chunk is not held |
 | [`ensure`](#ensure) | the chunk holding `offset`, taken from the pool when it is not there yet |
+| [`cancel`](#cancel) | |
 | [`reserve`](#reserve) | takes the chunks of [offset, offset + length) that `chunks` lacks, plus a spill if the list will outgrow its inline slots, or nothing |
 | [`commit`](#commit) | |
 | [`ensure_span`](#ensure_span) | takes every chunk [offset, offset + length) lacks, or none |
@@ -40,27 +45,20 @@ Uses types from [`quic.storage.ranges`](ranges.md), [`quic.storage.source`](sour
 | [`release_consumed`](#release_consumed) | releases what lies below a consumed prefix |
 | [`release_all`](#release_all) | releases every chunk nothing retains |
 
-| On `Reserved` | |
-| :--- | :--- |
-| [`cancel`](#cancel) | |
-
-| On `Block` | |
-| :--- | :--- |
-| [`take_block`](#take_block) | takes a zeroed chunk into an empty block |
-| [`give_block`](#give_block) | wipes and gives back a held block |
-
-| Functions | |
-| :--- | :--- |
-| [`number_of`](#number_of) | |
-| [`room`](#room) | bytes from `offset` to the end of its chunk |
-
-| Constants | |
-| :--- | :--- |
-| [`SHIFT`](#constants), [`INLINE`](#constants), [`SPILL_CAPACITY`](#constants), [`RESERVE`](#constants) | |
-
 ---
 
-## Slot
+## Constants
+
+| Name | Type | Value | |
+| :--- | :--- | :--- | :--- |
+| `SHIFT` | `u64` | `12` |  |
+| `INLINE` | `usize` | `2` |  |
+| `SPILL_CAPACITY` | `usize` | `supply.BYTES / $size_of(Slot)` |  |
+| `RESERVE` | `usize` | `4` |  |
+
+## Types
+
+### Slot
 
 ```mach
 pub rec Slot {
@@ -69,7 +67,7 @@ pub rec Slot {
 }
 ```
 
-## Chunks
+### Chunks
 
 ```mach
 pub rec Chunks {
@@ -78,6 +76,63 @@ pub rec Chunks {
     count:  usize;
 }
 ```
+
+### Reserved
+
+```mach
+pub rec Reserved {
+    slots: [RESERVE]Slot;
+    count: usize;
+    spill: quic.storage.source.Chunk;
+}
+```
+
+the chunks one span needs, taken before anything else changes so a refusal
+leaves the buffer as it was
+
+### Block
+
+```mach
+pub rec Block {
+    chunk: quic.storage.source.Chunk;
+    data:  *u8;
+}
+```
+
+one whole chunk laid out by its holder, such as state a connection needs
+only until its handshake is confirmed
+
+## Functions
+
+### take_block
+
+```mach
+pub fun take_block(from: *quic.storage.ranges.Source, block: *Block) bool
+```
+
+takes a zeroed chunk into an empty block
+
+### give_block
+
+```mach
+pub fun give_block(from: *quic.storage.ranges.Source, block: *Block)
+```
+
+wipes and gives back a held block. an empty block is left as it is
+
+### number_of
+
+```mach
+pub fun number_of(offset: u64) u64
+```
+
+### room
+
+```mach
+pub fun room(offset: u64) u64
+```
+
+bytes from `offset` to the end of its chunk
 
 ### count
 
@@ -115,6 +170,12 @@ pub fun ensure(chunks: *Chunks, from: *quic.storage.ranges.Source, offset: u64) 
 
 the chunk holding `offset`, taken from the pool when it is not there yet.
 nil when the pool or the list refuses, with nothing changed
+
+### cancel
+
+```mach
+pub fun cancel(from: *quic.storage.ranges.Source, reserved: *Reserved)
+```
 
 ### reserve
 
@@ -202,76 +263,4 @@ pub fun release_all(chunks: *Chunks, from: *quic.storage.ranges.Source)
 ```
 
 releases every chunk nothing retains. a retained chunk stays until settled
-
-## Reserved
-
-```mach
-pub rec Reserved {
-    slots: [RESERVE]Slot;
-    count: usize;
-    spill: quic.storage.source.Chunk;
-}
-```
-
-the chunks one span needs, taken before anything else changes so a refusal
-leaves the buffer as it was
-
-### cancel
-
-```mach
-pub fun cancel(from: *quic.storage.ranges.Source, reserved: *Reserved)
-```
-
-## Block
-
-```mach
-pub rec Block {
-    chunk: quic.storage.source.Chunk;
-    data:  *u8;
-}
-```
-
-one whole chunk laid out by its holder, such as state a connection needs
-only until its handshake is confirmed
-
-### take_block
-
-```mach
-pub fun take_block(from: *quic.storage.ranges.Source, block: *Block) bool
-```
-
-takes a zeroed chunk into an empty block
-
-### give_block
-
-```mach
-pub fun give_block(from: *quic.storage.ranges.Source, block: *Block)
-```
-
-wipes and gives back a held block. an empty block is left as it is
-
-## Functions
-
-### number_of
-
-```mach
-pub fun number_of(offset: u64) u64
-```
-
-### room
-
-```mach
-pub fun room(offset: u64) u64
-```
-
-bytes from `offset` to the end of its chunk
-
-## Constants
-
-| Name | Type | Value | |
-| :--- | :--- | :--- | :--- |
-| `SHIFT` | `u64` | `12` |  |
-| `INLINE` | `usize` | `2` |  |
-| `SPILL_CAPACITY` | `usize` | `supply.BYTES / $size_of(Slot)` |  |
-| `RESERVE` | `usize` | `4` |  |
 

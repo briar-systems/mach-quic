@@ -14,7 +14,7 @@ Source: [`src/storage/limited.mach`](../../../../src/storage/limited.mach)
 | :--- | :--- | :--- |
 | [`Limited`](#limited) | `rec` |  |
 
-| On `Limited` | |
+| Functions | |
 | :--- | :--- |
 | [`make`](#make) | the instance must not move after this, and must outlive what it hands out |
 | [`allocator_of`](#allocator_of) | |
@@ -23,7 +23,9 @@ Source: [`src/storage/limited.mach`](../../../../src/storage/limited.mach)
 
 ---
 
-## Limited
+## Types
+
+### Limited
 
 ```mach
 pub rec Limited {
@@ -35,6 +37,8 @@ pub rec Limited {
     refuse_release: bool;
 }
 ```
+
+## Functions
 
 ### make
 

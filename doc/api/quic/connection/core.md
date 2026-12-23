@@ -24,15 +24,7 @@ Uses types from [`quic.congestion.pacer`](../congestion/pacer.md), [`quic.connec
 | [`Core`](#core) | `rec` |  |
 | [`TakenToken`](#takentoken) | `rec` |  |
 
-| On `OwnerKind` | |
-| :--- | :--- |
-| [`OWNER_NONE`](#ownerkind), [`OWNER_ACK`](#ownerkind), [`OWNER_CRYPTO`](#ownerkind), [`OWNER_STREAM`](#ownerkind), [`OWNER_DATAGRAM`](#ownerkind), [`OWNER_PATH_CHALLENGE`](#ownerkind), [`OWNER_PATH_RESPONSE`](#ownerkind), [`OWNER_CID_RETIREMENT`](#ownerkind), [`OWNER_CLOSE`](#ownerkind), [`OWNER_PROBE`](#ownerkind), [`OWNER_HANDSHAKE_DONE`](#ownerkind), [`OWNER_NEW_CID`](#ownerkind), [`OWNER_NEW_TOKEN`](#ownerkind), [`OWNER_MTU_PROBE`](#ownerkind) | |
-
-| On `InitReason` | |
-| :--- | :--- |
-| [`INIT_OK`](#initreason), [`INIT_ARGUMENT`](#initreason), [`INIT_STORAGE_CAPACITY`](#initreason), [`INIT_STORAGE_RANGES`](#initreason), [`INIT_STORAGE_SECRETS`](#initreason), [`INIT_STORAGE_BORROWED`](#initreason), [`INIT_COMPONENT_RANGES`](#initreason), [`INIT_PROVIDER_RANGES`](#initreason), [`INIT_PROVIDER_SECRETS`](#initreason), [`INIT_COMPONENT_BORROWED`](#initreason), [`INIT_PRECONDITION`](#initreason), [`INIT_IDENTITY`](#initreason), [`INIT_PARAMETERS`](#initreason), [`INIT_RECOVERY`](#initreason), [`INIT_LEASE`](#initreason), [`INIT_KEYS`](#initreason), [`INIT_PATH`](#initreason), [`INIT_PROVIDER_START`](#initreason) | |
-
-| On `Core` | |
+| Functions | |
 | :--- | :--- |
 | [`init_client_result`](#init_client_result), [`init_server_result`](#init_server_result), [`init_client`](#init_client), [`init_server`](#init_server) | |
 | [`abandon_initialization`](#abandon_initialization) | rolls back a successful core init before the assembly becomes observable |
@@ -49,45 +41,84 @@ Uses types from [`quic.congestion.pacer`](../congestion/pacer.md), [`quic.connec
 | [`snapshot`](#snapshot-1), [`generate`](#generate) | |
 | [`handshake_pending`](#handshake_pending) | whether the provider may hand over crypto or events on its next poll: new crypto arrived, the pool woke a provider it refused, or its last poll did not end waiting for input |
 | [`pending_output`](#pending_output) | whether the next generate at `now_ns` would produce a datagram, answered with nothing changed and nothing allocated, for a caller buffer of at least the connection's maximum UDP payload |
-| [`complete_send`](#complete_send), [`timer`](#timer), [`on_timeout`](#on_timeout), [`begin_close`](#begin_close), [`close_ready`](#close_ready), [`finish_close`](#finish_close) | |
-
-| Constants | |
-| :--- | :--- |
-| [`NO_ERROR`](#constants), [`INTERNAL_ERROR`](#constants), [`CONNECTION_REFUSED`](#constants), [`FLOW_CONTROL_ERROR`](#constants), [`STREAM_LIMIT_ERROR`](#constants), [`STREAM_STATE_ERROR`](#constants), [`FINAL_SIZE_ERROR`](#constants), [`FRAME_ENCODING_ERROR`](#constants), [`TRANSPORT_PARAMETER_ERROR`](#constants), [`CONNECTION_ID_LIMIT_ERROR`](#constants), [`PROTOCOL_VIOLATION`](#constants), [`INVALID_TOKEN`](#constants), [`APPLICATION_ERROR`](#constants), [`CRYPTO_BUFFER_EXCEEDED`](#constants), [`KEY_UPDATE_ERROR`](#constants), [`AEAD_LIMIT_REACHED`](#constants), [`NO_VIABLE_PATH`](#constants), [`CRYPTO_ERROR_BASE`](#constants), [`OWNER_FREE`](#constants), [`OWNER_PREPARED`](#constants), [`OWNER_SENT`](#constants) | |
-| [`LEVEL_CONTEXT_SLOTS`](#constants) | the handshake levels that hold a secret chunk for their contexts |
+| [`timer`](#timer), [`on_timeout`](#on_timeout), [`begin_close`](#begin_close), [`close_ready`](#close_ready), [`finish_close`](#finish_close) | |
 
 ---
 
-## OwnerKind
+## Constants
+
+| Name | Type | Value | |
+| :--- | :--- | :--- | :--- |
+| `NO_ERROR` | `u64` | `0x00` |  |
+| `INTERNAL_ERROR` | `u64` | `0x01` |  |
+| `CONNECTION_REFUSED` | `u64` | `0x02` |  |
+| `FLOW_CONTROL_ERROR` | `u64` | `0x03` |  |
+| `STREAM_LIMIT_ERROR` | `u64` | `0x04` |  |
+| `STREAM_STATE_ERROR` | `u64` | `0x05` |  |
+| `FINAL_SIZE_ERROR` | `u64` | `0x06` |  |
+| `FRAME_ENCODING_ERROR` | `u64` | `0x07` |  |
+| `TRANSPORT_PARAMETER_ERROR` | `u64` | `0x08` |  |
+| `CONNECTION_ID_LIMIT_ERROR` | `u64` | `0x09` |  |
+| `PROTOCOL_VIOLATION` | `u64` | `0x0a` |  |
+| `INVALID_TOKEN` | `u64` | `0x0b` |  |
+| `APPLICATION_ERROR` | `u64` | `0x0c` |  |
+| `CRYPTO_BUFFER_EXCEEDED` | `u64` | `0x0d` |  |
+| `KEY_UPDATE_ERROR` | `u64` | `0x0e` |  |
+| `AEAD_LIMIT_REACHED` | `u64` | `0x0f` |  |
+| `NO_VIABLE_PATH` | `u64` | `0x10` |  |
+| `CRYPTO_ERROR_BASE` | `u64` | `0x100` |  |
+| `OWNER_NONE` | `OwnerKind` | `0` |  |
+| `OWNER_ACK` | `OwnerKind` | `1` |  |
+| `OWNER_CRYPTO` | `OwnerKind` | `2` |  |
+| `OWNER_STREAM` | `OwnerKind` | `3` |  |
+| `OWNER_DATAGRAM` | `OwnerKind` | `4` |  |
+| `OWNER_PATH_CHALLENGE` | `OwnerKind` | `5` |  |
+| `OWNER_PATH_RESPONSE` | `OwnerKind` | `6` |  |
+| `OWNER_CID_RETIREMENT` | `OwnerKind` | `7` |  |
+| `OWNER_CLOSE` | `OwnerKind` | `8` |  |
+| `OWNER_PROBE` | `OwnerKind` | `9` |  |
+| `OWNER_HANDSHAKE_DONE` | `OwnerKind` | `10` |  |
+| `OWNER_NEW_CID` | `OwnerKind` | `11` |  |
+| `OWNER_NEW_TOKEN` | `OwnerKind` | `12` |  |
+| `OWNER_MTU_PROBE` | `OwnerKind` | `13` |  |
+| `OWNER_FREE` | `u8` | `0` |  |
+| `OWNER_PREPARED` | `u8` | `1` |  |
+| `OWNER_SENT` | `u8` | `2` |  |
+| `INIT_OK` | `InitReason` | `0` |  |
+| `INIT_ARGUMENT` | `InitReason` | `1` |  |
+| `INIT_STORAGE_CAPACITY` | `InitReason` | `2` |  |
+| `INIT_STORAGE_RANGES` | `InitReason` | `3` |  |
+| `INIT_STORAGE_SECRETS` | `InitReason` | `4` |  |
+| `INIT_STORAGE_BORROWED` | `InitReason` | `5` |  |
+| `INIT_COMPONENT_RANGES` | `InitReason` | `6` |  |
+| `INIT_PROVIDER_RANGES` | `InitReason` | `7` |  |
+| `INIT_PROVIDER_SECRETS` | `InitReason` | `8` |  |
+| `INIT_COMPONENT_BORROWED` | `InitReason` | `9` |  |
+| `INIT_PRECONDITION` | `InitReason` | `10` |  |
+| `INIT_IDENTITY` | `InitReason` | `11` |  |
+| `INIT_PARAMETERS` | `InitReason` | `12` |  |
+| `INIT_RECOVERY` | `InitReason` | `13` |  |
+| `INIT_LEASE` | `InitReason` | `14` |  |
+| `INIT_KEYS` | `InitReason` | `15` |  |
+| `INIT_PATH` | `InitReason` | `16` |  |
+| `INIT_PROVIDER_START` | `InitReason` | `17` |  |
+| `LEVEL_CONTEXT_SLOTS` | `usize` | `3` | the handshake levels that hold a secret chunk for their contexts |
+
+## Types
+
+### OwnerKind
 
 ```mach
 pub def OwnerKind: u8
 ```
 
-| Name | Value | |
-| :--- | :--- | :--- |
-| `OWNER_NONE` | `0` |  |
-| `OWNER_ACK` | `1` |  |
-| `OWNER_CRYPTO` | `2` |  |
-| `OWNER_STREAM` | `3` |  |
-| `OWNER_DATAGRAM` | `4` |  |
-| `OWNER_PATH_CHALLENGE` | `5` |  |
-| `OWNER_PATH_RESPONSE` | `6` |  |
-| `OWNER_CID_RETIREMENT` | `7` |  |
-| `OWNER_CLOSE` | `8` |  |
-| `OWNER_PROBE` | `9` |  |
-| `OWNER_HANDSHAKE_DONE` | `10` |  |
-| `OWNER_NEW_CID` | `11` |  |
-| `OWNER_NEW_TOKEN` | `12` |  |
-| `OWNER_MTU_PROBE` | `13` |  |
-
-## View
+### View
 
 ```mach
 pub rec View { data: *u8; length: usize; }
 ```
 
-## Config
+### Config
 
 ```mach
 pub rec Config {
@@ -108,14 +139,15 @@ pub rec Config {
     local_transport_parameters: View;
     max_udp_payload:            usize;
     max_idle_timeout_ns:        u64;
-    drain_timeout_ns:           u64;
-    peer_validated:             bool;
-    retry_source_present:       bool;
-    enable_early_data:          bool;
+    # the longest a closing or draining connection is kept
+    drain_timeout_ns:     u64;
+    peer_validated:       bool;
+    retry_source_present: bool;
+    enable_early_data:    bool;
 }
 ```
 
-## OwnerToken
+### OwnerToken
 
 ```mach
 pub uni OwnerToken {
@@ -129,7 +161,7 @@ pub uni OwnerToken {
 }
 ```
 
-## Owner
+### Owner
 
 ```mach
 pub rec Owner {
@@ -159,7 +191,7 @@ pub rec Owner {
 }
 ```
 
-## Storage
+### Storage
 
 ```mach
 pub rec Storage {
@@ -202,7 +234,7 @@ pub rec Storage {
 }
 ```
 
-## SecretStorage
+### SecretStorage
 
 ```mach
 pub rec SecretStorage {
@@ -217,7 +249,7 @@ pub rec SecretStorage {
 }
 ```
 
-## Secrets
+### Secrets
 
 ```mach
 pub rec Secrets {
@@ -238,7 +270,7 @@ pub rec Secrets {
 }
 ```
 
-## Snapshot
+### Snapshot
 
 ```mach
 pub rec Snapshot {
@@ -264,7 +296,7 @@ pub rec Snapshot {
 }
 ```
 
-## InitReason
+### InitReason
 
 ```mach
 pub def InitReason: u64
@@ -276,28 +308,7 @@ which check rejected. ownership validation alone can refuse in well over
 sixty distinct ways and one undifferentiated INTERNAL_ERROR leaves a caller
 bisecting its own buffer list by hand
 
-| Name | Value | |
-| :--- | :--- | :--- |
-| `INIT_OK` | `0` |  |
-| `INIT_ARGUMENT` | `1` |  |
-| `INIT_STORAGE_CAPACITY` | `2` |  |
-| `INIT_STORAGE_RANGES` | `3` |  |
-| `INIT_STORAGE_SECRETS` | `4` |  |
-| `INIT_STORAGE_BORROWED` | `5` |  |
-| `INIT_COMPONENT_RANGES` | `6` |  |
-| `INIT_PROVIDER_RANGES` | `7` |  |
-| `INIT_PROVIDER_SECRETS` | `8` |  |
-| `INIT_COMPONENT_BORROWED` | `9` |  |
-| `INIT_PRECONDITION` | `10` |  |
-| `INIT_IDENTITY` | `11` |  |
-| `INIT_PARAMETERS` | `12` |  |
-| `INIT_RECOVERY` | `13` |  |
-| `INIT_LEASE` | `14` |  |
-| `INIT_KEYS` | `15` |  |
-| `INIT_PATH` | `16` |  |
-| `INIT_PROVIDER_START` | `17` |  |
-
-## InitResult
+### InitResult
 
 ```mach
 pub rec InitResult {
@@ -319,7 +330,7 @@ twenty-three entries are the storage ranges in the same order. for a
 _BORROWED reason `reason_first` is instead the borrowed range's own index and
 `reason_second` is the owned range it collided with
 
-## Core
+### Core
 
 ```mach
 pub rec Core {
@@ -344,7 +355,6 @@ pub rec Core {
     retry_source_connection_id: quic.packet.packet.ConnectionId;
     packet_numbers:             [3]u64;
     expected_packet_numbers:    [3]u64;
-    ack_prepared:               [3]bool;
     # NEW_TOKEN payloads, each in a chunk held only while it is waiting: the
     # client's until the owner takes it, the server's until it is acknowledged
     received_token:            quic.storage.source.Chunk;
@@ -358,7 +368,6 @@ pub rec Core {
     last_received_ns:          u64;
     last_activity_ns:          u64;
     last_now_ns:               u64;
-    close_started_ns:          u64;
     close_deadline_ns:         u64;
     close_error:               u64;
     close_frame_type:          u64;
@@ -416,7 +425,6 @@ pub rec Core {
     handshake_done_queued:  bool;
     peer_close_received:    bool;
     send_token_queued:      bool;
-    send_token_prepared:    bool;
     idle_timer_enabled:     bool;
     initialized:            bool;
     closing:                bool;
@@ -425,6 +433,17 @@ pub rec Core {
     owned: [OWNED_RANGES]quic.connection.ownership.Range;
 }
 ```
+
+### TakenToken
+
+```mach
+pub rec TakenToken {
+    status: quic.transport.Status;
+    length: usize;
+}
+```
+
+## Functions
 
 ### init_client_result
 
@@ -628,14 +647,6 @@ generate learns its answer only by acting:
   storage_ready), a send needing a chunk the connection does not hold
   answers false. otherwise the pool is assumed to grant it
 
-### complete_send
-
-```mach
-pub fun complete_send(core: *Core, secrets: *Secrets, owner_id: u64,
-    status: quic.transport.SendStatus, count: usize,
-    now_ns: u64) quic.transport.CoreResult
-```
-
 ### timer
 
 ```mach
@@ -668,40 +679,4 @@ pub fun close_ready(core: *Core) bool
 ```mach
 pub fun finish_close(core: *Core, secrets: *Secrets) bool
 ```
-
-## TakenToken
-
-```mach
-pub rec TakenToken {
-    status: quic.transport.Status;
-    length: usize;
-}
-```
-
-## Constants
-
-| Name | Type | Value | |
-| :--- | :--- | :--- | :--- |
-| `NO_ERROR` | `u64` | `0x00` |  |
-| `INTERNAL_ERROR` | `u64` | `0x01` |  |
-| `CONNECTION_REFUSED` | `u64` | `0x02` |  |
-| `FLOW_CONTROL_ERROR` | `u64` | `0x03` |  |
-| `STREAM_LIMIT_ERROR` | `u64` | `0x04` |  |
-| `STREAM_STATE_ERROR` | `u64` | `0x05` |  |
-| `FINAL_SIZE_ERROR` | `u64` | `0x06` |  |
-| `FRAME_ENCODING_ERROR` | `u64` | `0x07` |  |
-| `TRANSPORT_PARAMETER_ERROR` | `u64` | `0x08` |  |
-| `CONNECTION_ID_LIMIT_ERROR` | `u64` | `0x09` |  |
-| `PROTOCOL_VIOLATION` | `u64` | `0x0a` |  |
-| `INVALID_TOKEN` | `u64` | `0x0b` |  |
-| `APPLICATION_ERROR` | `u64` | `0x0c` |  |
-| `CRYPTO_BUFFER_EXCEEDED` | `u64` | `0x0d` |  |
-| `KEY_UPDATE_ERROR` | `u64` | `0x0e` |  |
-| `AEAD_LIMIT_REACHED` | `u64` | `0x0f` |  |
-| `NO_VIABLE_PATH` | `u64` | `0x10` |  |
-| `CRYPTO_ERROR_BASE` | `u64` | `0x100` |  |
-| `OWNER_FREE` | `u8` | `0` |  |
-| `OWNER_PREPARED` | `u8` | `1` |  |
-| `OWNER_SENT` | `u8` | `2` |  |
-| `LEVEL_CONTEXT_SLOTS` | `usize` | `3` | the handshake levels that hold a secret chunk for their contexts |
 

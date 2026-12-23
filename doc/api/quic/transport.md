@@ -14,7 +14,6 @@ Uses types from [`quic.connection.ownership`](connection/ownership.md), [`quic.s
 | [`ConnectionState`](#connectionstate) | `def` |  |
 | [`Status`](#status) | `def` |  |
 | [`Error`](#error) | `def` |  |
-| [`SendStatus`](#sendstatus) | `def` |  |
 | [`Direction`](#direction) | `def` |  |
 | [`View`](#view) | `rec` |  |
 | [`Datagram`](#datagram) | `rec` | a datagram the caller received, read at `received_at` on the monotonic clock |
@@ -25,9 +24,7 @@ Uses types from [`quic.connection.ownership`](connection/ownership.md), [`quic.s
 | [`CoreDatagram`](#coredatagram) | `rec` |  |
 | [`Protocol`](#protocol) | `rec` | callbacks are serialized and may not call back into the same driver |
 | [`Cancellation`](#cancellation) | `rec` | the scope's cancellation callback runs on a foreign thread and is handed an untyped `ptr`, so it cannot reach a typed protocol at all |
-| [`Token`](#token) | `rec` |  |
-| [`Generated`](#generated) | `rec` |  |
-| [`Completion`](#completion) | `rec` |  |
+| [`Generated`](#generated) | `rec` | a datagram the driver built, sent as far as the connection is concerned |
 | [`OperationResult`](#operationresult) | `rec` |  |
 | [`Stream`](#stream) | `rec` |  |
 | [`ReadyStream`](#readystream) | `rec` | a stream with news for its owner |
@@ -40,47 +37,14 @@ Uses types from [`quic.connection.ownership`](connection/ownership.md), [`quic.s
 | [`ReceivedDatagram`](#receiveddatagram) | `rec` |  |
 | [`Snapshot`](#snapshot) | `rec` |  |
 | [`Config`](#config) | `rec` |  |
-| [`SendSlot`](#sendslot) | `rec` |  |
-| [`Storage`](#storage) | `rec` |  |
 | [`Driver`](#driver) | `rec` |  |
 
-| On `Role` | |
+| Functions | |
 | :--- | :--- |
-| [`CLIENT`](#role), [`SERVER`](#role) | |
-
-| On `ConnectionState` | |
-| :--- | :--- |
-| [`NEW`](#connectionstate), [`HANDSHAKING`](#connectionstate), [`ACTIVE`](#connectionstate), [`CLOSING`](#connectionstate), [`DRAINING`](#connectionstate), [`CLOSED`](#connectionstate) | |
-
-| On `Status` | |
-| :--- | :--- |
-| [`STATUS_OK`](#status), [`STATUS_EMPTY`](#status), [`STATUS_BLOCKED`](#status), [`STATUS_STALE`](#status), [`STATUS_CANCELLED`](#status), [`STATUS_CLOSED`](#status), [`STATUS_EARLY`](#status), [`STATUS_ERROR`](#status) | |
-
-| On `Error` | |
-| :--- | :--- |
-| [`ERROR_NONE`](#error), [`ERROR_STATE`](#error), [`ERROR_CONFIG`](#error), [`ERROR_CAPACITY`](#error), [`ERROR_TOKEN`](#error), [`ERROR_BUFFER`](#error), [`ERROR_TIME`](#error), [`ERROR_PROTOCOL`](#error), [`ERROR_STREAM`](#error), [`ERROR_DATAGRAM`](#error), [`ERROR_CANCELLED`](#error), [`ERROR_NATIVE`](#error) | |
-
-| On `SendStatus` | |
-| :--- | :--- |
-| [`SEND_SENT`](#sendstatus), [`SEND_FAILED`](#sendstatus), [`SEND_CANCELLED`](#sendstatus), [`SEND_TIMED_OUT`](#sendstatus) | |
-
-| On `Direction` | |
-| :--- | :--- |
-| [`BIDIRECTIONAL`](#direction), [`UNIDIRECTIONAL`](#direction) | |
-
-| On `Token` | |
-| :--- | :--- |
-| [`token_equal`](#token_equal) | |
-
-| On `Config` | |
-| :--- | :--- |
-| [`default_config`](#default_config) | |
-
-| On `Driver` | |
-| :--- | :--- |
-| [`init_client`](#init_client), [`init_server`](#init_server), [`receive_datagram`](#receive_datagram), [`receive_native`](#receive_native), [`timer`](#timer-1), [`on_timeout`](#on_timeout), [`generate`](#generate) | |
-| [`complete_send`](#complete_send) | settles a datagram the caller sent through its own adapter |
-| [`cancel_send`](#cancel_send), [`submit_native`](#submit_native), [`complete_native`](#complete_native), [`operation_snapshot`](#operation_snapshot), [`open_stream`](#open_stream) | |
+| [`default_config`](#default_config), [`init_client`](#init_client), [`init_server`](#init_server), [`receive_datagram`](#receive_datagram), [`receive_native`](#receive_native), [`timer`](#timer-1), [`on_timeout`](#on_timeout) | |
+| [`generate`](#generate) | builds the connection's next datagram in `buffer` |
+| [`native_packet`](#native_packet) | a generated datagram as std.net.async sends one, still in the caller's buffer |
+| [`open_stream`](#open_stream) | |
 | [`ready_stream`](#ready_stream) | the oldest stream with news since it was last reported, O(1) |
 | [`storage_ready`](#storage_ready) | the connection's buffer source woke this connection's account: writes it refused for storage are reported writable again, and the core retries whatever it was refused, including a tls call waiting for memory |
 | [`accept_stream`](#accept_stream), [`write_stream`](#write_stream), [`finish_stream`](#finish_stream), [`read_stream`](#read_stream), [`credit_stream`](#credit_stream), [`cancel_stream_send`](#cancel_stream_send), [`cancel_stream_receive`](#cancel_stream_receive), [`release_stream`](#release_stream), [`stream_snapshot`](#stream_snapshot), [`send_datagram`](#send_datagram), [`cancel_datagram`](#cancel_datagram), [`next_datagram`](#next_datagram), [`release_datagram`](#release_datagram), [`begin_close`](#begin_close), [`cancel_connection`](#cancel_connection), [`finish_close`](#finish_close) | |
@@ -91,101 +55,79 @@ Uses types from [`quic.connection.ownership`](connection/ownership.md), [`quic.s
 
 ---
 
-## Role
+## Constants
+
+| Name | Type | Value | |
+| :--- | :--- | :--- | :--- |
+| `CLIENT` | `Role` | `1` |  |
+| `SERVER` | `Role` | `2` |  |
+| `NEW` | `ConnectionState` | `1` |  |
+| `HANDSHAKING` | `ConnectionState` | `2` |  |
+| `ACTIVE` | `ConnectionState` | `3` |  |
+| `CLOSING` | `ConnectionState` | `4` |  |
+| `DRAINING` | `ConnectionState` | `5` |  |
+| `CLOSED` | `ConnectionState` | `6` |  |
+| `STATUS_OK` | `Status` | `1` |  |
+| `STATUS_EMPTY` | `Status` | `2` |  |
+| `STATUS_BLOCKED` | `Status` | `3` |  |
+| `STATUS_STALE` | `Status` | `4` |  |
+| `STATUS_CANCELLED` | `Status` | `5` |  |
+| `STATUS_CLOSED` | `Status` | `6` |  |
+| `STATUS_EARLY` | `Status` | `7` |  |
+| `STATUS_ERROR` | `Status` | `8` |  |
+| `ERROR_NONE` | `Error` | `0` |  |
+| `ERROR_STATE` | `Error` | `1` |  |
+| `ERROR_CONFIG` | `Error` | `2` |  |
+| `ERROR_CAPACITY` | `Error` | `3` |  |
+| `ERROR_TOKEN` | `Error` | `4` |  |
+| `ERROR_BUFFER` | `Error` | `5` |  |
+| `ERROR_TIME` | `Error` | `6` |  |
+| `ERROR_PROTOCOL` | `Error` | `7` |  |
+| `ERROR_STREAM` | `Error` | `8` |  |
+| `ERROR_DATAGRAM` | `Error` | `9` |  |
+| `ERROR_CANCELLED` | `Error` | `10` |  |
+| `BIDIRECTIONAL` | `Direction` | `1` |  |
+| `UNIDIRECTIONAL` | `Direction` | `2` |  |
+
+## Types
+
+### Role
 
 ```mach
 pub def Role: u8
 ```
 
-| Name | Value | |
-| :--- | :--- | :--- |
-| `CLIENT` | `1` |  |
-| `SERVER` | `2` |  |
-
-## ConnectionState
+### ConnectionState
 
 ```mach
 pub def ConnectionState: u8
 ```
 
-| Name | Value | |
-| :--- | :--- | :--- |
-| `NEW` | `1` |  |
-| `HANDSHAKING` | `2` |  |
-| `ACTIVE` | `3` |  |
-| `CLOSING` | `4` |  |
-| `DRAINING` | `5` |  |
-| `CLOSED` | `6` |  |
-
-## Status
+### Status
 
 ```mach
 pub def Status: u8
 ```
 
-| Name | Value | |
-| :--- | :--- | :--- |
-| `STATUS_OK` | `1` |  |
-| `STATUS_EMPTY` | `2` |  |
-| `STATUS_BLOCKED` | `3` |  |
-| `STATUS_STALE` | `4` |  |
-| `STATUS_CANCELLED` | `5` |  |
-| `STATUS_CLOSED` | `6` |  |
-| `STATUS_EARLY` | `7` |  |
-| `STATUS_ERROR` | `8` |  |
-
-## Error
+### Error
 
 ```mach
 pub def Error: u8
 ```
 
-| Name | Value | |
-| :--- | :--- | :--- |
-| `ERROR_NONE` | `0` |  |
-| `ERROR_STATE` | `1` |  |
-| `ERROR_CONFIG` | `2` |  |
-| `ERROR_CAPACITY` | `3` |  |
-| `ERROR_TOKEN` | `4` |  |
-| `ERROR_BUFFER` | `5` |  |
-| `ERROR_TIME` | `6` |  |
-| `ERROR_PROTOCOL` | `7` |  |
-| `ERROR_STREAM` | `8` |  |
-| `ERROR_DATAGRAM` | `9` |  |
-| `ERROR_CANCELLED` | `10` |  |
-| `ERROR_NATIVE` | `11` |  |
-
-## SendStatus
-
-```mach
-pub def SendStatus: u8
-```
-
-| Name | Value | |
-| :--- | :--- | :--- |
-| `SEND_SENT` | `1` |  |
-| `SEND_FAILED` | `2` |  |
-| `SEND_CANCELLED` | `3` |  |
-| `SEND_TIMED_OUT` | `4` |  |
-
-## Direction
+### Direction
 
 ```mach
 pub def Direction: u8
 ```
 
-| Name | Value | |
-| :--- | :--- | :--- |
-| `BIDIRECTIONAL` | `1` |  |
-| `UNIDIRECTIONAL` | `2` |  |
-
-## View
+### View
 
 ```mach
 pub rec View { data: *u8; length: usize; }
 ```
 
-## Datagram
+### Datagram
 
 ```mach
 pub rec Datagram {
@@ -200,7 +142,7 @@ pub rec Datagram {
 
 a datagram the caller received, read at `received_at` on the monotonic clock
 
-## CoreInput
+### CoreInput
 
 ```mach
 pub rec CoreInput {
@@ -215,19 +157,19 @@ pub rec CoreInput {
 
 the same datagram as a protocol sees it, with time in clock nanoseconds
 
-## Timer
+### Timer
 
 ```mach
 pub rec Timer     { source: u64; deadline: std.chrono.time.Instant; generation: u64; armed: bool; }
 ```
 
-## CoreTimer
+### CoreTimer
 
 ```mach
 pub rec CoreTimer { deadline_ns: u64; generation: u64; armed: bool; }
 ```
 
-## CoreResult
+### CoreResult
 
 ```mach
 pub rec CoreResult {
@@ -243,7 +185,7 @@ a protocol that refuses a call without changing any state reports
 STATUS_ERROR with its current state and names the caller-facing error in
 `refusal`. ERROR_NONE there means a protocol failure
 
-## CoreDatagram
+### CoreDatagram
 
 ```mach
 pub rec CoreDatagram {
@@ -256,14 +198,13 @@ pub rec CoreDatagram {
     local_destination:     std.net.ip.Addr;
     interface_index:       u32;
     count:                 usize;
-    owner:                 u64;
     ecn:                   u8;
     has_local_destination: bool;
     refusal:               Error;
 }
 ```
 
-## Protocol
+### Protocol
 
 ```mach
 pub rec Protocol[T] {
@@ -272,7 +213,6 @@ pub rec Protocol[T] {
     receive:       fun(*T, *CoreInput) CoreResult;
     timeout:       fun(*T, u64, u64) CoreResult;
     generate:      fun(*T, *u8, usize, u64) CoreDatagram;
-    complete_send: fun(*T, u64, SendStatus, usize, u64) CoreResult;
     begin_close:   fun(*T, bool, u64, *u8, usize, u64) CoreResult;
     close_ready:   fun(*T) bool;
     finish_close:  fun(*T) bool;
@@ -297,7 +237,7 @@ implemented by a test double whose context holds no secrets.
 taken by casting it, so the provider answers for its own memory, the way
 handshake.provider_ranges already does
 
-## Cancellation
+### Cancellation
 
 ```mach
 pub rec Cancellation {
@@ -314,19 +254,7 @@ cancellation here and the owner's next call performs the close, on the thread
 that owns the protocol. `cancel_connection` stays synchronous because the
 owner calls it with the driver already typed
 
-## Token
-
-```mach
-pub rec Token { source: u64; index: u32; generation: u64; }
-```
-
-### token_equal
-
-```mach
-pub fun token_equal(a: Token, b: Token) bool
-```
-
-## Generated
+### Generated
 
 ```mach
 pub rec Generated {
@@ -334,35 +262,22 @@ pub rec Generated {
     error:                 Error;
     protocol_error:        u64;
     provider_error:        u64;
-    token:                 Token;
     local:                 std.net.ip.Endpoint;
     peer:                  std.net.ip.Endpoint;
     local_destination:     std.net.ip.Addr;
     interface_index:       u32;
     buffer:                *u8;
     count:                 usize;
-    context:               usize;
     ecn:                   u8;
     has_local_destination: bool;
 }
 ```
 
-## Completion
+a datagram the driver built, sent as far as the connection is concerned.
+getting it onto the wire is the caller's, and so is its buffer. one the
+socket refuses is one the network lost, which loss recovery covers
 
-```mach
-pub rec Completion {
-    status:         Status;
-    error:          Error;
-    protocol_error: u64;
-    provider_error: u64;
-    token:          Token;
-    send_status:    SendStatus;
-    count:          usize;
-    context:        usize;
-}
-```
-
-## OperationResult
+### OperationResult
 
 ```mach
 pub rec OperationResult {
@@ -374,13 +289,13 @@ pub rec OperationResult {
 }
 ```
 
-## Stream
+### Stream
 
 ```mach
 pub rec Stream { source: u64; index: usize; generation: u64; id: u64; }
 ```
 
-## ReadyStream
+### ReadyStream
 
 ```mach
 pub rec ReadyStream {
@@ -397,7 +312,7 @@ a stream with news for its owner. readable: bytes or a fin can be read.
 writable: a short write may now make progress. reset: the peer reset the
 stream or asked it to stop sending
 
-## OpenResult
+### OpenResult
 
 ```mach
 pub rec OpenResult {
@@ -410,7 +325,7 @@ pub rec OpenResult {
 }
 ```
 
-## WriteResult
+### WriteResult
 
 ```mach
 pub rec WriteResult {
@@ -424,7 +339,7 @@ pub rec WriteResult {
 }
 ```
 
-## ReadResult
+### ReadResult
 
 ```mach
 pub rec ReadResult {
@@ -441,7 +356,7 @@ pub rec ReadResult {
 }
 ```
 
-## StreamSnapshot
+### StreamSnapshot
 
 ```mach
 pub rec StreamSnapshot {
@@ -462,13 +377,13 @@ pub rec StreamSnapshot {
 }
 ```
 
-## DatagramToken
+### DatagramToken
 
 ```mach
 pub rec DatagramToken { source: u64; index: usize; generation: u64; }
 ```
 
-## DatagramResult
+### DatagramResult
 
 ```mach
 pub rec DatagramResult {
@@ -479,7 +394,7 @@ pub rec DatagramResult {
 }
 ```
 
-## ReceivedDatagram
+### ReceivedDatagram
 
 ```mach
 pub rec ReceivedDatagram {
@@ -491,7 +406,7 @@ pub rec ReceivedDatagram {
 }
 ```
 
-## Snapshot
+### Snapshot
 
 ```mach
 pub rec Snapshot {
@@ -504,51 +419,19 @@ pub rec Snapshot {
     cancellation_reason: std.sync.cancel.Reason;
     application_error:   u64;
     active_streams:      usize;
-    pending_sends:       usize;
     queued_datagrams:    usize;
     received_datagrams:  usize;
     initialized:         bool;
 }
 ```
 
-## Config
+### Config
 
 ```mach
 pub rec Config { source: u64; max_udp_payload: usize; max_close_reason: usize; }
 ```
 
-### default_config
-
-```mach
-pub fun default_config(source: u64) Config
-```
-
-## SendSlot
-
-```mach
-pub rec SendSlot {
-    state:        u8;
-    generation:   u64;
-    token:        Token;
-    buffer:       *u8;
-    capacity:     usize;
-    length:       usize;
-    context:      usize;
-    owner:        u64;
-    packet:       std.net.async.types.Packet;
-    native_token: std.io.runtime.Token;
-    # the buffer's range, set when the slot is claimed
-    range: quic.connection.ownership.Range;
-}
-```
-
-## Storage
-
-```mach
-pub rec Storage { sends: *SendSlot; send_capacity: usize; }
-```
-
-## Driver
+### Driver
 
 ```mach
 pub rec Driver[T] {
@@ -558,11 +441,8 @@ pub rec Driver[T] {
     streams:             *quic.stream.stream.Manager;
     datagrams:           *quic.stream.datagram.Queue;
     operation_scope:     *std.sync.cancel.Scope;
-    storage:             Storage;
     state:               ConnectionState;
     role:                Role;
-    next_slot:           usize;
-    pending_sends:       usize;
     cancellation_calls:  usize;
     last_now_ns:         u64;
     application_error:   u64;
@@ -580,12 +460,20 @@ pub rec Driver[T] {
 }
 ```
 
+## Functions
+
+### default_config
+
+```mach
+pub fun default_config(source: u64) Config
+```
+
 ### init_client
 
 ```mach
 pub fun init_client[T](driver: *Driver[T], config: Config, protocol: Protocol[T],
     streams: *quic.stream.stream.Manager, datagrams: *quic.stream.datagram.Queue,
-    scope: *std.sync.cancel.Scope, storage: Storage) bool
+    scope: *std.sync.cancel.Scope) bool
 ```
 
 ### init_server
@@ -593,7 +481,7 @@ pub fun init_client[T](driver: *Driver[T], config: Config, protocol: Protocol[T]
 ```mach
 pub fun init_server[T](driver: *Driver[T], config: Config, protocol: Protocol[T],
     streams: *quic.stream.stream.Manager, datagrams: *quic.stream.datagram.Queue,
-    scope: *std.sync.cancel.Scope, storage: Storage) bool
+    scope: *std.sync.cancel.Scope) bool
 ```
 
 ### receive_datagram
@@ -625,45 +513,29 @@ pub fun on_timeout[T](driver: *Driver[T], value: Timer, now: std.chrono.time.Ins
 
 ```mach
 pub fun generate[T](driver: *Driver[T], scope: *std.sync.cancel.Scope, buffer: *u8,
-    capacity: usize, now: std.chrono.time.Instant, context: usize) Generated
+    capacity: usize, now: std.chrono.time.Instant) Generated
 ```
 
-### complete_send
+builds the connection's next datagram in `buffer`. once this returns
+STATUS_OK the datagram counts as sent, so call it until it does not to fill
+a batch, and put what it built on the wire in that order
+
+| Parameter | |
+| :--- | :--- |
+| `driver` | the driver |
+| `scope` | the driver's operation scope or one under it |
+| `buffer` | where the datagram goes, the caller's again at once |
+| `capacity` | at least 1200 bytes, and the peer's maximum UDP payload for a full datagram |
+| `now` | the time it is sent, no earlier than the driver's last call |
+| **returns** | STATUS_OK with the datagram, STATUS_EMPTY with nothing to send, STATUS_BLOCKED while the window, the pacer or storage holds back what there is, STATUS_CLOSED or STATUS_CANCELLED, or STATUS_ERROR |
+
+### native_packet
 
 ```mach
-pub fun complete_send[T](driver: *Driver[T], token: Token, send_status: SendStatus,
-    count: usize, now: std.chrono.time.Instant) Completion
+pub fun native_packet(generated: *Generated) std.net.async.types.Packet
 ```
 
-settles a datagram the caller sent through its own adapter. one that went
-out whole is SEND_SENT with its full length, even if the operation was
-cancelled or timed out afterwards, since the peer may acknowledge it
-
-### cancel_send
-
-```mach
-pub fun cancel_send[T](driver: *Driver[T], token: Token, now: std.chrono.time.Instant) Completion
-```
-
-### submit_native
-
-```mach
-pub fun submit_native[T](driver: *Driver[T], network: *std.net.async.Driver, socket: *std.net.udp.Socket,
-    scope: *std.sync.cancel.Scope, token: Token) res[std.io.runtime.Token, std.io.error.Error]
-```
-
-### complete_native
-
-```mach
-pub fun complete_native[T](driver: *Driver[T], native: *std.io.runtime.Completion,
-    now: std.chrono.time.Instant) Completion
-```
-
-### operation_snapshot
-
-```mach
-pub fun operation_snapshot[T](driver: *Driver[T], token: Token) Generated
-```
+a generated datagram as std.net.async sends one, still in the caller's buffer
 
 ### open_stream
 
@@ -796,8 +668,7 @@ pub fun release_ready[T](driver: *Driver[T]) bool
 ```
 
 a successfully released driver is the only uninitialized terminal state for
-which release is idempotent. send-slot generations remain caller-owned so a
-delayed token cannot target the next initialization of the same record
+which release is idempotent
 
 ### release_closed
 
@@ -822,9 +693,9 @@ changed and nothing allocated, for a buffer of at least the connection's
 maximum UDP payload. a host's audit uses it to find a connection that holds
 output nobody will generate.
 
-false for a closed or abortively closing driver, a scope no longer active,
-a time before the driver's last call, or no free send slot, where generate
-answers without a datagram. true for a cancellation recorded but not yet
+false for a closed or abortively closing driver, a scope no longer active
+or a time before the driver's last call, where generate answers without a
+datagram. true for a cancellation recorded but not yet
 applied: the next call applies it, an abortive close the host must give the
 connection a turn for, though the generate that applies it sends nothing.
 otherwise the protocol answers, and connection.core's answer is exact but

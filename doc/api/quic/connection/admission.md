@@ -23,81 +23,61 @@ Uses types from [`quic.connection.ownership`](ownership.md), [`quic.storage.inde
 | [`Manager`](#manager) | `rec` |  |
 | [`Charge`](#charge) | `rec` |  |
 | [`Result`](#result) | `rec` |  |
-| [`Snapshot`](#snapshot-1) | `rec` |  |
+| [`Snapshot`](#snapshot) | `rec` |  |
 
-| On `Status` | |
-| :--- | :--- |
-| [`STATUS_OK`](#status), [`STATUS_BLOCKED`](#status), [`STATUS_STALE`](#status), [`STATUS_ERROR`](#status) | |
-
-| On `Error` | |
-| :--- | :--- |
-| [`ERROR_NONE`](#error), [`ERROR_STATE`](#error), [`ERROR_CONFIG`](#error), [`ERROR_GLOBAL_LIMIT`](#error), [`ERROR_PEER_LIMIT`](#error), [`ERROR_MEMORY`](#error), [`ERROR_TOKEN`](#error), [`ERROR_OVERFLOW`](#error) | |
-
-| On `ChargeState` | |
-| :--- | :--- |
-| [`CHARGE_FREE`](#chargestate), [`CHARGE_RESERVED`](#chargestate), [`CHARGE_COMMITTED`](#chargestate) | |
-
-| On `PeerKey` | |
+| Functions | |
 | :--- | :--- |
 | [`peer_key`](#peer_key), [`peer_equal`](#peer_equal) | |
-
-| On `Manager` | |
-| :--- | :--- |
 | [`ranges`](#ranges) | writes the manager and every directory it owns |
 | [`initialize`](#initialize) | growth draws on `backing` for the manager's whole life, and storage is released to it by finish_close |
 | [`lease_listener`](#lease_listener), [`release_listener`](#release_listener), [`reserve`](#reserve), [`reserve_scoped`](#reserve_scoped), [`commit`](#commit), [`commit_scoped`](#commit_scoped), [`release`](#release), [`release_scoped`](#release_scoped), [`begin_close`](#begin_close) | |
 | [`finish_close`](#finish_close) | releases every directory |
-| [`snapshot`](#snapshot) | |
-
-| Constants | |
-| :--- | :--- |
-| [`RANGE_COUNT`](#constants) | how many ranges `ranges` writes |
+| [`snapshot`](#snapshot-1) | |
 
 ---
 
-## Status
+## Constants
+
+| Name | Type | Value | |
+| :--- | :--- | :--- | :--- |
+| `STATUS_OK` | `Status` | `1` |  |
+| `STATUS_BLOCKED` | `Status` | `2` |  |
+| `STATUS_STALE` | `Status` | `3` |  |
+| `STATUS_ERROR` | `Status` | `4` |  |
+| `ERROR_NONE` | `Error` | `0` |  |
+| `ERROR_STATE` | `Error` | `1` |  |
+| `ERROR_CONFIG` | `Error` | `2` |  |
+| `ERROR_GLOBAL_LIMIT` | `Error` | `3` |  |
+| `ERROR_PEER_LIMIT` | `Error` | `4` |  |
+| `ERROR_MEMORY` | `Error` | `5` |  |
+| `ERROR_TOKEN` | `Error` | `6` |  |
+| `ERROR_OVERFLOW` | `Error` | `7` |  |
+| `CHARGE_FREE` | `ChargeState` | `0` |  |
+| `CHARGE_RESERVED` | `ChargeState` | `1` |  |
+| `CHARGE_COMMITTED` | `ChargeState` | `2` |  |
+| `RANGE_COUNT` | `usize` | `4` | how many ranges `ranges` writes |
+
+## Types
+
+### Status
 
 ```mach
 pub def Status: u8
 ```
 
-| Name | Value | |
-| :--- | :--- | :--- |
-| `STATUS_OK` | `1` |  |
-| `STATUS_BLOCKED` | `2` |  |
-| `STATUS_STALE` | `3` |  |
-| `STATUS_ERROR` | `4` |  |
-
-## Error
+### Error
 
 ```mach
 pub def Error: u8
 ```
 
-| Name | Value | |
-| :--- | :--- | :--- |
-| `ERROR_NONE` | `0` |  |
-| `ERROR_STATE` | `1` |  |
-| `ERROR_CONFIG` | `2` |  |
-| `ERROR_GLOBAL_LIMIT` | `3` |  |
-| `ERROR_PEER_LIMIT` | `4` |  |
-| `ERROR_MEMORY` | `5` |  |
-| `ERROR_TOKEN` | `6` |  |
-| `ERROR_OVERFLOW` | `7` |  |
-
-## ChargeState
+### ChargeState
 
 ```mach
 pub def ChargeState: u8
 ```
 
-| Name | Value | |
-| :--- | :--- | :--- |
-| `CHARGE_FREE` | `0` |  |
-| `CHARGE_RESERVED` | `1` |  |
-| `CHARGE_COMMITTED` | `2` |  |
-
-## Config
+### Config
 
 ```mach
 pub rec Config {
@@ -107,7 +87,7 @@ pub rec Config {
 }
 ```
 
-## PeerKey
+### PeerKey
 
 ```mach
 pub rec PeerKey {
@@ -119,19 +99,7 @@ pub rec PeerKey {
 
 peer quotas are keyed by address, not ephemeral source port
 
-### peer_key
-
-```mach
-pub fun peer_key(endpoint: std.net.ip.Endpoint) PeerKey
-```
-
-### peer_equal
-
-```mach
-pub fun peer_equal(left: PeerKey, right: PeerKey) bool
-```
-
-## PeerSlot
+### PeerSlot
 
 ```mach
 pub rec PeerSlot {
@@ -141,7 +109,7 @@ pub rec PeerSlot {
 }
 ```
 
-## ChargeSlot
+### ChargeSlot
 
 ```mach
 pub rec ChargeSlot {
@@ -151,7 +119,7 @@ pub rec ChargeSlot {
 }
 ```
 
-## Manager
+### Manager
 
 ```mach
 pub rec Manager {
@@ -168,6 +136,53 @@ pub rec Manager {
     initialized:    bool;
     closing:        bool;
 }
+```
+
+### Charge
+
+```mach
+pub rec Charge {
+    source:     u64;
+    index:      usize;
+    generation: u64;
+}
+```
+
+### Result
+
+```mach
+pub rec Result {
+    status: Status;
+    error:  Error;
+    charge: Charge;
+}
+```
+
+### Snapshot
+
+```mach
+pub rec Snapshot {
+    active:      usize;
+    reserved:    usize;
+    peers:       usize;
+    bytes:       usize;
+    initialized: bool;
+    closing:     bool;
+}
+```
+
+## Functions
+
+### peer_key
+
+```mach
+pub fun peer_key(endpoint: std.net.ip.Endpoint) PeerKey
+```
+
+### peer_equal
+
+```mach
+pub fun peer_equal(left: PeerKey, right: PeerKey) bool
 ```
 
 ### ranges
@@ -260,43 +275,4 @@ what it still holds, and a later call retries only that
 ```mach
 pub fun snapshot(manager: *Manager) Snapshot
 ```
-
-## Charge
-
-```mach
-pub rec Charge {
-    source:     u64;
-    index:      usize;
-    generation: u64;
-}
-```
-
-## Result
-
-```mach
-pub rec Result {
-    status: Status;
-    error:  Error;
-    charge: Charge;
-}
-```
-
-## Snapshot
-
-```mach
-pub rec Snapshot {
-    active:      usize;
-    reserved:    usize;
-    peers:       usize;
-    bytes:       usize;
-    initialized: bool;
-    closing:     bool;
-}
-```
-
-## Constants
-
-| Name | Type | Value | |
-| :--- | :--- | :--- | :--- |
-| `RANGE_COUNT` | `usize` | `4` | how many ranges `ranges` writes |
 

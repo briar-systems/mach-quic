@@ -28,11 +28,7 @@ Uses types from [`quic.storage.source`](source.md).
 | [`Source`](#source) | `def` | where a set's spill chunk comes from and whose budget it counts against |
 | [`RangeSet`](#rangeset) | `rec` |  |
 
-| On `Status` | |
-| :--- | :--- |
-| [`STATUS_OK`](#status), [`STATUS_FULL`](#status), [`STATUS_BLOCKED`](#status), [`STATUS_ERROR`](#status) | |
-
-| On `RangeSet` | |
+| Functions | |
 | :--- | :--- |
 | [`make`](#make) | an empty set holding at most `cap` intervals |
 | [`count`](#count), [`empty`](#empty), [`spilled`](#spilled) | |
@@ -48,13 +44,22 @@ Uses types from [`quic.storage.source`](source.md).
 | [`covered_from`](#covered_from) | how far the set holds every offset from `from` on, or `from` itself |
 | [`clear`](#clear) | forgets every interval and gives the spill chunk back |
 
-| Constants | |
-| :--- | :--- |
-| [`INLINE`](#constants), [`SPILL_CAPACITY`](#constants) | |
-
 ---
 
-## Interval
+## Constants
+
+| Name | Type | Value | |
+| :--- | :--- | :--- | :--- |
+| `INLINE` | `usize` | `4` |  |
+| `SPILL_CAPACITY` | `usize` | `supply.BYTES / 16` |  |
+| `STATUS_OK` | `Status` | `1` |  |
+| `STATUS_FULL` | `Status` | `2` |  |
+| `STATUS_BLOCKED` | `Status` | `3` |  |
+| `STATUS_ERROR` | `Status` | `4` |  |
+
+## Types
+
+### Interval
 
 ```mach
 pub rec Interval {
@@ -63,20 +68,13 @@ pub rec Interval {
 }
 ```
 
-## Status
+### Status
 
 ```mach
 pub def Status: u8
 ```
 
-| Name | Value | |
-| :--- | :--- | :--- |
-| `STATUS_OK` | `1` |  |
-| `STATUS_FULL` | `2` |  |
-| `STATUS_BLOCKED` | `3` |  |
-| `STATUS_ERROR` | `4` |  |
-
-## Source
+### Source
 
 ```mach
 pub def Source: quic.storage.source.Source
@@ -84,7 +82,7 @@ pub def Source: quic.storage.source.Source
 
 where a set's spill chunk comes from and whose budget it counts against
 
-## RangeSet
+### RangeSet
 
 ```mach
 pub rec RangeSet {
@@ -94,6 +92,8 @@ pub rec RangeSet {
     cap:    usize;
 }
 ```
+
+## Functions
 
 ### make
 
@@ -206,11 +206,4 @@ pub fun clear(set: *RangeSet, source: *Source)
 ```
 
 forgets every interval and gives the spill chunk back
-
-## Constants
-
-| Name | Type | Value | |
-| :--- | :--- | :--- | :--- |
-| `INLINE` | `usize` | `4` |  |
-| `SPILL_CAPACITY` | `usize` | `supply.BYTES / 16` |  |
 

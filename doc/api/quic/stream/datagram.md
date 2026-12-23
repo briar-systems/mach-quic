@@ -18,23 +18,38 @@ Uses types from [`quic.connection.ownership`](../connection/ownership.md), [`qui
 | [`Delivery`](#delivery) | `rec` |  |
 | [`OperationResult`](#operationresult) | `rec` |  |
 
-| On `Storage` | |
+| Functions | |
 | :--- | :--- |
 | [`empty_storage`](#empty_storage) | every field is assigned by name: an empty record literal does not reliably clear one, and these become ownership ranges |
-
-| On `Queue` | |
-| :--- | :--- |
 | [`initialize`](#initialize), [`lease_core`](#lease_core), [`release_core`](#release_core), [`enqueue`](#enqueue), [`prepare`](#prepare), [`cancel_prepared`](#cancel_prepared), [`publish`](#publish), [`bind_peer_limit`](#bind_peer_limit), [`cancel`](#cancel), [`receive`](#receive), [`next`](#next), [`release`](#release), [`begin_close`](#begin_close), [`finish_close`](#finish_close), [`prepare_scoped`](#prepare_scoped) | |
 | [`peek_scoped`](#peek_scoped) | what prepare_scoped would answer, with nothing changed |
 | [`cancel_prepared_scoped`](#cancel_prepared_scoped), [`publish_scoped`](#publish_scoped), [`receive_scoped`](#receive_scoped), [`bind_peer_limit_scoped`](#bind_peer_limit_scoped), [`begin_close_scoped`](#begin_close_scoped), [`finish_close_scoped`](#finish_close_scoped) | |
 
-| Constants | |
-| :--- | :--- |
-| [`ENTRY_FREE`](#constants), [`ENTRY_QUEUED`](#constants), [`ENTRY_RESERVED`](#constants), [`ENTRY_DELIVERED`](#constants), [`STATUS_OK`](#constants), [`STATUS_EMPTY`](#constants), [`STATUS_STALE`](#constants), [`STATUS_ERROR`](#constants), [`ERROR_NONE`](#constants), [`ERROR_STATE`](#constants), [`ERROR_DISABLED`](#constants), [`ERROR_LIMIT`](#constants), [`ERROR_CAPACITY`](#constants), [`ERROR_TOKEN`](#constants), [`ERROR_OVERFLOW`](#constants) | |
-
 ---
 
-## Config
+## Constants
+
+| Name | Type | Value | |
+| :--- | :--- | :--- | :--- |
+| `ENTRY_FREE` | `u8` | `0` |  |
+| `ENTRY_QUEUED` | `u8` | `1` |  |
+| `ENTRY_RESERVED` | `u8` | `2` |  |
+| `ENTRY_DELIVERED` | `u8` | `3` |  |
+| `STATUS_OK` | `u8` | `1` |  |
+| `STATUS_EMPTY` | `u8` | `2` |  |
+| `STATUS_STALE` | `u8` | `3` |  |
+| `STATUS_ERROR` | `u8` | `4` |  |
+| `ERROR_NONE` | `u8` | `0` |  |
+| `ERROR_STATE` | `u8` | `1` |  |
+| `ERROR_DISABLED` | `u8` | `2` |  |
+| `ERROR_LIMIT` | `u8` | `3` |  |
+| `ERROR_CAPACITY` | `u8` | `4` |  |
+| `ERROR_TOKEN` | `u8` | `5` |  |
+| `ERROR_OVERFLOW` | `u8` | `6` |  |
+
+## Types
+
+### Config
 
 ```mach
 pub rec Config {
@@ -45,7 +60,7 @@ pub rec Config {
 }
 ```
 
-## Entry
+### Entry
 
 ```mach
 pub rec Entry {
@@ -60,7 +75,7 @@ pub rec Entry {
 a queued datagram holds its payload in one chunk from the time it is queued
 until it is published, cancelled or released
 
-## Storage
+### Storage
 
 ```mach
 pub rec Storage {
@@ -78,16 +93,7 @@ pub rec Storage {
 strides are the largest payload each direction accepts, at most supply.BYTES.
 payload chunks come from `chunks`, charged to `account`
 
-### empty_storage
-
-```mach
-pub fun empty_storage() Storage
-```
-
-every field is assigned by name: an empty record literal does not reliably
-clear one, and these become ownership ranges
-
-## Queue
+### Queue
 
 ```mach
 pub rec Queue {
@@ -107,6 +113,73 @@ pub rec Queue {
     owned: [2]quic.connection.ownership.Range;
 }
 ```
+
+### Token
+
+```mach
+pub rec Token {
+    source:     u64;
+    index:      usize;
+    generation: u64;
+    receive:    bool;
+}
+```
+
+### QueueResult
+
+```mach
+pub rec QueueResult {
+    ok:     bool;
+    status: u8;
+    error:  u8;
+    token:  Token;
+}
+```
+
+### Prepared
+
+```mach
+pub rec Prepared {
+    ok:          bool;
+    status:      u8;
+    error:       u8;
+    token:       Token;
+    data:        quic.packet.packet.Span;
+    frame_size:  usize;
+    with_length: bool;
+}
+```
+
+### Delivery
+
+```mach
+pub rec Delivery {
+    status: u8;
+    error:  u8;
+    token:  Token;
+    data:   quic.packet.packet.Span;
+}
+```
+
+### OperationResult
+
+```mach
+pub rec OperationResult {
+    status: u8;
+    error:  u8;
+}
+```
+
+## Functions
+
+### empty_storage
+
+```mach
+pub fun empty_storage() Storage
+```
+
+every field is assigned by name: an empty record literal does not reliably
+clear one, and these become ownership ranges
 
 ### initialize
 
@@ -246,80 +319,4 @@ pub fun begin_close_scoped(queue: *Queue, source: u64) OperationResult
 ```mach
 pub fun finish_close_scoped(queue: *Queue, source: u64) OperationResult
 ```
-
-## Token
-
-```mach
-pub rec Token {
-    source:     u64;
-    index:      usize;
-    generation: u64;
-    receive:    bool;
-}
-```
-
-## QueueResult
-
-```mach
-pub rec QueueResult {
-    ok:     bool;
-    status: u8;
-    error:  u8;
-    token:  Token;
-}
-```
-
-## Prepared
-
-```mach
-pub rec Prepared {
-    ok:          bool;
-    status:      u8;
-    error:       u8;
-    token:       Token;
-    data:        quic.packet.packet.Span;
-    frame_size:  usize;
-    with_length: bool;
-}
-```
-
-## Delivery
-
-```mach
-pub rec Delivery {
-    status: u8;
-    error:  u8;
-    token:  Token;
-    data:   quic.packet.packet.Span;
-}
-```
-
-## OperationResult
-
-```mach
-pub rec OperationResult {
-    status: u8;
-    error:  u8;
-}
-```
-
-## Constants
-
-| Name | Type | Value | |
-| :--- | :--- | :--- | :--- |
-| `ENTRY_FREE` | `u8` | `0` |  |
-| `ENTRY_QUEUED` | `u8` | `1` |  |
-| `ENTRY_RESERVED` | `u8` | `2` |  |
-| `ENTRY_DELIVERED` | `u8` | `3` |  |
-| `STATUS_OK` | `u8` | `1` |  |
-| `STATUS_EMPTY` | `u8` | `2` |  |
-| `STATUS_STALE` | `u8` | `3` |  |
-| `STATUS_ERROR` | `u8` | `4` |  |
-| `ERROR_NONE` | `u8` | `0` |  |
-| `ERROR_STATE` | `u8` | `1` |  |
-| `ERROR_DISABLED` | `u8` | `2` |  |
-| `ERROR_LIMIT` | `u8` | `3` |  |
-| `ERROR_CAPACITY` | `u8` | `4` |  |
-| `ERROR_TOKEN` | `u8` | `5` |  |
-| `ERROR_OVERFLOW` | `u8` | `6` |  |
 

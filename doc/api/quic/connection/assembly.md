@@ -23,25 +23,17 @@ Uses types from [`quic.connection.cid`](cid.md), [`quic.connection.core`](core.m
 | [`ConnectionIds`](#connectionids) | `rec` | the local connection ids a host may still issue, and where their sequences stand |
 | [`IssuedId`](#issuedid) | `rec` |  |
 | [`Config`](#config) | `rec` |  |
-| [`Storage`](#storage) | `rec` | fixed arrays make the public backing size part of the type |
+| [`Storage`](#storage) | `rec` | fixed arrays and plain transport state make the public backing size part of the type |
 | [`Scratch`](#scratch) | `def` | per-call buffers, one pair per pump shared by every connection on it |
 | [`SecretScratch`](#secretscratch) | `def` |  |
 | [`Connection`](#connection) | `rec` |  |
 
-| On `Stage` | |
-| :--- | :--- |
-| [`STAGE_OK`](#stage), [`STAGE_CONFIG`](#stage), [`STAGE_STREAMS`](#stage), [`STAGE_CONNECTION_IDS`](#stage), [`STAGE_PATHS`](#stage), [`STAGE_DATAGRAMS`](#stage), [`STAGE_HANDSHAKE`](#stage), [`STAGE_PARAMETERS`](#stage), [`STAGE_CORE`](#stage), [`STAGE_BINDING`](#stage), [`STAGE_DRIVER`](#stage), [`STAGE_STORAGE`](#stage) | |
-| [`STAGE_SCRATCH`](#stage) | the scratch pair was in use by another call when the core started |
-
-| On `Config` | |
+| Functions | |
 | :--- | :--- |
 | [`default_config`](#default_config) | |
 | [`apply_server_acceptance`](#apply_server_acceptance) | applies the listener's complete acceptance as one configuration transaction |
-| [`encode_parameters`](#encode_parameters) | the consumer needs these bytes before the connection exists, because its TLS engine carries them as the quic_transport_parameters extension |
-
-| On `Connection` | |
-| :--- | :--- |
 | [`tls_lease`](#tls_lease) | the memory a tls engine for `c` must be initialized with, before init_client or init_server |
+| [`encode_parameters`](#encode_parameters) | the consumer needs these bytes before the connection exists, because its TLS engine carries them as the quic_transport_parameters extension |
 | [`routing_snapshot`](#routing_snapshot), [`route_at`](#route_at), [`route_valid`](#route_valid), [`connection_ids`](#connection_ids) | |
 | [`issue_connection_id`](#issue_connection_id) | issues a local connection id the host minted, with its stateless reset token |
 | [`retire_connection_ids_prior_to`](#retire_connection_ids_prior_to) | asks the peer to retire every local id below `sequence`, carried by the next NEW_CONNECTION_ID |
@@ -51,38 +43,50 @@ Uses types from [`quic.connection.cid`](cid.md), [`quic.connection.core`](core.m
 | [`init_client`](#init_client) | `tls` must have been initialized with tls_lease(c), and is refused at STAGE_HANDSHAKE otherwise |
 | [`init_server`](#init_server) | `tls` must have been initialized with tls_lease(c), and is refused at STAGE_HANDSHAKE otherwise |
 
-| Constants | |
-| :--- | :--- |
-| [`MAX_UDP_PAYLOAD`](#constants) | the largest UDP payload a connection handles, which its scratch is sized for |
-| [`CRYPTO_PER_LEVEL`](#constants) | crypto bytes a level may carry, each level holding at most one chunk |
-| [`H3_CRITICAL_STREAMS_PER_PEER`](#constants), [`H3_REQUEST_STREAMS`](#constants), [`STREAM_CAPACITY`](#constants), [`STREAM_STRIDE`](#constants), [`STREAM_WINDOW`](#constants), [`STREAM_ATTEMPT_CAPACITY`](#constants), [`DATAGRAM_CAPACITY`](#constants), [`DATAGRAM_STRIDE`](#constants), [`CONNECTION_ID_CAPACITY`](#constants), [`OWNER_CAPACITY`](#constants), [`TOKEN_CAPACITY`](#constants), [`PARAMETER_CAPACITY`](#constants), [`SEND_CAPACITY`](#constants) | |
-| [`TLS_BUDGET`](#constants) | the default for Config.tls_budget, room for a handshake's records and messages at once |
-
 ---
 
-## Stage
+## Constants
+
+| Name | Type | Value | |
+| :--- | :--- | :--- | :--- |
+| `MAX_UDP_PAYLOAD` | `usize` | `scratch_api.PAYLOAD` | the largest UDP payload a connection handles, which its scratch is sized for |
+| `CRYPTO_PER_LEVEL` | `usize` | `4096` | crypto bytes a level may carry, each level holding at most one chunk |
+| `H3_CRITICAL_STREAMS_PER_PEER` | `usize` | `3` |  |
+| `H3_REQUEST_STREAMS` | `usize` | `8` |  |
+| `STREAM_CAPACITY` | `usize` | `16` |  |
+| `STREAM_STRIDE` | `usize` | `4096` |  |
+| `STREAM_WINDOW` | `usize` | `STREAM_CAPACITY * STREAM_STRIDE` |  |
+| `STREAM_ATTEMPT_CAPACITY` | `usize` | `STREAM_CAPACITY * 2` |  |
+| `DATAGRAM_CAPACITY` | `usize` | `4` |  |
+| `DATAGRAM_STRIDE` | `usize` | `1200` |  |
+| `CONNECTION_ID_CAPACITY` | `usize` | `binding_api.ROUTING_ID_CAPACITY` |  |
+| `OWNER_CAPACITY` | `usize` | `16` |  |
+| `TOKEN_CAPACITY` | `usize` | `512` |  |
+| `PARAMETER_CAPACITY` | `usize` | `512` |  |
+| `STAGE_OK` | `Stage` | `0` |  |
+| `STAGE_CONFIG` | `Stage` | `1` |  |
+| `STAGE_STREAMS` | `Stage` | `2` |  |
+| `STAGE_CONNECTION_IDS` | `Stage` | `3` |  |
+| `STAGE_PATHS` | `Stage` | `4` |  |
+| `STAGE_DATAGRAMS` | `Stage` | `5` |  |
+| `STAGE_HANDSHAKE` | `Stage` | `6` |  |
+| `STAGE_PARAMETERS` | `Stage` | `7` |  |
+| `STAGE_CORE` | `Stage` | `8` |  |
+| `STAGE_BINDING` | `Stage` | `9` |  |
+| `STAGE_DRIVER` | `Stage` | `10` |  |
+| `STAGE_STORAGE` | `Stage` | `11` |  |
+| `STAGE_SCRATCH` | `Stage` | `12` | the scratch pair was in use by another call when the core started |
+| `TLS_BUDGET` | `usize` | `64 * 1024` | the default for Config.tls_budget, room for a handshake's records and messages at once |
+
+## Types
+
+### Stage
 
 ```mach
 pub def Stage: u8
 ```
 
-| Name | Value | |
-| :--- | :--- | :--- |
-| `STAGE_OK` | `0` |  |
-| `STAGE_CONFIG` | `1` |  |
-| `STAGE_STREAMS` | `2` |  |
-| `STAGE_CONNECTION_IDS` | `3` |  |
-| `STAGE_PATHS` | `4` |  |
-| `STAGE_DATAGRAMS` | `5` |  |
-| `STAGE_HANDSHAKE` | `6` |  |
-| `STAGE_PARAMETERS` | `7` |  |
-| `STAGE_CORE` | `8` |  |
-| `STAGE_BINDING` | `9` |  |
-| `STAGE_DRIVER` | `10` |  |
-| `STAGE_STORAGE` | `11` |  |
-| `STAGE_SCRATCH` | `12` | the scratch pair was in use by another call when the core started |
-
-## InitResult
+### InitResult
 
 ```mach
 pub rec InitResult {
@@ -96,7 +100,7 @@ pub rec InitResult {
 `core` carries the reason code the core itself reported, so a refusal at
 STAGE_CORE names which ownership or precondition check rejected
 
-## RoutingId
+### RoutingId
 
 ```mach
 pub rec RoutingId {
@@ -105,7 +109,7 @@ pub rec RoutingId {
 }
 ```
 
-## Route
+### Route
 
 ```mach
 pub rec Route {
@@ -118,7 +122,7 @@ pub rec Route {
 }
 ```
 
-## RoutingSnapshot
+### RoutingSnapshot
 
 ```mach
 pub rec RoutingSnapshot {
@@ -129,7 +133,7 @@ pub rec RoutingSnapshot {
 }
 ```
 
-## ConnectionIds
+### ConnectionIds
 
 ```mach
 pub rec ConnectionIds {
@@ -142,7 +146,7 @@ pub rec ConnectionIds {
 the local connection ids a host may still issue, and where their sequences
 stand. `wanted` is zero until the peer's transport parameters set its limit
 
-## IssuedId
+### IssuedId
 
 ```mach
 pub rec IssuedId {
@@ -151,7 +155,7 @@ pub rec IssuedId {
 }
 ```
 
-## Config
+### Config
 
 ```mach
 pub rec Config {
@@ -175,7 +179,9 @@ pub rec Config {
     server_name_length:          usize;
     max_udp_payload:             usize;
     # the idle timeout advertised to the peer, whole milliseconds on the wire
-    max_idle_timeout:            std.chrono.duration.Duration;
+    max_idle_timeout: std.chrono.duration.Duration;
+    # the longest a closed connection is kept. it goes after three times the
+    # pto when that is sooner
     drain_timeout:               std.chrono.duration.Duration;
     peer_bidirectional_streams:  u64;
     peer_unidirectional_streams: u64;
@@ -213,40 +219,17 @@ pub rec Config {
 }
 ```
 
-### default_config
-
-```mach
-pub fun default_config(source: u64, local: std.net.ip.Endpoint,
-    peer: std.net.ip.Endpoint) Config
-```
-
-### apply_server_acceptance
-
-```mach
-pub fun apply_server_acceptance(config: *Config,
-    accepted: *quic.connection.listener.Accepted) bool
-```
-
-applies the listener's complete acceptance as one configuration transaction.
-accepted must remain at a fixed address through parameter encoding and init
-
-### encode_parameters
-
-```mach
-pub fun encode_parameters(config: *Config, role: quic.transport.Role,
-    output: *u8,
-    capacity: usize) quic.transport_parameters.EncodeResult
-```
-
-the consumer needs these bytes before the connection exists, because its TLS
-engine carries them as the quic_transport_parameters extension. re-deriving
-them inside init from the same config is what keeps the two copies identical
-
-## Storage
+### Storage
 
 ```mach
 pub rec Storage {
-    sends:                    [SEND_CAPACITY]quic.transport.SendSlot;
+    core:      quic.connection.core.Core;
+    cids:      quic.connection.cid.Manager;
+    paths:     quic.path.path.Manager;
+    streams:   quic.stream.stream.Manager;
+    datagrams: quic.stream.datagram.Queue;
+    # handshake-only state, held until the core confirms the handshake
+    handshake_block:          quic.storage.chunks.Block;
     supported_versions:       [2]u32;
     close_reason:             [256]u8;
     ack_application:          [32]quic.recovery.ack.Range;
@@ -265,9 +248,9 @@ pub rec Storage {
 }
 ```
 
-fixed arrays make the public backing size part of the type
+fixed arrays and plain transport state make the public backing size part of the type
 
-## Scratch
+### Scratch
 
 ```mach
 pub def Scratch:       quic.connection.scratch.Scratch
@@ -277,23 +260,18 @@ per-call buffers, one pair per pump shared by every connection on it. a
 connection binds its pair at init, and the pair must outlive the connection.
 the secret half is allocated only through classification-preserving ownership
 
-## SecretScratch
+### SecretScratch
 
 ```mach
 pub def SecretScratch: quic.connection.scratch.SecretScratch
 ```
 
-## Connection
+### Connection
 
 ```mach
 pub rec Connection {
-    core:           quic.connection.core.Core;
     secrets:        quic.connection.core.Secrets;
     handshake:      quic.connection.handshake.Adapter;
-    cids:           quic.connection.cid.Manager;
-    paths:          quic.path.path.Manager;
-    streams:        quic.stream.stream.Manager;
-    datagrams:      quic.stream.datagram.Queue;
     binding:        quic.transport.binding.Binding;
     driver:         quic.transport.Driver[quic.transport.binding.Binding];
     storage:        *Storage;
@@ -304,15 +282,32 @@ pub rec Connection {
     provider: quic.storage.source.Provider;
     account:  quic.storage.source.Account;
     # the same account's secret chunks, which hold handshake keys' contexts
-    secret_provider: quic.storage.source.SecretProvider;
-    # handshake-only state, held until the core confirms the handshake
-    handshake_block:        quic.storage.chunks.Block;
+    secret_provider:        quic.storage.source.SecretProvider;
     storage_generation:     u64;
     local_parameter_length: usize;
     initialized:            bool;
     released:               bool;
 }
 ```
+
+## Functions
+
+### default_config
+
+```mach
+pub fun default_config(source: u64, local: std.net.ip.Endpoint,
+    peer: std.net.ip.Endpoint) Config
+```
+
+### apply_server_acceptance
+
+```mach
+pub fun apply_server_acceptance(config: *Config,
+    accepted: *quic.connection.listener.Accepted) bool
+```
+
+applies the listener's complete acceptance as one configuration transaction.
+accepted must remain at a fixed address through parameter encoding and init
 
 ### tls_lease
 
@@ -324,6 +319,18 @@ the memory a tls engine for `c` must be initialized with, before init_client
 or init_server. it points into `c`, so `c` must not move or be copied from
 the moment the lease is taken until the connection is released. init opens
 the account behind it and refuses an engine holding any other lease
+
+### encode_parameters
+
+```mach
+pub fun encode_parameters(config: *Config, role: quic.transport.Role,
+    output: *u8,
+    capacity: usize) quic.transport_parameters.EncodeResult
+```
+
+the consumer needs these bytes before the connection exists, because its TLS
+engine carries them as the quic_transport_parameters extension. re-deriving
+them inside init from the same config is what keeps the two copies identical
 
 ### routing_snapshot
 
@@ -426,25 +433,4 @@ pub fun init_server(c: *Connection, config: *Config, storage: *Storage,
 STAGE_HANDSHAKE otherwise. it must stay put until tls_released(c). `chunks`
 must declare exactly supply.LANES + config.extra_lanes lanes, and
 `secret_chunks` must serve the same pool and bind typed views (`fn_bind`)
-
-## Constants
-
-| Name | Type | Value | |
-| :--- | :--- | :--- | :--- |
-| `MAX_UDP_PAYLOAD` | `usize` | `scratch_api.PAYLOAD` | the largest UDP payload a connection handles, which its scratch is sized for |
-| `CRYPTO_PER_LEVEL` | `usize` | `4096` | crypto bytes a level may carry, each level holding at most one chunk |
-| `H3_CRITICAL_STREAMS_PER_PEER` | `usize` | `3` |  |
-| `H3_REQUEST_STREAMS` | `usize` | `8` |  |
-| `STREAM_CAPACITY` | `usize` | `16` |  |
-| `STREAM_STRIDE` | `usize` | `4096` |  |
-| `STREAM_WINDOW` | `usize` | `STREAM_CAPACITY * STREAM_STRIDE` |  |
-| `STREAM_ATTEMPT_CAPACITY` | `usize` | `STREAM_CAPACITY * 2` |  |
-| `DATAGRAM_CAPACITY` | `usize` | `4` |  |
-| `DATAGRAM_STRIDE` | `usize` | `1200` |  |
-| `CONNECTION_ID_CAPACITY` | `usize` | `binding_api.ROUTING_ID_CAPACITY` |  |
-| `OWNER_CAPACITY` | `usize` | `16` |  |
-| `TOKEN_CAPACITY` | `usize` | `512` |  |
-| `PARAMETER_CAPACITY` | `usize` | `512` |  |
-| `SEND_CAPACITY` | `usize` | `4` |  |
-| `TLS_BUDGET` | `usize` | `64 * 1024` | the default for Config.tls_budget, room for a handshake's records and messages at once |
 
