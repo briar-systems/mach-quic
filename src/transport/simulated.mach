@@ -520,9 +520,11 @@ test transport__a_generate_and_a_connection_cancellation_race_to_one_close {
     val generated: transport_api.Generated = transport_api.generate[Core](?fixture.driver,
         ?fixture.scope, ?bytes[0], 8, clock.instant(1));
     thread.join(?worker);
-    # the datagram went first or the close did, and neither was half seen
+    # the datagram went first or the close did, and neither was half seen. a
+    # scope cancelled before the driver has closed answers cancelled
     val whole: bool = generated.status == transport_api.STATUS_OK && fixture.core.built == 1;
-    val none:  bool = generated.status == transport_api.STATUS_CLOSED && fixture.core.built == 0;
+    val none:  bool = (generated.status == transport_api.STATUS_CLOSED ||
+        generated.status == transport_api.STATUS_CANCELLED) && fixture.core.built == 0;
     if ((!whole && !none) || atomic.load(?cancelled) != 1 ||
         transport_api.snapshot[Core](?fixture.driver).state != transport_api.DRAINING ||
         transport_api.finish_close[Core](?fixture.driver).status != transport_api.STATUS_OK ||

@@ -5,6 +5,7 @@
 ### Changed
 
 - **Breaking:** a datagram is sent once `transport.generate` returns it (#320). The buffer is the caller's again at once and nothing is owed for it, so one connection turn can generate as many datagrams as the window and the pacer allow and submit them as one batch. Before, no second datagram was generated until the first one's completion had been reported. A datagram the local socket refuses is a loss, which recovery covers. `complete_send`, `cancel_send`, `submit_native`, `complete_native`, `operation_snapshot`, `SendStatus`, `Completion`, `SendSlot`, `Token`, `Storage`, `ERROR_NATIVE`, `Protocol.complete_send`, `CoreDatagram.owner`, `Generated.token`, `Generated.context`, `Snapshot.pending_sends` and `recovery.note_prepared` are gone. `init_client` and `init_server` take no storage and `generate` takes no context.
+- A closed connection is kept for three times its probe timeout, with `drain_timeout` as the ceiling (#324). Closing and draining share that one period. Before, each lasted the whole `drain_timeout`, so a connection that closed first was kept for twice that, with its locked memory.
 - tls `^0.20.1` is required.
 
 ### Added

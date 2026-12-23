@@ -73,12 +73,11 @@ pub val OWNER_MTU_PROBE:      OwnerKind = 13;
 
 val TIMER_IDLE:     u8 = 1;
 val TIMER_CLOSE:    u8 = 2;
-val TIMER_DRAIN:    u8 = 3;
-val TIMER_RECOVERY: u8 = 4;
-val TIMER_PATH:     u8 = 5;
-val TIMER_ACK:      u8 = 6;
-val TIMER_PACE:     u8 = 7;
-val TIMER_EARLY:    u8 = 8;
+val TIMER_RECOVERY: u8 = 3;
+val TIMER_PATH:     u8 = 4;
+val TIMER_ACK:      u8 = 5;
+val TIMER_PACE:     u8 = 6;
+val TIMER_EARLY:    u8 = 7;
 
 pub val OWNER_FREE:     u8 = 0;
 pub val OWNER_PREPARED: u8 = 1;
@@ -104,10 +103,11 @@ pub rec Config {
     local_transport_parameters: View;
     max_udp_payload:            usize;
     max_idle_timeout_ns:        u64;
-    drain_timeout_ns:           u64;
-    peer_validated:             bool;
-    retry_source_present:       bool;
-    enable_early_data:          bool;
+    # the longest a closing or draining connection is kept
+    drain_timeout_ns:     u64;
+    peer_validated:       bool;
+    retry_source_present: bool;
+    enable_early_data:    bool;
 }
 
 pub uni OwnerToken {
@@ -330,7 +330,6 @@ pub rec Core {
     last_received_ns:          u64;
     last_activity_ns:          u64;
     last_now_ns:               u64;
-    close_started_ns:          u64;
     close_deadline_ns:         u64;
     close_error:               u64;
     close_frame_type:          u64;
@@ -716,17 +715,27 @@ fun begin_application_close(core: *Core) bool {
     ret true;
 }
 
+# rfc 9000 10.2: closing and draining share one period of three times the pto,
+# which starts when the connection first closes. drain_timeout is its ceiling
+fun begin_closing(core: *Core, state: transport_api.ConnectionState,
+    now_ns: u64) {
+    val pto_ns: u64 = recovery.current_pto(?core.recovery_state, true);
+    var period: u64 = core.config.drain_timeout_ns;
+    if (pto_ns != 0 && saturated_multiply(pto_ns, 3) < period) {
+        period = saturated_multiply(pto_ns, 3);
+    }
+    core.closing           = true;
+    core.close_deadline_ns = saturated_add(now_ns, period);
+    core.state             = state;
+}
+
 fun fail(core: *Core, error: u64, now_ns: u64) transport_api.CoreResult {
     if (!core.closing) {
         if (!begin_application_close(core)) { error = INTERNAL_ERROR; }
-        core.closing           = true;
-        core.close_queued      = true;
-        core.close_error       = error;
-        core.close_frame_type  = 0;
-        core.close_started_ns  = now_ns;
-        core.close_deadline_ns = saturated_add(now_ns,
-            core.config.drain_timeout_ns);
-        core.state = transport_api.CLOSING;
+        core.close_queued     = true;
+        core.close_error      = error;
+        core.close_frame_type = 0;
+        begin_closing(core, transport_api.CLOSING, now_ns);
     }
     ret core_result(core, transport_api.STATUS_ERROR, error);
 }
@@ -1767,12 +1776,8 @@ fun pump_handshake(core: *Core, secrets: *Secrets) u64 {
         }
         if (event.kind == handshake_api.EVENT_ALERT) {
             if (!begin_application_close(core)) { ret INTERNAL_ERROR; }
-            core.closing           = true;
-            core.close_queued      = true;
-            core.close_started_ns  = core.last_now_ns;
-            core.close_deadline_ns = saturated_add(core.last_now_ns,
-                core.config.drain_timeout_ns);
-            core.state = transport_api.CLOSING;
+            core.close_queued = true;
+            begin_closing(core, transport_api.CLOSING, core.last_now_ns);
             ret NO_ERROR;
         }
         count = count + 1;
@@ -2361,15 +2366,11 @@ fun apply_path_signals(core: *Core, reset_congestion: bool,
 fun close_from_peer(core: *Core, value: *frame.Frame, now_ns: u64) bool {
     if (core.closing)                   { ret true; }
     if (!begin_application_close(core)) { ret false; }
-    core.closing           = true;
-    core.close_queued      = false;
-    core.close_error       = value.error_code;
-    core.close_frame_type  = value.frame_type;
-    core.close_started_ns  = now_ns;
-    core.close_deadline_ns = saturated_add(now_ns,
-        core.config.drain_timeout_ns);
-    core.state               = transport_api.DRAINING;
+    core.close_queued        = false;
+    core.close_error         = value.error_code;
+    core.close_frame_type    = value.frame_type;
     core.peer_close_received = true;
+    begin_closing(core, transport_api.DRAINING, now_ns);
     ret true;
 }
 
@@ -2400,13 +2401,9 @@ fun stateless_reset(core: *Core, data: *u8, length: usize) bool {
 
 fun enter_stateless_reset(core: *Core, now_ns: u64) bool {
     if (!begin_application_close(core)) { ret false; }
-    core.closing             = true;
     core.close_queued        = false;
     core.peer_close_received = true;
-    core.close_started_ns    = now_ns;
-    core.close_deadline_ns   = saturated_add(now_ns,
-        core.config.drain_timeout_ns);
-    core.state = transport_api.DRAINING;
+    begin_closing(core, transport_api.DRAINING, now_ns);
     ret true;
 }
 
@@ -4724,13 +4721,9 @@ fun compute_timer(core: *Core) transport_api.CoreTimer {
     var armed:    bool = false;
     var deadline: u64  = 0;
     var kind:     u8   = 0;
-    if (core.state == transport_api.CLOSING) {
+    if (core.state == transport_api.CLOSING || core.state == transport_api.DRAINING) {
         timer_candidate(?armed, ?deadline, ?kind,
             core.close_deadline_ns, TIMER_CLOSE);
-    }
-    or (core.state == transport_api.DRAINING) {
-        timer_candidate(?armed, ?deadline, ?kind,
-            core.close_deadline_ns, TIMER_DRAIN);
     }
     or (core.idle_timer_enabled) {
         timer_candidate(?armed, ?deadline, ?kind,
@@ -4861,13 +4854,6 @@ fun on_timeout_unsettled(core: *Core, secrets: *Secrets, generation: u64,
     core.timer_recovery_generation = 0;
     core.timer_generation          = next_generation(core.timer_generation);
     if (fired_kind == TIMER_CLOSE) {
-        core.state             = transport_api.DRAINING;
-        core.close_queued      = false;
-        core.close_deadline_ns = saturated_add(now_ns,
-            core.config.drain_timeout_ns);
-        ret core_result(core, transport_api.STATUS_OK, 0);
-    }
-    if (fired_kind == TIMER_DRAIN) {
         if (!terminal_drain(core, secrets, now_ns)) {
             ret fail(core, INTERNAL_ERROR, now_ns);
         }
@@ -4877,13 +4863,9 @@ fun on_timeout_unsettled(core: *Core, secrets: *Secrets, generation: u64,
         if (!begin_application_close(core)) {
             ret fail(core, INTERNAL_ERROR, now_ns);
         }
-        core.closing             = true;
         core.close_queued        = false;
         core.peer_close_received = true;
-        core.close_started_ns    = now_ns;
-        core.close_deadline_ns   = saturated_add(now_ns,
-            core.config.drain_timeout_ns);
-        core.state = transport_api.DRAINING;
+        begin_closing(core, transport_api.DRAINING, now_ns);
         ret core_result(core, transport_api.STATUS_OK, 0);
     }
     if (fired_kind == TIMER_RECOVERY) {
@@ -4983,16 +4965,9 @@ fun begin_close_unsettled(core: *Core, secrets: *Secrets, abortive: bool,
         core.close_error      = APPLICATION_ERROR;
         core.close_frame_type = 0;
     }
-    core.closing             = true;
     core.close_queued        = !abortive;
     core.peer_close_received = abortive;
-    core.close_started_ns    = now_ns;
-    core.close_deadline_ns   = now_ns;
-    if (!abortive) {
-        core.close_deadline_ns = saturated_add(now_ns,
-            core.config.drain_timeout_ns);
-    }
-    core.state = transport_api.CLOSING;
+    begin_closing(core, transport_api.CLOSING, now_ns);
     if (abortive && !terminal_drain(core, secrets, now_ns)) {
         ret fail(core, INTERNAL_ERROR, now_ns);
     }
