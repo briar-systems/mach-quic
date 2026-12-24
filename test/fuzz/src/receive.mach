@@ -22,6 +22,7 @@ use packet_api: quic.packet.packet;
 use quic.storage.ranges;
 use supply:     quic.storage.source;
 use stream_api: quic.stream.stream;
+use quic.stream.table;
 use quic.transport;
 use quic.transport.binding;
 use quic.transport_parameters;
@@ -392,30 +393,6 @@ fun stream_data(limits: *Advertised, id: u64) u64 {
     ret limits.bidi_data;
 }
 
-# the server's live record for a stream, wherever its manager keeps it
-fun stream_at(m: *stream_api.Manager, index: usize) *stream_api.Stream {
-    if (index >= m.storage.stream_capacity) { ret nil; }
-    var value: *stream_api.Stream = nil;
-    if (m.storage.streams != nil) { value = ?m.storage.streams[index]; }
-    or {
-        val block: *u8 = m.record_blocks[index / stream_api.RECORDS_PER_BLOCK].data;
-        if (block == nil) { ret nil; }
-        value = ?(block::*stream_api.Stream)[index % stream_api.RECORDS_PER_BLOCK];
-    }
-    if (!value.active) { ret nil; }
-    ret value;
-}
-
-fun find_stream(m: *stream_api.Manager, id: u64) *stream_api.Stream {
-    var i: usize = 0;
-    for (i < m.storage.stream_capacity) {
-        val value: *stream_api.Stream = stream_at(m, i);
-        if (value != nil && value.id == id) { ret value; }
-        i = i + 1;
-    }
-    ret nil;
-}
-
 # the server never took more than it advertised, and what each stream holds
 # lies inside the window the stream was given
 fun streams_sound(limits: *Advertised) bool {
@@ -425,11 +402,11 @@ fun streams_sound(limits: *Advertised) bool {
         m.peer_unidirectional_opened > limits.uni_opened ||
         m.receive_committed > limits.max_data) { ret false; }
     var committed: u64   = 0;
-    var i:         usize = 0;
-    for (i < m.storage.stream_capacity) {
-        val value: *stream_api.Stream = stream_at(m, i);
-        i = i + 1;
-        if (value == nil || value.local) { cnt; }
+    var i:         usize = table.next[stream_api.Stream](?m.records, 0);
+    for (i != table.NONE) {
+        val value: *stream_api.Stream = table.at[stream_api.Stream](?m.records, i);
+        i = table.next[stream_api.Stream](?m.records, i + 1);
+        if (value.local) { cnt; }
         if (value.receive_highest > stream_data(limits, value.id) ||
             value.receive_read > value.receive_highest ||
             (value.final_known && value.receive_highest != value.final_size)) { ret false; }
@@ -493,7 +470,8 @@ fun touch(m: *stream_api.Manager, id: u64) *Touched {
     if (touched_count == TOUCHED) { ret nil; }
     var value: Touched;
     value.id = id;
-    val live: *stream_api.Stream = find_stream(m, id);
+    val live: *stream_api.Stream = table.at[stream_api.Stream](?m.records,
+        table.find[stream_api.Stream](?m.records, id));
     if (live != nil) {
         value.highest     = live.receive_highest;
         value.final_size  = live.final_size;

@@ -3539,6 +3539,10 @@ rec Choice {
 # the least of a stream's data worth cutting off to fill a packet up
 val CUT_MINIMUM: usize = 64;
 
+# streams whose frame does not fit that are passed over for one whose does, so
+# ending a packet costs the same however many streams wait
+val STREAMS_PASSED: usize = 16;
+
 # the frame a stream manager's flow-control attempt is sent as
 fun control_frame(control: *stream_api.Prepared) frame.Frame {
     var value: frame.Frame;
@@ -3855,24 +3859,22 @@ fun select_source(core: *Core, secrets: *Secrets, now_ns: u64, available: usize,
     }
     if (control.status == stream_api.STATUS_ERROR) { ret false; }
 
-    var stream_index: usize = 0;
-    for (stream_index < core.streams.storage.stream_capacity) {
-        val handle: stream_api.Handle = stream_api.handle_at(core.streams, stream_index);
-        if (handle.source != 0) {
-            val prepared: stream_api.Prepared = stream_api.peek_scoped(core.streams,
-                core.config.source, handle, choice.maximum, probing);
-            if (prepared.status == stream_api.STATUS_OK && !stream_storage_refused(core)) {
-                choice.value     = stream_frame(?prepared);
-                choice.source    = SOURCE_STREAM;
-                choice.kind      = OWNER_STREAM;
-                choice.stream    = handle;
-                choice.repeating = probing;
-                if (cut_to_fit(core, secrets, now_ns, available, plan, choice)) { ret true; }
-                if (plan.status == transport_api.STATUS_ERROR)                  { ret false; }
-            }
-            if (prepared.status == stream_api.STATUS_ERROR) { ret false; }
+    if (!stream_storage_refused(core)) {
+        if (probing) {
+            val repeated: stream_api.Handle = stream_api.first_to_probe(core.streams);
+            if (repeated.source != 0 && select_stream(core, secrets, now_ns, available,
+                plan, choice, repeated, probing)) { ret true; }
         }
-        stream_index = stream_index + 1;
+        var passed: usize             = 0;
+        var handle: stream_api.Handle = stream_api.first_to_send(core.streams);
+        for (handle.source != 0 && passed < STREAMS_PASSED &&
+            plan.status != transport_api.STATUS_ERROR) {
+            if (select_stream(core, secrets, now_ns, available, plan, choice, handle,
+                probing)) { ret true; }
+            handle = stream_api.next_to_send(core.streams, handle);
+            passed = passed + 1;
+        }
+        if (plan.status == transport_api.STATUS_ERROR) { ret false; }
     }
 
     val datagram: datagram_api.Prepared = datagram_api.peek_scoped(core.datagrams,
@@ -3888,6 +3890,21 @@ fun select_source(core: *Core, secrets: *Secrets, now_ns: u64, available: usize,
         datagram.error != datagram_api.ERROR_DISABLED) { ret false; }
 
     ret probing && select_ping(core, secrets, plan, choice);
+}
+
+# the next frame of the stream `handle`, as much of it as fits. false when it
+# has none that does
+fun select_stream(core: *Core, secrets: *Secrets, now_ns: u64, available: usize,
+    plan: *Plan, choice: *Choice, handle: stream_api.Handle, probing: bool) bool {
+    val prepared: stream_api.Prepared = stream_api.peek_scoped(core.streams,
+        core.config.source, handle, choice.maximum, probing);
+    if (prepared.status != stream_api.STATUS_OK) { ret false; }
+    choice.value     = stream_frame(?prepared);
+    choice.source    = SOURCE_STREAM;
+    choice.kind      = OWNER_STREAM;
+    choice.stream    = handle;
+    choice.repeating = probing;
+    ret cut_to_fit(core, secrets, now_ns, available, plan, choice);
 }
 
 # a bare probe of the space that is due one, when it has nothing else to send

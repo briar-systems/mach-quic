@@ -1,0 +1,135 @@
+# queues of streams, linked through the streams' own records
+#
+# a stream joins a queue when it comes to owe something, and leaves it when it
+# no longer does, so whoever serves the queue visits no other stream. each
+# queue is first in, first out, and a stream may be in any number of them
+#
+# T is the table's record. a queue keeps its `links: [n]Links` and its
+# `queued: u8`, a bit for each queue it is in. `which` numbers a queue in both
+# the caller's array of queues and a record's array of links
+
+use quic.stream.table;
+
+use std.types.bool.bool;
+use std.types.size.usize;
+
+pub rec Queue {
+    head: table.Link;
+    tail: table.Link;
+}
+
+pub rec Links {
+    previous: table.Link;
+    next:     table.Link;
+}
+
+fun bit(which: usize) u8 {
+    ret 1::u8 << which::u8;
+}
+
+pub fun contains[T](record: *T, which: usize) bool {
+    ret (record.queued & bit(which)) != 0;
+}
+
+# the stream at the head, or table.NONE
+pub fun first(queues: *Queue, which: usize) usize {
+    ret table.linked(queues[which].head);
+}
+
+# the stream behind the one at `index`, which is queued, or table.NONE
+pub fun after[T](records: *table.Table[T], which: usize, index: usize) usize {
+    ret table.linked(table.at[T](records, index).links[which].next);
+}
+
+# puts the stream at `index` last. one already queued keeps its place
+pub fun push[T](records: *table.Table[T], queues: *Queue, which: usize, index: usize) {
+    val record: *T     = table.at[T](records, index);
+    val queue:  *Queue = ?queues[which];
+    if (contains[T](record, which)) { ret; }
+    record.links[which].previous = queue.tail;
+    record.links[which].next     = 0;
+    record.queued                = record.queued | bit(which);
+    if (queue.tail == 0) { queue.head = table.link_to(index); }
+    or {
+        table.at[T](records, table.linked(queue.tail)).links[which].next = table.link_to(index);
+    }
+    queue.tail = table.link_to(index);
+}
+
+# takes the stream at `index` out, wherever in the queue it is
+pub fun remove[T](records: *table.Table[T], queues: *Queue, which: usize, index: usize) {
+    val record: *T     = table.at[T](records, index);
+    val queue:  *Queue = ?queues[which];
+    if (!contains[T](record, which)) { ret; }
+    val links: Links = record.links[which];
+    if (links.previous == 0) { queue.head = links.next; }
+    or {
+        table.at[T](records, table.linked(links.previous)).links[which].next = links.next;
+    }
+    if (links.next == 0) { queue.tail = links.previous; }
+    or {
+        table.at[T](records, table.linked(links.next)).links[which].previous = links.previous;
+    }
+    record.queued = record.queued & ~bit(which);
+}
+
+#[testing]
+rec Probe {
+    id:     u64;
+    chain:  table.Link;
+    links:  [2]Links;
+    queued: u8;
+}
+
+# whether queue `which` holds exactly `count` streams, in the order of `wanted`
+#[testing]
+fun holds(records: *table.Table[Probe], queues: *Queue, which: usize, wanted: *usize,
+    count: usize) bool {
+    var index: usize = first(queues, which);
+    var i:     usize = 0;
+    for (index != table.NONE && i < count) {
+        if (index != wanted[i]) { ret 0; }
+        index = after[Probe](records, which, index);
+        i     = i + 1;
+    }
+    ret index == table.NONE && i == count;
+}
+
+test queue__streams_leave_from_anywhere_and_the_rest_keep_their_order {
+    var lent:    [5]Probe;
+    var records: table.Table[Probe] = table.make[Probe](?lent[0], 5);
+    var queues:  [2]Queue;
+    var i:       usize              = 0;
+    if (!table.reserve[Probe](?records, nil, 5)) { ret 1; }
+    for (i < 5) {
+        table.claim[Probe](?records, Probe{id: i::u64});
+        i = i + 1;
+    }
+    i = 0;
+    for (i < 5) {
+        push[Probe](?records, ?queues[0], 0, i);
+        push[Probe](?records, ?queues[0], 1, 4 - i);
+        i = i + 1;
+    }
+    push[Probe](?records, ?queues[0], 0, 0);
+    var all: [5]usize = [5]usize{0, 1, 2, 3, 4};
+    if (!holds(?records, ?queues[0], 0, ?all[0], 5)) { ret 2; }
+    # from the head, the middle and the tail, and one not queued
+    remove[Probe](?records, ?queues[0], 0, 0);
+    remove[Probe](?records, ?queues[0], 0, 2);
+    remove[Probe](?records, ?queues[0], 0, 4);
+    remove[Probe](?records, ?queues[0], 0, 4);
+    push[Probe](?records, ?queues[0], 0, 0);
+    var left: [3]usize = [3]usize{1, 3, 0};
+    if (!holds(?records, ?queues[0], 0, ?left[0], 3)) { ret 3; }
+    # the other queue never changed
+    var reversed: [5]usize = [5]usize{4, 3, 2, 1, 0};
+    if (!holds(?records, ?queues[0], 1, ?reversed[0], 5)) { ret 4; }
+    i = 0;
+    for (i < 5) {
+        remove[Probe](?records, ?queues[0], 0, i);
+        i = i + 1;
+    }
+    if (first(?queues[0], 0) != table.NONE || queues[0].tail != 0) { ret 5; }
+    ret 0;
+}
