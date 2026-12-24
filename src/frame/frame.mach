@@ -74,6 +74,9 @@ pub rec Storage {
 }
 
 # fields are interpreted by kind, keeping dispatch allocation-free
+# ---
+# tail: what follows `data` when a frame to encode takes its bytes from two
+#       places. decode always gives one span and leaves it empty
 pub rec Frame {
     kind:                  u64;
     padding_count:         usize;
@@ -86,6 +89,7 @@ pub rec Frame {
     retire_prior_to:       u64;
     frame_type:            u64;
     data:                  packet.Span;
+    tail:                  packet.Span;
     fin:                   bool;
     bidirectional:         bool;
     largest_acknowledged:  u64;
@@ -420,8 +424,18 @@ fun add_value(total: *usize, value: u64, limit: usize) bool {
     ret add_size(total, width::usize, limit);
 }
 
-fun valid_data(data: packet.Span, limit: usize) bool {
+fun valid_span(data: packet.Span, limit: usize) bool {
     ret data.len <= limit && (data.len == 0 || data.data != nil);
+}
+
+fun valid_data(frame: *Frame, limit: usize) bool {
+    ret valid_span(frame.data, limit) &&
+        valid_span(frame.tail, limit - frame.data.len);
+}
+
+# the bytes a frame carries, over both of its spans
+pub fun data_length(frame: *Frame) usize {
+    ret frame.data.len + frame.tail.len;
 }
 
 fun validate_ack(frame: *Frame, limits: Limits) bool {
@@ -443,7 +457,8 @@ fun validate_ack(frame: *Frame, limits: Limits) bool {
 
 pub fun encoded_size(frame: *Frame, limits: Limits) EncodeResult {
     if (frame == nil || !valid_type(frame.kind)) { ret encode_error(ERROR_UNKNOWN_TYPE); }
-    var count: usize = 0;
+    var count:  usize = 0;
+    val length: usize = data_length(frame);
     if (frame.kind == PADDING) {
         if (frame.padding_count == 0 || !add_size(?count, frame.padding_count, limits.max_frame_size)) { ret encode_error(ERROR_LIMIT); }
     }
@@ -486,20 +501,20 @@ pub fun encoded_size(frame: *Frame, limits: Limits) EncodeResult {
     }
     or (frame.kind == CRYPTO || frame.kind == NEW_TOKEN || is_stream(frame.kind) ||
         frame.kind == DATAGRAM || frame.kind == DATAGRAM_LEN) {
-        if (!valid_data(frame.data, limits.max_payload_size))                                                   { ret encode_error(ERROR_LIMIT); }
-        if ((frame.kind == CRYPTO || is_stream(frame.kind)) && frame.data.len::u64 > varint.MAX - frame.offset) { ret encode_error(ERROR_ENCODING); }
-        if (frame.kind == NEW_TOKEN && (frame.data.len == 0 || frame.data.len > limits.max_token_size))         { ret encode_error(ERROR_LIMIT); }
+        if (!valid_data(frame, limits.max_payload_size))                                                { ret encode_error(ERROR_LIMIT); }
+        if ((frame.kind == CRYPTO || is_stream(frame.kind)) && length::u64 > varint.MAX - frame.offset) { ret encode_error(ERROR_ENCODING); }
+        if (frame.kind == NEW_TOKEN && (length == 0 || length > limits.max_token_size))                 { ret encode_error(ERROR_LIMIT); }
         if (frame.kind == CRYPTO &&
             (!add_value(?count, frame.offset, limits.max_frame_size) ||
-            !add_value(?count, frame.data.len::u64, limits.max_frame_size))) { ret encode_error(ERROR_LIMIT); }
-        if (frame.kind == NEW_TOKEN && !add_value(?count, frame.data.len::u64, limits.max_frame_size))    { ret encode_error(ERROR_LIMIT); }
-        if (frame.kind == DATAGRAM_LEN && !add_value(?count, frame.data.len::u64, limits.max_frame_size)) { ret encode_error(ERROR_LIMIT); }
+            !add_value(?count, length::u64, limits.max_frame_size))) { ret encode_error(ERROR_LIMIT); }
+        if (frame.kind == NEW_TOKEN && !add_value(?count, length::u64, limits.max_frame_size))    { ret encode_error(ERROR_LIMIT); }
+        if (frame.kind == DATAGRAM_LEN && !add_value(?count, length::u64, limits.max_frame_size)) { ret encode_error(ERROR_LIMIT); }
         if (is_stream(frame.kind)) {
-            if (!add_value(?count, frame.stream_id, limits.max_frame_size))                                 { ret encode_error(ERROR_LIMIT); }
-            if ((frame.kind & 0x04) != 0 && !add_value(?count, frame.offset, limits.max_frame_size))        { ret encode_error(ERROR_LIMIT); }
-            if ((frame.kind & 0x02) != 0 && !add_value(?count, frame.data.len::u64, limits.max_frame_size)) { ret encode_error(ERROR_LIMIT); }
+            if (!add_value(?count, frame.stream_id, limits.max_frame_size))                          { ret encode_error(ERROR_LIMIT); }
+            if ((frame.kind & 0x04) != 0 && !add_value(?count, frame.offset, limits.max_frame_size)) { ret encode_error(ERROR_LIMIT); }
+            if ((frame.kind & 0x02) != 0 && !add_value(?count, length::u64, limits.max_frame_size))  { ret encode_error(ERROR_LIMIT); }
         }
-        if (!add_size(?count, frame.data.len, limits.max_frame_size)) { ret encode_error(ERROR_LIMIT); }
+        if (!add_size(?count, length, limits.max_frame_size)) { ret encode_error(ERROR_LIMIT); }
     }
     or (frame.kind == MAX_DATA || frame.kind == DATA_BLOCKED || frame.kind == MAX_STREAMS_BIDI || frame.kind == MAX_STREAMS_UNI || frame.kind == STREAMS_BLOCKED_BIDI || frame.kind == STREAMS_BLOCKED_UNI) {
         if ((frame.kind == MAX_STREAMS_BIDI || frame.kind == MAX_STREAMS_UNI || frame.kind == STREAMS_BLOCKED_BIDI || frame.kind == STREAMS_BLOCKED_UNI) && frame.maximum > (1 << 60)) {
@@ -526,11 +541,11 @@ pub fun encoded_size(frame: *Frame, limits: Limits) EncodeResult {
         if (!add_size(?count, 8, limits.max_frame_size)) { ret encode_error(ERROR_LIMIT); }
     }
     or (frame.kind == CONNECTION_CLOSE_TRANSPORT || frame.kind == CONNECTION_CLOSE_APPLICATION) {
-        if (!valid_data(frame.data, limits.max_reason_size) ||
+        if (!valid_data(frame, limits.max_reason_size) ||
             !add_value(?count, frame.error_code, limits.max_frame_size)) { ret encode_error(ERROR_LIMIT); }
         if (frame.kind == CONNECTION_CLOSE_TRANSPORT && !add_value(?count, frame.frame_type, limits.max_frame_size)) { ret encode_error(ERROR_LIMIT); }
-        if (!add_value(?count, frame.data.len::u64, limits.max_frame_size) ||
-            !add_size(?count, frame.data.len, limits.max_frame_size)) { ret encode_error(ERROR_LIMIT); }
+        if (!add_value(?count, length::u64, limits.max_frame_size) ||
+            !add_size(?count, length, limits.max_frame_size)) { ret encode_error(ERROR_LIMIT); }
     }
 
     var r: EncodeResult;
@@ -549,6 +564,11 @@ fun write_b(b: *binary.Builder, value: u8) bool {
 
 fun write_bytes(b: *binary.Builder, data: *u8, len: usize) bool {
     ret is_ok_usize_encode(binary.builder_write_bytes(b, data, len));
+}
+
+fun write_data(b: *binary.Builder, frame: *Frame) bool {
+    ret write_bytes(b, frame.data.data, frame.data.len) &&
+        write_bytes(b, frame.tail.data, frame.tail.len);
 }
 
 # encodes one complete frame as a builder transaction
@@ -590,20 +610,20 @@ pub fun encode(b: *binary.Builder, frame: *Frame, limits: Limits) EncodeResult {
         ok = write_v(body, frame.stream_id) && write_v(body, frame.error_code);
     }
     or (ok && frame.kind == CRYPTO) {
-        ok = write_v(body, frame.offset) && write_v(body, frame.data.len::u64) && write_bytes(body, frame.data.data, frame.data.len);
+        ok = write_v(body, frame.offset) && write_v(body, data_length(frame)::u64) && write_data(body, frame);
     }
     or (ok && frame.kind == NEW_TOKEN) {
-        ok = write_v(body, frame.data.len::u64) && write_bytes(body, frame.data.data, frame.data.len);
+        ok = write_v(body, data_length(frame)::u64) && write_data(body, frame);
     }
     or (ok && is_stream(frame.kind)) {
         ok = write_v(body, frame.stream_id);
         if (ok && (frame.kind & 0x04) != 0) { ok = write_v(body, frame.offset); }
-        if (ok && (frame.kind & 0x02) != 0) { ok = write_v(body, frame.data.len::u64); }
-        if (ok)                             { ok = write_bytes(body, frame.data.data, frame.data.len); }
+        if (ok && (frame.kind & 0x02) != 0) { ok = write_v(body, data_length(frame)::u64); }
+        if (ok)                             { ok = write_data(body, frame); }
     }
     or (ok && (frame.kind == DATAGRAM || frame.kind == DATAGRAM_LEN)) {
-        if (frame.kind == DATAGRAM_LEN) { ok = write_v(body, frame.data.len::u64); }
-        if (ok)                         { ok = write_bytes(body, frame.data.data, frame.data.len); }
+        if (frame.kind == DATAGRAM_LEN) { ok = write_v(body, data_length(frame)::u64); }
+        if (ok)                         { ok = write_data(body, frame); }
     }
     or (ok && (frame.kind == MAX_DATA || frame.kind == DATA_BLOCKED || frame.kind == MAX_STREAMS_BIDI || frame.kind == MAX_STREAMS_UNI || frame.kind == STREAMS_BLOCKED_BIDI || frame.kind == STREAMS_BLOCKED_UNI)) {
         ok = write_v(body, frame.maximum);
@@ -626,7 +646,7 @@ pub fun encode(b: *binary.Builder, frame: *Frame, limits: Limits) EncodeResult {
     or (ok && (frame.kind == CONNECTION_CLOSE_TRANSPORT || frame.kind == CONNECTION_CLOSE_APPLICATION)) {
         ok = write_v(body, frame.error_code);
         if (ok && frame.kind == CONNECTION_CLOSE_TRANSPORT) { ok = write_v(body, frame.frame_type); }
-        if (ok)                                             { ok = write_v(body, frame.data.len::u64) && write_bytes(body, frame.data.data, frame.data.len); }
+        if (ok)                                             { ok = write_v(body, data_length(frame)::u64) && write_data(body, frame); }
     }
 
     if (!ok || body.len != measured.count) {
@@ -874,5 +894,42 @@ test frame__fragmentation_and_failures_never_publish {
     overflow.data.len  = 1;
     b                  = binary.builder(?bytes[0], 32, binary.BIG);
     if (encode(?b, ?overflow, default_limits()).error != ERROR_ENCODING || b.len != 0) { ret 1; }
+    ret 0;
+}
+
+test frame__two_spans_encode_as_one_run_of_bytes {
+    var head:  [2]u8  = [2]u8{1, 2};
+    var rest:  [3]u8  = [3]u8{3, 4, 5};
+    var kinds: [3]u64 = [3]u64{CRYPTO, STREAM_BASE | 0x06, DATAGRAM_LEN};
+    var i:     usize  = 0;
+    for (i < 3) {
+        var sent: Frame;
+        sent.kind      = kinds[i];
+        sent.stream_id = 4;
+        sent.offset    = 4095;
+        sent.data      = packet.Span{data: ?head[0], len: 2};
+        sent.tail      = packet.Span{data: ?rest[0], len: 3};
+        var bytes:   [32]u8;
+        var b:       binary.Builder = binary.builder(?bytes[0], 32, binary.BIG);
+        val encoded: EncodeResult   = encode(?b, ?sent, default_limits());
+        if (!encoded.ok || encoded.count != b.len || data_length(?sent) != 5) { ret 1; }
+        var got:     Frame;
+        var storage: Storage;
+        var d:       binary.Decoder = binary.decoder(?bytes[0], b.len, binary.BIG);
+        val decoded: DecodeResult   = decode(?d, true, default_limits(), storage, ?got);
+        if (decoded.status != STATUS_DONE || decoded.consumed != b.len ||
+            got.data.len != 5 || got.tail.len != 0) { ret 2; }
+        var at: usize = 0;
+        for (at < 5) {
+            if (got.data.data[at]::usize != at + 1) { ret 3; }
+            at = at + 1;
+        }
+        i = i + 1;
+    }
+    var wide: Frame;
+    wide.kind     = DATAGRAM_LEN;
+    wide.data     = packet.Span{data: ?head[0], len: 2};
+    wide.tail.len = 3;
+    if (encoded_size(?wide, default_limits()).ok) { ret 4; }
     ret 0;
 }

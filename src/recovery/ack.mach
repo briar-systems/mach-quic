@@ -295,6 +295,16 @@ pub fun ack_due(tracker: *Tracker, pn_space: u8, now_ns: u64) bool {
     ret space.ack_deadline_armed && now_ns >= space.ack_deadline_ns;
 }
 
+# whether something the peer waits to have acknowledged has not been yet, due
+# or not
+pub fun ack_waiting(tracker: *Tracker, pn_space: u8) bool {
+    val i: usize = index(pn_space);
+    if (tracker == nil || !tracker.valid || i >= 3) { ret false; }
+    val space: *Space = ?tracker.spaces[i];
+    ret !space.discarded && space.ack_pending &&
+        (space.ack_immediate || space.ack_deadline_armed);
+}
+
 # the checks build makes before it writes, and the frame it writes without
 # its ranges. ERROR_STORAGE when `capacity` cannot hold the ranges
 fun ack_frame(tracker: *Tracker, pn_space: u8, now_ns: u64, capacity: usize,
@@ -383,35 +393,37 @@ pub fun on_ack_sent(tracker: *Tracker, pn_space: u8, generation: u64) bool {
     val i: usize = index(pn_space);
     if (tracker == nil || !tracker.valid || i >= 3 || tracker.spaces[i].discarded ||
         !tracker.spaces[i].ack_pending || tracker.spaces[i].receive_generation != generation) { ret false; }
-    tracker.spaces[i].ack_pending              = false;
-    tracker.spaces[i].ack_immediate            = false;
-    tracker.spaces[i].ack_deadline_ns          = 0;
-    tracker.spaces[i].ack_deadline_armed       = false;
-    tracker.spaces[i].ack_eliciting_since_last = 0;
+    settle_pending(?tracker.spaces[i]);
     ret true;
 }
 
+# owes the peer no acknowledgement until the next packet arrives
+fun settle_pending(space: *Space) {
+    space.ack_pending              = false;
+    space.ack_immediate            = false;
+    space.ack_deadline_ns          = 0;
+    space.ack_deadline_armed       = false;
+    space.ack_eliciting_since_last = 0;
+}
+
+# forgets what an acknowledged ack reported, as the peer has it
 pub fun on_ack_packet_acked(tracker: *Tracker, pn_space: u8, largest_acknowledged: u64) bool {
     val i: usize = index(pn_space);
     if (tracker == nil || !tracker.valid || i >= 3 || tracker.spaces[i].discarded) { ret false; }
     val space: *Space = ?tracker.spaces[i];
     if (!space.has_largest || largest_acknowledged > space.largest_received) { ret false; }
-    var position: usize = 0;
-    for (position < space.count) {
-        if (space.ranges[position].start > largest_acknowledged) {
-            position = position + 1;
+    var kept: usize = 0;
+    for (kept < space.count && space.ranges[kept].end > largest_acknowledged) {
+        if (space.ranges[kept].start <= largest_acknowledged) {
+            space.ranges[kept].start = saturated_add(largest_acknowledged, 1);
         }
-        or {
-            if (space.ranges[position].end > largest_acknowledged) {
-                space.ranges[position].start = saturated_add(largest_acknowledged, 1);
-                position                     = position + 1;
-            }
-            space.count = position;
-            raise_floor_through(space, largest_acknowledged);
-            ret true;
-        }
+        kept = kept + 1;
     }
+    space.count = kept;
     raise_floor_through(space, largest_acknowledged);
+    # a duplicate asked for an ack of what is now forgotten, and an ack with
+    # nothing to report cannot be sent
+    if (kept == 0) { settle_pending(space); }
     ret true;
 }
 
@@ -602,5 +614,30 @@ test ack__output_and_terminal_packet_number_bounds_are_transactional {
     if (!on_ack_packet_acked(?tracker, packet.SPACE_APPLICATION, built.largest_acknowledged))                                     { ret 1; }
     if (!tracker.spaces[2].floor_exhausted || tracker.spaces[2].count != 0)                                                       { ret 1; }
     if (on_packet(?tracker, packet.SPACE_APPLICATION, packet.MAX_PACKET_NUMBER, 11, true, ECN_NOT_ECT).status != RECEIVE_DROPPED) { ret 1; }
+    ret 0;
+}
+
+# an ack is acknowledged while a duplicate of what it reported asks for another
+test ack__nothing_is_owed_once_every_range_is_forgotten {
+    var ranges:  [6]Range;
+    var tracker: Tracker = init(SpaceStorage{ranges: ?ranges[0], capacity: 1},
+        SpaceStorage{ranges: ?ranges[1], capacity: 1},
+        SpaceStorage{ranges: ?ranges[2], capacity: 4}, 1000, 0);
+    val space: u8 = packet.SPACE_APPLICATION;
+    on_packet(?tracker, space, 1, 10, true, ECN_NOT_ECT);
+    if (ack_due(?tracker, space, 10) || !ack_waiting(?tracker, space)) { ret 1; }
+    on_packet(?tracker, space, 2, 11, true, ECN_NOT_ECT);
+    var written: [4]frame.AckRange;
+    var ack:     frame.Frame;
+    val built:   BuildResult = build(?tracker, space, 12, ?written[0], 4, ?ack);
+    if (!built.ok || !on_ack_sent(?tracker, space, built.generation) ||
+        ack_waiting(?tracker, space)) { ret 2; }
+    on_packet(?tracker, space, 2, 13, true, ECN_NOT_ECT);
+    if (!ack_due(?tracker, space, 13) ||
+        !on_ack_packet_acked(?tracker, space, built.largest_acknowledged) ||
+        ack_due(?tracker, space, 13) || ack_waiting(?tracker, space)) { ret 3; }
+    # the next packet is owed an ack of its own
+    on_packet(?tracker, space, 3, 14, true, ECN_NOT_ECT);
+    if (!ack_waiting(?tracker, space) || frame_size(?tracker, space, 14, 4) == 0) { ret 4; }
     ret 0;
 }

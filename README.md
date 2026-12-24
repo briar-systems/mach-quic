@@ -135,6 +135,15 @@ never declares the hinted packet lost, because QUIC retransmits information rath
 than packets. A zero-valued owner is valid and is distinguished with
 `has_probe_owner`.
 
+A packet is filled: `generate` takes frames in priority order until none fits, up
+to sixteen. An acknowledgement that is due leads its packet and one still held
+back joins a packet that goes anyway. The first frame decides whether there is a
+packet at all, and one that congestion, pacing or storage holds back never holds
+back what is already in it, so a due acknowledgement goes alone when data cannot.
+CONNECTION_CLOSE, PATH_CHALLENGE, PATH_RESPONSE and a path MTU probe route or size
+their packet and travel alone. The owner keeps one record for each frame, and
+publication, acknowledgement and loss settle every one of them once.
+
 Loss timers are generation-tagged snapshots. Timeout calls using an obsolete
 generation are rejected without changing state. RTT estimates are shared across
 the connection while sent history, largest acknowledgments, loss time, and packet
@@ -322,9 +331,11 @@ Handles and transmission attempts carry a source tag, storage index, and
 generation. Reusing a slot therefore cannot make an old application or recovery
 token valid. `write` copies bytes into a bounded ring and charges connection and
 stream credit exactly once when the bytes are accepted. Its result separately
-reports connection, stream, and storage backpressure. `prepare` reserves a stable
-borrowed range without mutating retransmission state. The connection either calls
-`cancel_prepared` or copies the range into a packet and calls `publish`.
+reports connection, stream, and storage backpressure. `prepare` reserves the next
+range as an attempt of its own, so several may be reserved for one packet and none
+repeats another. A range may run on into the next chunk, and `Prepared` then gives
+it as two spans. The connection either calls `cancel_prepared`, which puts the
+range back as a loss would, or copies it into a packet and calls `publish`.
 Publication transfers the attempt token to recovery. Each ACK or loss is returned
 exactly once through `on_terminal`. Probe attempts can duplicate an in-flight
 range, and the ring remains pinned until every duplicate terminates.
@@ -602,7 +613,7 @@ handshake has handed everything over, the adapter moves tls's established
 core out of the engine and the engine holds no memory.
 
 Memory per connection is measured two ways, and tests pin the chunks it holds.
-The fixed records are `assembly.Storage` at 8,544 bytes and `Connection` at 12,272,
+The fixed records are `assembly.Storage` at 8,536 bytes and `Connection` at 12,272,
 which includes tls's established core and the expanded 1-RTT key contexts
 (2,288 bytes to send, 4,784 to receive). On a live connection that has gone
 idle, an established connection with no streams holds no chunks at all, and

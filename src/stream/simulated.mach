@@ -763,9 +763,9 @@ fun retaining_chunks(chunks: *supply.TestPool, account: *supply.Account) bool {
     ret supply.open(?chunks.provider, account, 1, 16, 16, 0);
 }
 
-# a chunk released by one stream and taken by another is not reachable through
-# anything the first stream still holds
-test stream__a_reused_chunk_is_untouched_by_the_stream_that_released_it {
+# a chunk one stream is done with goes to another only once every attempt that
+# reads from it has settled
+test stream__a_chunk_is_not_reused_while_an_attempt_reads_from_it {
     var chunks:  supply.TestPool;
     var account: supply.Account;
     if (!retaining_chunks(?chunks, ?account)) { ret 9; }
@@ -790,17 +790,17 @@ test stream__a_reused_chunk_is_untouched_by_the_stream_that_released_it {
     if (!original.ok || stream.publish(?manager, original).status != stream.STATUS_OK) { ret 2; }
     val probe: stream.Prepared = stream.prepare(?manager, a.handle, 4096, true);
     if (!probe.ok || stream.publish(?manager, probe).status != stream.STATUS_OK) { ret 3; }
-    val stale: stream.Prepared = stream.prepare(?manager, a.handle, 4096, true);
-    if (!stale.ok || stale.data.len != 4096) { ret 4; }
+    val late: stream.Prepared = stream.prepare(?manager, a.handle, 4096, true);
+    if (!late.ok || late.data.len != 4096) { ret 4; }
     val old_index: u32 = records[a.handle.index].send.chunks.slots.inline[0].chunk.ref.index;
-    # both copies are acknowledged, so a's chunk goes back to the pool. the
-    # stale attempt keeps the attempts' own
+    # both copies are acknowledged, so a is done with its chunk. the late
+    # attempt keeps that one and the attempts' own
     if (stream.on_terminal(?manager, original.token, stream.TERMINAL_ACKED).status !=
         stream.STATUS_OK ||
         stream.on_terminal(?manager, probe.token, stream.TERMINAL_ACKED).status !=
         stream.STATUS_OK || records[a.handle.index].send_base != 4096 ||
-        supply.held(?account, supply.SEND) != 1) { ret 5; }
-    # b takes the same chunk and fills it with its own bytes
+        supply.held(?account, supply.SEND) != 2) { ret 5; }
+    # b is given another chunk for its own bytes
     val b:     stream.CreateResult = stream.open(?manager, stream.DIRECTION_BIDIRECTIONAL);
     var other: [16]u8;
     i = 0;
@@ -809,11 +809,12 @@ test stream__a_reused_chunk_is_untouched_by_the_stream_that_released_it {
         i        = i + 1;
     }
     if (stream.write(?manager, b.handle, ?other[0], 16).count != 16 ||
-        records[b.handle.index].send.chunks.slots.inline[0].chunk.ref.index != old_index) { ret 6; }
-    # the stale attempt of a publishes nothing and settles nothing of b's
-    if (stream.publish(?manager, stale).status != stream.STATUS_OK ||
-        stream.on_terminal(?manager, stale.token, stream.TERMINAL_ACKED).status !=
-        stream.STATUS_OK) { ret 7; }
+        records[b.handle.index].send.chunks.slots.inline[0].chunk.ref.index == old_index ||
+        late.data.data[0] != lifetime_bytes[0]) { ret 6; }
+    # settling the late attempt lets a's chunk go and settles nothing of b's
+    if (stream.publish(?manager, late).status != stream.STATUS_OK ||
+        stream.on_terminal(?manager, late.token, stream.TERMINAL_ACKED).status !=
+        stream.STATUS_OK || supply.held(?account, supply.SEND) != 1) { ret 7; }
     val sent: stream.Prepared = stream.prepare(?manager, b.handle, 64, false);
     if (!sent.ok || sent.offset != 0 || sent.data.len != 16 || sent.data.data[0] != 0xEE ||
         records[b.handle.index].send_base != 0) { ret 8; }
@@ -1097,9 +1098,9 @@ test stream__a_peek_names_what_the_prepare_after_it_sends_and_changes_nothing {
     if (taken.status != stream.STATUS_OK || taken.kind != peeked.kind ||
         taken.offset != peeked.offset || taken.data.data != peeked.data.data ||
         taken.data.len != peeked.data.len || taken.fin != peeked.fin) { ret 4; }
-    # the reserved attempt blocks the stream in the peek as in the prepare
+    # what is reserved is not offered again
     if (stream.peek_scoped(?manager, 31, local.handle, 8, false).status !=
-        stream.STATUS_BLOCKED) { ret 5; }
+        stream.STATUS_EMPTY) { ret 5; }
     # a flow-control frame once the owner consumes what the peer sent
     if (!stream.receive_stream_scoped(?manager, 31, 1, 0, ?bytes[0], 8, false).ok) { ret 6; }
     val peer:   stream.CreateResult = stream.accept(?manager);
@@ -1113,6 +1114,84 @@ test stream__a_peek_names_what_the_prepare_after_it_sends_and_changes_nothing {
     val sent: stream.Prepared = stream.prepare_control_scoped(?manager, 31);
     if (sent.status != stream.STATUS_OK || sent.kind != control.kind ||
         sent.maximum != control.maximum) { ret 9; }
+    ret 0;
+}
+
+# the whole of a frame, over both of its spans
+#[testing]
+fun spans_match(prepared: *stream.Prepared, offset: u64, length: usize) bool {
+    if (!prepared.ok || prepared.offset != offset ||
+        prepared.data.len + prepared.tail.len != length) { ret false; }
+    val start: usize = offset::usize;
+    ret memory.equal[u8](prepared.data.data, ?stream_bytes[start], prepared.data.len) &&
+        (prepared.tail.len == 0 || memory.equal[u8](prepared.tail.data,
+        ?stream_bytes[start + prepared.data.len], prepared.tail.len));
+}
+
+# rfc 9000 19.8: a frame is an interval of the stream, wherever it is stored
+test stream__a_frame_runs_on_into_the_next_chunk_and_holds_both {
+    var chunks:  supply.TestPool;
+    var account: supply.Account;
+    var manager: stream.Manager;
+    if (!window_manager(?chunks, ?account, 40, 65536, ?manager)) { ret 1; }
+    val a: stream.CreateResult = stream.open(?manager, stream.DIRECTION_BIDIRECTIONAL);
+    if (stream.write(?manager, a.handle, ?stream_bytes[0], 12288).count != 12288) { ret 2; }
+    var first:  stream.Prepared = stream.prepare(?manager, a.handle, 4000, false);
+    var across: stream.Prepared = stream.prepare(?manager, a.handle, 1200, false);
+    var last:   stream.Prepared = stream.prepare(?manager, a.handle, 9000, false);
+    if (!spans_match(?first, 0, 4000) || first.tail.len != 0 ||
+        !spans_match(?across, 4000, 1200) || across.data.len != 96 ||
+        !spans_match(?last, 5200, 7088)) { ret 3; }
+    val held: usize = supply.held(?account, supply.SEND);
+    if (stream.publish(?manager, first).status != stream.STATUS_OK ||
+        stream.publish(?manager, across).status != stream.STATUS_OK ||
+        stream.publish(?manager, last).status != stream.STATUS_OK ||
+        stream.on_terminal(?manager, first.token, stream.TERMINAL_ACKED).status != stream.STATUS_OK ||
+        supply.held(?account, supply.SEND) != held) { ret 4; }
+    # its loss sends it again whole. once it is acknowledged the first chunk has
+    # no reader left, and the list of the two others needs no chunk of its own
+    if (stream.on_terminal(?manager, across.token, stream.TERMINAL_LOST).status !=
+        stream.STATUS_OK) { ret 5; }
+    var again: stream.Prepared = stream.prepare(?manager, a.handle, 9000, false);
+    if (!spans_match(?again, 4000, 1200) ||
+        stream.prepare(?manager, a.handle, 9000, false).status != stream.STATUS_EMPTY ||
+        stream.publish(?manager, again).status != stream.STATUS_OK ||
+        stream.on_terminal(?manager, again.token, stream.TERMINAL_ACKED).status !=
+        stream.STATUS_OK || supply.held(?account, supply.SEND) != held - 2) { ret 6; }
+    if (stream.on_terminal(?manager, last.token, stream.TERMINAL_ACKED).status !=
+        stream.STATUS_OK || manager.send_buffered != 0 || manager.attempts.live != 0 ||
+        supply.held(?account, supply.SEND) != 1) { ret 7; }
+    ret 0;
+}
+
+# frames reserved together carry different things, and a cancelled one is
+# offered again as a lost one is
+test stream__frames_reserved_together_never_repeat_and_go_back_when_cancelled {
+    var chunks:  supply.TestPool;
+    var account: supply.Account;
+    var manager: stream.Manager;
+    if (!window_manager(?chunks, ?account, 40, 65536, ?manager)) { ret 1; }
+    val a: stream.CreateResult = stream.open(?manager, stream.DIRECTION_BIDIRECTIONAL);
+    if (stream.write(?manager, a.handle, ?stream_bytes[0], 3000).count != 3000 ||
+        stream.finish(?manager, a.handle).status != stream.STATUS_OK) { ret 2; }
+    var one:   stream.Prepared = stream.prepare(?manager, a.handle, 1000, false);
+    var two:   stream.Prepared = stream.prepare(?manager, a.handle, 1000, false);
+    var three: stream.Prepared = stream.prepare(?manager, a.handle, 1000, false);
+    if (!spans_match(?one, 0, 1000) || !spans_match(?two, 1000, 1000) ||
+        !spans_match(?three, 2000, 1000) || two.fin || !three.fin ||
+        stream.prepare(?manager, a.handle, 1000, false).status != stream.STATUS_EMPTY) { ret 3; }
+    if (stream.cancel_prepared(?manager, two).status != stream.STATUS_OK ||
+        stream.cancel_prepared(?manager, three).status != stream.STATUS_OK ||
+        stream.cancel_prepared(?manager, three).status != stream.STATUS_STALE ||
+        stream.publish(?manager, two).status != stream.STATUS_STALE ||
+        stream.publish(?manager, one).status != stream.STATUS_OK) { ret 4; }
+    var again: stream.Prepared = stream.prepare(?manager, a.handle, 4000, false);
+    if (!spans_match(?again, 1000, 2000) || !again.fin ||
+        stream.publish(?manager, again).status != stream.STATUS_OK ||
+        stream.on_terminal(?manager, again.token, stream.TERMINAL_ACKED).status != stream.STATUS_OK ||
+        stream.on_terminal(?manager, one.token, stream.TERMINAL_ACKED).status != stream.STATUS_OK) { ret 5; }
+    val done: stream.Snapshot = stream.snapshot(?manager, a.handle);
+    if (!done.send_closed || manager.active_attempts != 0) { ret 6; }
     ret 0;
 }
 

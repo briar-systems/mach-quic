@@ -609,8 +609,13 @@ val CORE_BLOCKS: usize = 1 + TOKEN_CHUNKS +
     (STREAM_CAPACITY + stream_api.RECORDS_PER_BLOCK - 1) / stream_api.RECORDS_PER_BLOCK +
     core_api.LEVEL_CONTEXT_SLOTS;
 
-# the packets a full chunk of stream data takes, as no frame spans two chunks
+# the packets a chunk of stream data takes, rounded up from full ones of the
+# smallest mtu
 val PACKETS_PER_CHUNK: usize = 4;
+
+# the records those packets leave: an owner each, its stream frame, and a
+# second frame in every other one
+val RECORDS_PER_CHUNK: usize = PACKETS_PER_CHUNK * 5 / 2;
 
 # a NEW_TOKEN waiting on either side holds one chunk in its direction
 val TOKEN_CHUNKS: usize = 1;
@@ -631,12 +636,13 @@ fun datagram_budget(config: *Config) usize {
 val CRYPTO_BUDGET: usize = CRYPTO_CHUNKS * ((CRYPTO_PER_LEVEL + supply.BYTES - 1) / supply.BYTES);
 
 # room to record every packet a full send window takes: its owner, its place in
-# the history and the frame it carries. it is apart from the room for data, so
+# the history and the frames it carries. it is apart from the room for data, so
 # neither can take what the other needs. the handshake's two histories never
 # pass one chunk each
 fun table_budget(config: *Config) usize {
-    val packets: usize = chunks_for(config.send_max_data) * PACKETS_PER_CHUNK;
-    ret flight.chunks_for[core_api.Owner](packets) +
+    val data:    usize = chunks_for(config.send_max_data);
+    val packets: usize = data * PACKETS_PER_CHUNK;
+    ret flight.chunks_for[core_api.Record](data * RECORDS_PER_CHUNK) +
         flight.chunks_for[recovery.SentPacket](packets) +
         flight.chunks_for[stream_api.Attempt](packets) + 2;
 }

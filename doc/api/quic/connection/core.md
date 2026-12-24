@@ -14,7 +14,9 @@ Uses types from [`quic.connection.cid`](cid.md), [`quic.connection.handshake`](h
 | [`View`](#view) | `rec` |  |
 | [`Config`](#config) | `rec` |  |
 | [`OwnerToken`](#ownertoken) | `uni` |  |
-| [`Owner`](#owner) | `rec` | what a sent packet carries, kept until it is acknowledged or lost |
+| [`Carried`](#carried) | `rec` | a frame a packet carries |
+| [`Owner`](#owner) | `rec` | a sent packet, kept until it is acknowledged or lost, with how many frames it carries |
+| [`Record`](#record) | `uni` | what a packet in flight leaves in the table: its owner under one key, and each of its frames under the keys right after |
 | [`Storage`](#storage) | `rec` |  |
 | [`SecretStorage`](#secretstorage) | `rec` |  |
 | [`Secrets`](#secrets) | `rec` |  |
@@ -155,8 +157,21 @@ pub uni OwnerToken {
     path_response:  quic.path.path.ResponseToken;
     mtu_probe:      quic.path.path.MtuToken;
     cid_retirement: quic.connection.cid.Handle;
+    # the largest packet number an ack reported
+    ack_largest: u64;
 }
 ```
+
+### Carried
+
+```mach
+pub rec Carried {
+    token: OwnerToken;
+    kind:  OwnerKind;
+}
+```
+
+a frame a packet carries. the token is read only under its kind
 
 ### Owner
 
@@ -164,18 +179,28 @@ pub uni OwnerToken {
 pub rec Owner {
     packet_number: u64;
     bytes:         usize;
-    # the token of the one frame this owner carries, read only under its kind
-    token: OwnerToken;
     # of no source once the path manager gave the path up
-    path:        quic.path.path.Handle;
-    ack_largest: u64;
-    kind:        OwnerKind;
-    level:       quic.connection.handshake.Level;
-    space:       u8;
+    path:   quic.path.path.Handle;
+    frames: u8;
+    level:  quic.connection.handshake.Level;
+    space:  u8;
 }
 ```
 
-what a sent packet carries, kept until it is acknowledged or lost
+a sent packet, kept until it is acknowledged or lost, with how many frames
+it carries
+
+### Record
+
+```mach
+pub uni Record {
+    owner: Owner;
+    frame: Carried;
+}
+```
+
+what a packet in flight leaves in the table: its owner under one key, and
+each of its frames under the keys right after
 
 ### Storage
 
@@ -321,7 +346,7 @@ pub rec Core {
     datagrams:   *quic.stream.datagram.Queue;
     negotiation: quic.connection.negotiation.Client;
     # the packets in flight, under numbers recovery reports them back by
-    owners:                     quic.storage.flight.Flight[Owner];
+    owners:                     quic.storage.flight.Flight[Record];
     recovery_state:             quic.recovery.recovery.Recovery;
     acknowledgements:           quic.recovery.ack.Tracker;
     peer_parameters:            quic.transport_parameters.Parameters;

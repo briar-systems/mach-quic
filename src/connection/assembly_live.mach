@@ -1141,12 +1141,15 @@ test assembly__production_h3_capacity_routing_and_close_share_one_binding {
         transport.snapshot[binding.Binding](?listener.driver).active_streams != 16) {
         ret 212;
     }
-    # one ack-eliciting listener packet leaves the dialer holding a delayed ack
+    # one ack-eliciting listener packet is slow to arrive
     stream_byte[0] = 0xC0;
     if (transport.write_stream[binding.Binding](?listener.driver,
         listener_critical[0], ?stream_byte[0], 1).count != 1) { ret 214; }
-    if (carry(?listener, ?dialer, ?listener_scope, dialer_endpoint(),
-        listener_endpoint(), ?clock, ?moved) != 0) { ret refusal(); }
+    var slow_wire: [1500]u8;
+    clock = clock + 1000;
+    val slow: transport.Generated = checked_generate(?listener, ?listener_scope,
+        ?slow_wire[0], 1500, instants.instant(clock));
+    if (slow.status != transport.STATUS_OK) { ret 213; }
     # two dialer packets make the listener's next ack immediate
     i = 0;
     for (i < 2) {
@@ -1174,6 +1177,9 @@ test assembly__production_h3_capacity_routing_and_close_share_one_binding {
     clock = clock + 1000;
     if (transport.snapshot[binding.Binding](?listener.driver).state !=
         transport.ACTIVE) { ret 217; }
+    # the slow packet leaves the dialer holding a delayed ack
+    if (!deliver(?dialer, dialer_endpoint(), listener_endpoint(), ?slow_wire[0],
+        slow.count, clock)) { ret 213; }
     # the ack-only packet is now the largest the dialer has received; when its
     # delayed ack fires it acknowledges that number, which the listener never
     # tracked for loss, and the listener must accept it
@@ -2618,15 +2624,39 @@ test assembly__a_port_whose_mtu_validation_fails_is_failed_and_the_listener_reve
 
 #[testing]
 fun sent_owner(value: *assembly.Connection, number: u64) *core.Owner {
-    val owners: *flight.Flight[core.Owner] = ?value.storage.core.owners;
-    var next:   u64                        = flight.next[core.Owner](owners, 0);
+    val owners: *flight.Flight[core.Record] = ?value.storage.core.owners;
+    var next:   u64                         = flight.next[core.Record](owners, 0);
     for (next != flight.NONE) {
-        val owner: *core.Owner = flight.find[core.Owner](owners, next);
+        val owner: *core.Owner = ?flight.find[core.Record](owners, next).owner;
         if (owner.space == packet_api.SPACE_APPLICATION &&
             owner.packet_number == number) { ret owner; }
-        next = flight.next[core.Owner](owners, next + 1);
+        next = flight.next[core.Record](owners, next + 1 + owner.frames::u64);
     }
     ret nil;
+}
+
+# how many frames of `kind` the sent application packet `number` carries, or 0
+# once it is settled
+#[testing]
+fun carries(value: *assembly.Connection, number: u64, kind: core.OwnerKind) usize {
+    val owners: *flight.Flight[core.Record] = ?value.storage.core.owners;
+    var next:   u64                         = flight.next[core.Record](owners, 0);
+    for (next != flight.NONE) {
+        val owner: *core.Owner = ?flight.find[core.Record](owners, next).owner;
+        if (owner.space == packet_api.SPACE_APPLICATION && owner.packet_number == number) {
+            var count: usize = 0;
+            var i:     u64   = 0;
+            for (i < owner.frames::u64) {
+                if (flight.find[core.Record](owners, next + 1 + i).frame.kind == kind) {
+                    count = count + 1;
+                }
+                i = i + 1;
+            }
+            ret count;
+        }
+        next = flight.next[core.Record](owners, next + 1 + owner.frames::u64);
+    }
+    ret 0;
 }
 
 test assembly__a_failed_recovery_event_still_settles_every_owner_and_close_completes {
@@ -3177,6 +3207,253 @@ test assembly__a_probe_goes_out_over_a_full_window_whatever_it_carries {
     var fin: bool = false;
     if (accepted.status != transport.STATUS_OK || drain_stream(?listener.driver,
         accepted.stream, ?lossy_sink[0], 4096, ?fin) != 4096) { ret 44; }
+    ret 0;
+}
+
+# the listener's stream owing_dialer opened
+#[testing]
+var peer_sending: transport.Stream;
+
+# opens a stream on each end of a wide connection, and leaves the dialer owing
+# an acknowledgement at once, with `count` bytes of its own to send
+#[testing]
+fun owing_dialer(clock: *u64, count: usize, outgoing: *transport.Stream) i32 {
+    val established: i32 = establish_wide(clock);
+    if (established != 0) { ret established; }
+    val opened: transport.OpenResult = transport.open_stream[binding.Binding](
+        ?dialer.driver, transport.UNIDIRECTIONAL);
+    val peer: transport.OpenResult = transport.open_stream[binding.Binding](
+        ?listener.driver, transport.UNIDIRECTIONAL);
+    if (opened.status != transport.STATUS_OK || peer.status != transport.STATUS_OK) { ret 20; }
+    var i: usize = 0;
+    for (i < 2) {
+        if (send_byte(?listener, ?dialer, ?listener_scope, dialer_endpoint(),
+            listener_endpoint(), peer.stream, clock) != transport.STATUS_OK) { ret 21; }
+        i = i + 1;
+    }
+    if (transport.write_stream[binding.Binding](?dialer.driver, opened.stream,
+        ?lossy_payload[0], count).count != count ||
+        !dialer.storage.core.acknowledgements.spaces[2].ack_immediate) { ret 22; }
+    @outgoing    = opened.stream;
+    peer_sending = peer.stream;
+    clock[0]     = clock[0] + 1000;
+    ret 0;
+}
+
+test assembly__a_due_ack_and_waiting_stream_data_share_a_packet {
+    var clock:  u64 = 1000;
+    var stream: transport.Stream;
+    val owing:  i32 = owing_dialer(?clock, 100, ?stream);
+    if (owing != 0) { ret owing; }
+    val number: u64 = dialer.storage.core.packet_numbers[2];
+    val sent:   u64 = listener.storage.core.packet_numbers[2];
+    if (hop(?dialer, ?listener, ?dialer_scope, listener_endpoint(), dialer_endpoint(),
+        clock) != transport.STATUS_OK) { ret 23; }
+    if (carries(?dialer, number, core.OWNER_ACK) != 1 ||
+        carries(?dialer, number, core.OWNER_STREAM) != 1 ||
+        listener.storage.core.recovery_state.spaces[2].largest_acked != sent - 1 ||
+        generate_status(?dialer, ?dialer_scope, clock) != transport.STATUS_EMPTY) { ret 24; }
+    # an ack that is not due yet rides along the same way, and its own
+    # acknowledgement forgets what it reported
+    if (send_byte(?listener, ?dialer, ?listener_scope, dialer_endpoint(), listener_endpoint(),
+        peer_sending, ?clock) != transport.STATUS_OK ||
+        dialer.storage.core.acknowledgements.spaces[2].ack_immediate ||
+        send_byte(?dialer, ?listener, ?dialer_scope, listener_endpoint(), dialer_endpoint(),
+        stream, ?clock) != transport.STATUS_OK ||
+        carries(?dialer, number + 1, core.OWNER_ACK) != 1) { ret 25; }
+    var moved: usize = 0;
+    val quiet: i32   = settle(?clock, ?moved);
+    if (quiet != 0) { ret quiet; }
+    if (dialer.storage.core.acknowledgements.spaces[2].floor <= sent ||
+        dialer.storage.core.owners.live != 0) { ret 26; }
+    ret 0;
+}
+
+# what holds the data back never holds back the acknowledgement
+test assembly__a_due_ack_goes_alone_when_the_data_cannot {
+    var clock:  u64 = 1000;
+    var stream: transport.Stream;
+    val owing:  i32 = owing_dialer(?clock, 100, ?stream);
+    if (owing != 0) { ret owing; }
+    val engine: *core.Core     = ?dialer.storage.core;
+    val number: u64            = engine.packet_numbers[2];
+    val path:   *path_api.Path = ?dialer.storage.path_values[0];
+    path.recovery_bytes_in_flight = path.congestion.congestion_window;
+    if (generate_status(?dialer, ?dialer_scope, clock) != transport.STATUS_OK ||
+        engine.owners.live != 0 || engine.acknowledgements.spaces[2].ack_pending ||
+        generate_status(?dialer, ?dialer_scope, clock) != transport.STATUS_BLOCKED ||
+        engine.packet_numbers[2] != number + 1) { ret 23; }
+    path.recovery_bytes_in_flight = 0;
+    # the pool's refusal holds back what has to be recorded, and only that
+    if (send_byte(?listener, ?dialer, ?listener_scope, dialer_endpoint(), listener_endpoint(),
+        peer_sending, ?clock) != transport.STATUS_OK ||
+        send_byte(?listener, ?dialer, ?listener_scope, dialer_endpoint(), listener_endpoint(),
+        peer_sending, ?clock) != transport.STATUS_OK) { ret 24; }
+    engine.send_refused = true;
+    if (generate_status(?dialer, ?dialer_scope, clock) != transport.STATUS_OK ||
+        engine.owners.live != 0 || engine.packet_numbers[2] != number + 2 ||
+        generate_status(?dialer, ?dialer_scope, clock) == transport.STATUS_OK) { ret 25; }
+    core.storage_ready(engine);
+    if (generate_status(?dialer, ?dialer_scope, clock) != transport.STATUS_OK ||
+        carries(?dialer, number + 2, core.OWNER_STREAM) != 1) { ret 26; }
+    ret 0;
+}
+
+# rfc 9000 14.1: the path carries datagrams of its mtu, so a long stream uses
+# all of each but the last
+test assembly__a_long_stream_goes_out_in_full_packets {
+    var clock:       u64 = 1000;
+    val established: i32 = establish_wide(?clock);
+    if (established != 0) { ret established; }
+    val opened: transport.OpenResult = transport.open_stream[binding.Binding](
+        ?dialer.driver, transport.UNIDIRECTIONAL);
+    var i: usize = 0;
+    for (i < 3) {
+        if (transport.write_stream[binding.Binding](?dialer.driver, opened.stream,
+            ?lossy_payload[0], 3000).count != 3000) { ret 20; }
+        i = i + 1;
+    }
+    if (transport.finish_stream[binding.Binding](?dialer.driver, opened.stream).status !=
+        transport.STATUS_OK) { ret 21; }
+    val full:    usize = dialer.storage.path_values[0].current_mtu::usize;
+    var scratch: [1500]u8;
+    var packets: usize = 0;
+    var last:    usize = full;
+    for (dialer.storage.streams.record_live[0] != 0) {
+        val sent: transport.Generated = checked_generate(?dialer, ?dialer_scope,
+            ?scratch[0], 1500, instants.instant(clock));
+        if (sent.status == transport.STATUS_EMPTY) { brk; }
+        # only the packet after which nothing is left may be short
+        if (sent.status != transport.STATUS_OK || last != full) { ret 22; }
+        last    = sent.count;
+        packets = packets + 1;
+    }
+    if (packets != 9000 / full + 1 || last == full) { ret 23; }
+    ret 0;
+}
+
+# what is left of a packet is too little for a stream's frame, and a datagram
+# after it still fits. the frame passed over would have run on into the next
+# chunk, and nothing of it stays in the datagram's
+#[testing]
+fun small_datagram_joins() i32 {
+    var clock:       u64 = 1000;
+    val established: i32 = establish_wide(?clock);
+    if (established != 0) { ret established; }
+    val one: transport.OpenResult = transport.open_stream[binding.Binding](
+        ?dialer.driver, transport.UNIDIRECTIONAL);
+    val two: transport.OpenResult = transport.open_stream[binding.Binding](
+        ?dialer.driver, transport.UNIDIRECTIONAL);
+    if (two.status != transport.STATUS_OK || transport.write_stream[binding.Binding](
+        ?dialer.driver, two.stream, ?lossy_payload[0], 4090).count != 4090 ||
+        !drain(?dialer, ?dialer_scope, clock)) { ret 20; }
+    var scratch: [1500]u8;
+    if (transport.write_stream[binding.Binding](?dialer.driver, one.stream,
+        ?lossy_payload[0], 100).count != 100) { ret 21; }
+    val overhead: usize = checked_generate(?dialer, ?dialer_scope, ?scratch[0], 1500,
+        instants.instant(clock)).count - 100;
+    val filler: usize = dialer.storage.path_values[0].current_mtu::usize - overhead - 40;
+    val number: u64   = dialer.storage.core.packet_numbers[2];
+    if (transport.write_stream[binding.Binding](?dialer.driver, one.stream,
+        ?lossy_payload[0], filler).count != filler ||
+        transport.write_stream[binding.Binding](?dialer.driver, two.stream,
+        ?lossy_payload[0], 200).count != 200 || transport.send_datagram[binding.Binding](
+        ?dialer.driver, ?lossy_payload[1], 8).status != transport.STATUS_OK ||
+        hop(?dialer, ?listener, ?dialer_scope, listener_endpoint(), dialer_endpoint(),
+        clock) != transport.STATUS_OK) { ret 22; }
+    if (carries(?dialer, number, core.OWNER_STREAM) != 1 ||
+        carries(?dialer, number, core.OWNER_DATAGRAM) != 1) { ret 23; }
+    val got: transport.ReceivedDatagram = transport.next_datagram[binding.Binding](
+        ?listener.driver);
+    if (got.status != transport.STATUS_OK || got.data.length != 8 ||
+        got.data.data[0] != lossy_payload[1] || got.data.data[7] != lossy_payload[8]) { ret 24; }
+    ret 0;
+}
+
+test assembly__a_frame_that_does_not_fit_leaves_room_for_one_that_does {
+    datagram_frame_size = assembly.DATAGRAM_STRIDE;
+    val joined: i32 = small_datagram_joins();
+    datagram_frame_size = 0;
+    ret joined;
+}
+
+# a packet of several frames is lost, and each of them goes again exactly once
+test assembly__a_lost_packet_restores_every_frame_it_carried_once {
+    var clock:  u64 = 1000;
+    var stream: transport.Stream;
+    val owing:  i32 = owing_dialer(?clock, 100, ?stream);
+    if (owing != 0) { ret owing; }
+    val other: transport.OpenResult = transport.open_stream[binding.Binding](
+        ?dialer.driver, transport.UNIDIRECTIONAL);
+    if (other.status != transport.STATUS_OK || transport.write_stream[binding.Binding](
+        ?dialer.driver, other.stream, ?lossy_payload[0], 200).count != 200 ||
+        transport.finish_stream[binding.Binding](?dialer.driver, other.stream).status !=
+        transport.STATUS_OK) { ret 23; }
+    # reading what the peer sent leaves flow control to grant again
+    val read: transport.OpenResult = transport.accept_stream[binding.Binding](?dialer.driver);
+    var fin:  bool                 = false;
+    if (read.status != transport.STATUS_OK ||
+        drain_stream(?dialer.driver, read.stream, ?lossy_sink[0], 8, ?fin) != 2 ||
+        transport.credit_stream[binding.Binding](?dialer.driver, read.stream, 2).status !=
+        transport.STATUS_OK) { ret 24; }
+    val lost: u64 = dialer.storage.core.packet_numbers[2];
+    if (generate_status(?dialer, ?dialer_scope, clock) != transport.STATUS_OK ||
+        carries(?dialer, lost, core.OWNER_ACK) != 1 ||
+        carries(?dialer, lost, core.OWNER_STREAM) != 4 ||
+        generate_status(?dialer, ?dialer_scope, clock) != transport.STATUS_EMPTY) { ret 25; }
+    # three later packets arrive, and their acknowledgement reveals the loss
+    var i: usize = 0;
+    for (i < 3) {
+        if (send_byte(?dialer, ?listener, ?dialer_scope, listener_endpoint(),
+            dialer_endpoint(), stream, ?clock) != transport.STATUS_OK) { ret 26; }
+        i = i + 1;
+    }
+    clock = clock + 1000;
+    if (hop(?listener, ?dialer, ?listener_scope, dialer_endpoint(), listener_endpoint(),
+        clock) != transport.STATUS_OK || carries(?dialer, lost, core.OWNER_STREAM) != 0) { ret 27; }
+    clock = clock + 1000;
+    if (hop(?dialer, ?listener, ?dialer_scope, listener_endpoint(), dialer_endpoint(),
+        clock) != transport.STATUS_OK ||
+        carries(?dialer, lost + 4, core.OWNER_STREAM) != 4 ||
+        generate_status(?dialer, ?dialer_scope, clock) != transport.STATUS_EMPTY) { ret 28; }
+    var got: usize = 0;
+    i = 0;
+    for (i < 2) {
+        val peer: transport.OpenResult = transport.accept_stream[binding.Binding](
+            ?listener.driver);
+        if (peer.status != transport.STATUS_OK) { ret 29; }
+        got = got + drain_stream(?listener.driver, peer.stream, ?lossy_sink[0], 4096, ?fin);
+        i   = i + 1;
+    }
+    if (got != 303 || !fin) { ret 30; }
+    var moved: usize = 0;
+    val quiet: i32   = settle(?clock, ?moved);
+    if (quiet != 0) { ret quiet; }
+    if (dialer.storage.streams.attempts.live != 0 || dialer.storage.core.owners.live != 0 ||
+        dialer.storage.streams.send_buffered != 0 ||
+        dialer.storage.core.recovery_state.bytes_in_flight != 0) { ret 31; }
+    ret 0;
+}
+
+# a packet that cannot be sealed is not sent, and the next one carries all of it
+test assembly__a_packet_that_cannot_be_sealed_puts_every_frame_back {
+    var clock:  u64 = 1000;
+    var stream: transport.Stream;
+    val owing:  i32 = owing_dialer(?clock, 100, ?stream);
+    if (owing != 0) { ret owing; }
+    val engine: *core.Core           = ?dialer.storage.core;
+    val keys:   *protection.SendKeys = ?dialer.secrets.application_send;
+    val number: u64                  = engine.packet_numbers[2];
+    val sent:   u64                  = keys.largest_sent;
+    keys.largest_sent = number + 100;
+    if (generate_status(?dialer, ?dialer_scope, clock) != transport.STATUS_ERROR ||
+        engine.owners.live != 0 || dialer.storage.streams.attempts.live != 0 ||
+        !holds(?dialer, 2, 1)) { ret 23; }
+    keys.largest_sent = sent;
+    if (generate_status(?dialer, ?dialer_scope, clock) != transport.STATUS_OK ||
+        carries(?dialer, number, core.OWNER_ACK) != 1 ||
+        carries(?dialer, number, core.OWNER_STREAM) != 1 ||
+        generate_status(?dialer, ?dialer_scope, clock) != transport.STATUS_EMPTY) { ret 24; }
     ret 0;
 }
 
@@ -3824,13 +4101,13 @@ test assembly__a_probe_from_a_port_whose_validation_failed_is_answered {
 # whether a packet `value` sent still charges its path
 #[testing]
 fun charged(value: *assembly.Connection, path: path_api.Handle) bool {
-    val owners: *flight.Flight[core.Owner] = ?value.storage.core.owners;
-    var next:   u64                        = flight.next[core.Owner](owners, 0);
+    val owners: *flight.Flight[core.Record] = ?value.storage.core.owners;
+    var next:   u64                         = flight.next[core.Record](owners, 0);
     for (next != flight.NONE) {
-        val owner: *core.Owner = flight.find[core.Owner](owners, next);
+        val owner: *core.Owner = ?flight.find[core.Record](owners, next).owner;
         if (owner.path.source == path.source && owner.path.index == path.index &&
             owner.path.generation == path.generation) { ret true; }
-        next = flight.next[core.Owner](owners, next + 1);
+        next = flight.next[core.Record](owners, next + 1 + owner.frames::u64);
     }
     ret false;
 }

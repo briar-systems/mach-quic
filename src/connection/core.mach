@@ -88,6 +88,9 @@ val SEND_WINDOWS: u64 = 2;
 # used, as a paced sender rarely fills the last of it
 val WINDOW_SLACK: u64 = 3;
 
+# what sealing a packet adds to it
+val TAG_BYTES: usize = 16;
+
 pub rec View { data: *u8; length: usize; }
 
 pub rec Config {
@@ -123,37 +126,54 @@ pub uni OwnerToken {
     path_response:  path_api.ResponseToken;
     mtu_probe:      path_api.MtuToken;
     cid_retirement: cid_api.Handle;
+    # the largest packet number an ack reported
+    ack_largest: u64;
 }
 
-# what a sent packet carries, kept until it is acknowledged or lost
+# a frame a packet carries. the token is read only under its kind
+pub rec Carried {
+    token: OwnerToken;
+    kind:  OwnerKind;
+}
+
+# a sent packet, kept until it is acknowledged or lost, with how many frames
+# it carries
 pub rec Owner {
     packet_number: u64;
     bytes:         usize;
-    # the token of the one frame this owner carries, read only under its kind
-    token: OwnerToken;
     # of no source once the path manager gave the path up
-    path:        path_api.Handle;
-    ack_largest: u64;
-    kind:        OwnerKind;
-    level:       handshake_api.Level;
-    space:       u8;
+    path:   path_api.Handle;
+    frames: u8;
+    level:  handshake_api.Level;
+    space:  u8;
 }
 
-# a packet generate is preparing: the owner it leaves once sent, and what has
-# to be undone if it is not
+# what a packet in flight leaves in the table: its owner under one key, and
+# each of its frames under the keys right after
+pub uni Record {
+    owner: Owner;
+    frame: Carried;
+}
+
+# the most frames one packet is filled with
+val FRAMES: usize = 16;
+
+# a packet generate is preparing: the owner it leaves once sent, the frames
+# taken for it, and what has to be undone if it is not
 rec Sending {
     owner:                 Owner;
+    frames:                [FRAMES]Carried;
     path_send:             path_api.SendToken;
     pacer:                 pacer_api.Schedule;
     ack_generation:        u64;
     send_generation:       u64;
     ack_update_generation: u64;
-    ack_eliciting:         bool;
-    pto_probe:             bool;
-    include_ping:          bool;
+    # the records room was made for. none until a frame elicits an
+    # acknowledgement, as a packet that elicits none is not recorded
+    room:      usize;
+    pto_probe: bool;
     # nothing of it is left to undo
-    settled:               bool;
-    minimum_datagram_size: u16;
+    settled: bool;
 }
 
 pub rec Storage {
@@ -307,7 +327,7 @@ pub rec Core {
     datagrams:   *datagram_api.Queue;
     negotiation: negotiation_api.Client;
     # the packets in flight, under numbers recovery reports them back by
-    owners:                     flight.Flight[Owner];
+    owners:                     flight.Flight[Record];
     recovery_state:             recovery.Recovery;
     acknowledgements:           ack_api.Tracker;
     peer_parameters:            transport_parameters.Parameters;
@@ -1932,7 +1952,7 @@ pub fun release_chunks(core: *Core) {
     give_token(core, supply.SEND, ?core.send_token);
     core.received_token_length = 0;
     core.send_token_length     = 0;
-    flight.clear[Owner](?core.owners, source_of(core));
+    flight.clear[Record](?core.owners, source_of(core));
     recovery.release(?core.recovery_state);
     if (core.storage.handshake_block != nil) {
         detach_handshake_acks(core);
@@ -1946,56 +1966,40 @@ fun same_path(left: path_api.Handle, right: path_api.Handle) bool {
         left.generation == right.generation;
 }
 
-# settles the owner of a packet recovery has already forgotten. a failing step
-# fails the connection, but the owner is still released, because nothing else
-# will. `persistent` and `growing` are about the selected path alone
-fun terminal_owner(core: *Core, secrets: *Secrets,
-    event: *recovery.Event, now_ns: u64,
-    persistent: bool, growing: bool) bool {
-    val found: *Owner = flight.find[Owner](?core.owners, event.owner);
-    if (found == nil) { ret false; }
-    val owner: Owner = @found;
-    flight.remove[Owner](?core.owners, source_of(core), event.owner);
-    if (owner.packet_number != event.number || owner.space != event.space) { ret false; }
-    var ok:              bool = true;
-    var terminal:        u8   = handshake_api.TERMINAL_LOST;
-    var stream_terminal: u8   = stream_api.TERMINAL_LOST;
-    if (event.kind == recovery.EVENT_ACKED) {
+# settles one frame of a packet that was acknowledged or lost
+fun terminal_frame(core: *Core, secrets: *Secrets, carried: *Carried, space: u8,
+    acked: bool) bool {
+    var terminal:        u8 = handshake_api.TERMINAL_LOST;
+    var stream_terminal: u8 = stream_api.TERMINAL_LOST;
+    if (acked) {
         terminal        = handshake_api.TERMINAL_ACKED;
         stream_terminal = stream_api.TERMINAL_ACKED;
-        if (event.space == packet.SPACE_APPLICATION &&
-            secrets.application_send.state == protection.STATE_ACTIVE) {
-            protection.note_acknowledged(?secrets.application_send, event.number);
-        }
     }
-    if (owner.kind == OWNER_CRYPTO) {
-        ok = handshake_api.on_terminal_scoped(secrets.handshake, core.config.source,
-            owner.token.handshake, terminal).status == handshake_api.STATUS_OK && ok;
+    if (carried.kind == OWNER_CRYPTO) {
+        ret handshake_api.on_terminal_scoped(secrets.handshake, core.config.source,
+            carried.token.handshake, terminal).status == handshake_api.STATUS_OK;
     }
-    if (owner.kind == OWNER_STREAM) {
-        ok = stream_api.on_terminal_scoped(core.streams, core.config.source,
-            owner.token.stream, stream_terminal).status == stream_api.STATUS_OK && ok;
+    if (carried.kind == OWNER_STREAM) {
+        ret stream_api.on_terminal_scoped(core.streams, core.config.source,
+            carried.token.stream, stream_terminal).status == stream_api.STATUS_OK;
     }
-    if (owner.kind == OWNER_ACK && event.kind == recovery.EVENT_ACKED) {
-        ok = ack_api.on_ack_packet_acked(?core.acknowledgements, owner.space,
-            owner.ack_largest) && ok;
+    if (carried.kind == OWNER_ACK && acked) {
+        ret ack_api.on_ack_packet_acked(?core.acknowledgements, space,
+            carried.token.ack_largest);
     }
-    if (owner.kind == OWNER_CID_RETIREMENT) {
-        ok = cid_api.retirement_terminal_scoped(core.cids, core.config.source,
-            owner.token.cid_retirement,
-            event.kind == recovery.EVENT_ACKED).status == cid_api.STATUS_OK && ok;
+    if (carried.kind == OWNER_CID_RETIREMENT) {
+        ret cid_api.retirement_terminal_scoped(core.cids, core.config.source,
+            carried.token.cid_retirement, acked).status == cid_api.STATUS_OK;
     }
-    if (owner.kind == OWNER_NEW_CID) {
-        ok = cid_api.advertisement_terminal_scoped(core.cids, core.config.source,
-            owner.token.cid_retirement,
-            event.kind == recovery.EVENT_ACKED).status == cid_api.STATUS_OK && ok;
+    if (carried.kind == OWNER_NEW_CID) {
+        ret cid_api.advertisement_terminal_scoped(core.cids, core.config.source,
+            carried.token.cid_retirement, acked).status == cid_api.STATUS_OK;
     }
-    if (owner.kind == OWNER_HANDSHAKE_DONE &&
-        event.kind != recovery.EVENT_ACKED) {
+    if (carried.kind == OWNER_HANDSHAKE_DONE && !acked) {
         core.handshake_done_queued = true;
     }
-    if (owner.kind == OWNER_NEW_TOKEN) {
-        if (event.kind == recovery.EVENT_ACKED) {
+    if (carried.kind == OWNER_NEW_TOKEN) {
+        if (acked) {
             give_token(core, supply.SEND, ?core.send_token);
             core.send_token_length = 0;
         }
@@ -2003,6 +2007,81 @@ fun terminal_owner(core: *Core, secrets: *Secrets,
             core.send_token_queued = true;
         }
     }
+    ret true;
+}
+
+# the sent packet under `key`, or nil
+fun owner_at(core: *Core, key: u64) *Owner {
+    val found: *Record = flight.find[Record](?core.owners, key);
+    if (found == nil) { ret nil; }
+    ret ?found.owner;
+}
+
+# the key after a packet's owner and frames
+fun after_owner(key: u64, owner: *Owner) u64 {
+    ret key + 1 + owner.frames::u64;
+}
+
+# whether the packet under `key` is in flight and carries a frame of `kind` at
+# `level`
+fun owner_carries(core: *Core, key: u64, kind: OwnerKind, level: handshake_api.Level) bool {
+    val owner: *Owner = owner_at(core, key);
+    if (owner == nil || owner.level != level) { ret false; }
+    var at: u64 = key + 1;
+    for (at < after_owner(key, owner)) {
+        val held: *Record = flight.find[Record](?core.owners, at);
+        if (held != nil && held.frame.kind == kind) { ret true; }
+        at = at + 1;
+    }
+    ret false;
+}
+
+fun packets_in_flight(core: *Core) usize {
+    var count: usize = 0;
+    var key:   u64   = flight.next[Record](?core.owners, 0);
+    for (key != flight.NONE) {
+        count = count + 1;
+        key   = flight.next[Record](?core.owners, after_owner(key, owner_at(core, key)));
+    }
+    ret count;
+}
+
+# settles the owner of a packet recovery has already forgotten and every frame
+# it carried. a failing step fails the connection, but the rest is still
+# released, because nothing else will. `persistent` and `growing` are about the
+# selected path alone
+fun terminal_owner(core: *Core, secrets: *Secrets,
+    event: *recovery.Event, now_ns: u64,
+    persistent: bool, growing: bool) bool {
+    val found: *Owner = owner_at(core, event.owner);
+    if (found == nil) { ret false; }
+    var owner: Owner = @found;
+    flight.remove[Record](?core.owners, source_of(core), event.owner);
+    val matches: bool = owner.packet_number == event.number && owner.space == event.space;
+    val acked:   bool = matches && event.kind == recovery.EVENT_ACKED;
+    if (acked && event.space == packet.SPACE_APPLICATION &&
+        secrets.application_send.state == protection.STATE_ACTIVE) {
+        protection.note_acknowledged(?secrets.application_send, event.number);
+    }
+    var ok:        bool = matches;
+    var mtu_probe: bool = false;
+    var mtu_token: path_api.MtuToken;
+    var key:       u64  = event.owner + 1;
+    for (key < after_owner(event.owner, ?owner)) {
+        val held: *Record = flight.find[Record](?core.owners, key);
+        if (held == nil) { ok = false; }
+        or {
+            var carried: Carried = held.frame;
+            flight.remove[Record](?core.owners, source_of(core), key);
+            ok = terminal_frame(core, secrets, ?carried, owner.space, acked) && ok;
+            if (carried.kind == OWNER_MTU_PROBE) {
+                mtu_probe = true;
+                mtu_token = carried.token.mtu_probe;
+            }
+        }
+        key = key + 1;
+    }
+    if (!matches) { ret false; }
     val path_handle: path_api.Handle = owner.path;
     # sent on a path given up since, so no path is charged (rfc 9000 9.4)
     if (path_handle.source == 0) { ret ok; }
@@ -2029,14 +2108,14 @@ fun terminal_owner(core: *Core, secrets: *Secrets,
         growth_permitted: growing && on_selected,
         retry:            event.kind == recovery.EVENT_RETRY
     }).ok && ok;
-    if (owner.kind == OWNER_MTU_PROBE) {
+    if (mtu_probe) {
         var mtu_terminal: u8 = path_api.MTU_TERMINAL_LOST;
         if (event.kind == recovery.EVENT_ACKED) {
             mtu_terminal = path_api.MTU_TERMINAL_ACKED;
         }
         ok = apply_mtu(core, transport_path,
             path_api.on_mtu_terminal_scoped(core.paths, core.config.source,
-            owner.token.mtu_probe, mtu_terminal), now_ns) && ok;
+            mtu_token, mtu_terminal), now_ns) && ok;
     }
     or {
         if (event.kind == recovery.EVENT_ACKED) {
@@ -3047,14 +3126,14 @@ fun queue_challenge(core: *Core, value: path_api.Handle, data: [8]u8,
 # they settle without charging a path, which a new path may now hold the slot of
 fun detach_path(core: *Core, value: path_api.Handle) {
     if (value.source == 0) { ret; }
-    var number: u64 = flight.next[Owner](?core.owners, 0);
-    for (number != flight.NONE) {
-        val owner: *Owner = flight.find[Owner](?core.owners, number);
+    var key: u64 = flight.next[Record](?core.owners, 0);
+    for (key != flight.NONE) {
+        val owner: *Owner = owner_at(core, key);
         if (same_path(owner.path, value)) {
             var none: path_api.Handle;
             owner.path = none;
         }
-        number = flight.next[Owner](?core.owners, number + 1);
+        key = flight.next[Record](?core.owners, after_owner(key, owner));
     }
 }
 
@@ -3229,88 +3308,115 @@ pub fun snapshot(core: *Core) Snapshot {
     result.provider_error         = core.last_provider_error;
     result.closing                = core.closing;
     result.destroyed              = core.destroyed;
-    result.active_owners          = core.owners.live;
+    result.active_owners          = packets_in_flight(core);
     ret result;
 }
 
-# whether the owner and the history record of the packet planned can be stored
-# without taking a chunk. one that elicits no acknowledgement leaves neither
+# whether everything the packet planned leaves behind can be stored without
+# taking a chunk. one that elicits no acknowledgement leaves nothing
 fun has_room(core: *Core, plan: *Plan) bool {
-    ret !plan.ack_eliciting ||
-        (flight.has_room[Owner](?core.owners, core.next_owner) &&
-        recovery.has_room(?core.recovery_state, plan.space, plan.number));
+    if (!plan.ack_eliciting) { ret true; }
+    var i: usize = 0;
+    for (i <= plan.frames) {
+        if (!flight.has_room[Record](?core.owners, core.next_owner + i::u64)) { ret false; }
+        i = i + 1;
+    }
+    ret recovery.has_room(?core.recovery_state, plan.space, plan.number);
 }
 
-# takes what has_room says is missing. false when the pool refuses
-fun make_room(core: *Core, plan: *Plan) bool {
-    if (!plan.ack_eliciting ||
-        (flight.make_room[Owner](?core.owners, source_of(core), core.next_owner) &&
-        recovery.make_room(?core.recovery_state, plan.space, plan.number))) { ret true; }
-    drop_room(core, plan.space, plan.number);
+# takes what has_room says is missing. false when the pool refuses, with only
+# the room made before still there
+fun make_room(core: *Core, sending: *Sending, plan: *Plan) bool {
+    if (!plan.ack_eliciting) { ret true; }
+    val before: usize = sending.room;
+    for (sending.room <= plan.frames) {
+        if (!flight.make_room[Record](?core.owners, source_of(core),
+            core.next_owner + sending.room::u64)) {
+            drop_room(core, sending, before);
+            ret false;
+        }
+        sending.room = sending.room + 1;
+    }
+    if (recovery.make_room(?core.recovery_state, plan.space, plan.number)) { ret true; }
+    drop_room(core, sending, before);
     ret false;
 }
 
-# gives back what make_room took for a packet that is not sent after all
-fun drop_room(core: *Core, space: u8, number: u64) {
-    flight.drop_room[Owner](?core.owners, source_of(core), core.next_owner);
-    recovery.drop_room(?core.recovery_state, space, number);
+# gives back the room of the records past the first `count`, and the packet's
+# place in the history when that leaves none
+fun drop_room(core: *Core, sending: *Sending, count: usize) {
+    if (sending.room > 0 && count == 0) {
+        recovery.drop_room(?core.recovery_state, sending.owner.space,
+            sending.owner.packet_number);
+    }
+    for (sending.room > count) {
+        sending.room = sending.room - 1;
+        val key: u64 = core.next_owner + sending.room::u64;
+        # the block may hold a record that keeps its room
+        if (sending.room == 0 || !flight.shares_block[Record](key, key - 1)) {
+            flight.drop_room[Record](?core.owners, source_of(core), key);
+        }
+    }
 }
 
-# puts back what a packet that is not sent had taken
+# puts back a frame taken for a packet that is not sent
+fun cancel_frame(core: *Core, secrets: *Secrets, carried: *Carried) bool {
+    val source: u64       = core.config.source;
+    val kind:   OwnerKind = carried.kind;
+    if (kind == OWNER_CRYPTO) {
+        ret handshake_api.cancel_prepared_scoped(secrets.handshake, source,
+            carried.token.handshake).status == handshake_api.STATUS_OK;
+    }
+    if (kind == OWNER_STREAM) {
+        ret stream_api.cancel_prepared_scoped(core.streams, source,
+            stream_prepared_token(carried.token.stream)).status == stream_api.STATUS_OK;
+    }
+    if (kind == OWNER_DATAGRAM) {
+        ret datagram_api.cancel_prepared_scoped(core.datagrams, source,
+            datagram_prepared_token(carried.token.datagram)).status == datagram_api.STATUS_OK;
+    }
+    if (kind == OWNER_PATH_CHALLENGE) {
+        ret path_api.cancel_challenge_scoped(core.paths, source,
+            carried.token.path_challenge).status == path_api.STATUS_OK;
+    }
+    if (kind == OWNER_PATH_RESPONSE) {
+        ret path_api.cancel_response_scoped(core.paths, source,
+            carried.token.path_response).status == path_api.STATUS_OK;
+    }
+    if (kind == OWNER_MTU_PROBE) {
+        ret path_api.cancel_mtu_probe_scoped(core.paths, source,
+            carried.token.mtu_probe).status == path_api.STATUS_OK;
+    }
+    if (kind == OWNER_CID_RETIREMENT) {
+        ret cid_api.retirement_terminal_scoped(core.cids, source,
+            carried.token.cid_retirement, false).status == cid_api.STATUS_OK;
+    }
+    if (kind == OWNER_NEW_CID) {
+        ret cid_api.advertisement_terminal_scoped(core.cids, source,
+            carried.token.cid_retirement, false).status == cid_api.STATUS_OK;
+    }
+    if (kind == OWNER_CLOSE)          { core.close_queued = true; }
+    if (kind == OWNER_HANDSHAKE_DONE) { core.handshake_done_queued = true; }
+    if (kind == OWNER_NEW_TOKEN)      { core.send_token_queued = true; }
+    ret true;
+}
+
+# puts back what a packet that is not sent had taken. its place on the path
+# goes first, as an mtu probe cannot be cancelled while it holds one
 fun cancel_payload(core: *Core, secrets: *Secrets, sending: *Sending) bool {
     val owner: *Owner = ?sending.owner;
     var ok:    bool   = true;
-    if (owner.kind == OWNER_CRYPTO) {
-        ok = handshake_api.cancel_prepared_scoped(secrets.handshake, core.config.source, owner.token.handshake).status == handshake_api.STATUS_OK;
+    if (sending.path_send.source != 0) {
+        ok = path_api.cancel_send_scoped(core.paths, core.config.source,
+            sending.path_send).status == path_api.STATUS_OK;
     }
-    if (owner.kind == OWNER_STREAM) {
-        ok = stream_api.cancel_prepared_scoped(core.streams, core.config.source, stream_prepared_token(owner.token.stream)).status == stream_api.STATUS_OK;
-    }
-    if (owner.kind == OWNER_DATAGRAM) {
-        ok = datagram_api.cancel_prepared_scoped(core.datagrams, core.config.source,
-            datagram_prepared_token(owner.token.datagram)).status ==
-            datagram_api.STATUS_OK;
-    }
-    if (owner.kind == OWNER_PATH_CHALLENGE) {
-        ok = path_api.cancel_challenge_scoped(core.paths, core.config.source,
-            owner.token.path_challenge).status == path_api.STATUS_OK;
-    }
-    if (owner.kind == OWNER_PATH_RESPONSE) {
-        ok = path_api.cancel_response_scoped(core.paths, core.config.source,
-            owner.token.path_response).status == path_api.STATUS_OK;
-    }
-    if (owner.kind == OWNER_CID_RETIREMENT) {
-        ok = cid_api.retirement_terminal_scoped(core.cids, core.config.source,
-            owner.token.cid_retirement,
-            false).status == cid_api.STATUS_OK;
-    }
-    if (owner.kind == OWNER_NEW_CID) {
-        ok = cid_api.advertisement_terminal_scoped(core.cids, core.config.source,
-            owner.token.cid_retirement,
-            false).status == cid_api.STATUS_OK;
-    }
-    if (owner.kind == OWNER_CLOSE) { core.close_queued = true; }
-    if (owner.kind == OWNER_HANDSHAKE_DONE) {
-        core.handshake_done_queued = true;
-    }
-    if (owner.kind == OWNER_NEW_TOKEN) {
-        core.send_token_queued = true;
-    }
-    if (owner.kind == OWNER_MTU_PROBE) {
-        if (sending.path_send.source != 0) {
-            ok = path_api.cancel_send_scoped(core.paths, core.config.source,
-                sending.path_send).status == path_api.STATUS_OK && ok;
-            sending.path_send.source = 0;
-        }
-        ok = path_api.cancel_mtu_probe_scoped(core.paths, core.config.source,
-            owner.token.mtu_probe).status == path_api.STATUS_OK && ok;
+    var i: usize = 0;
+    for (i < owner.frames::usize) {
+        ok = cancel_frame(core, secrets, ?sending.frames[i]) && ok;
+        i  = i + 1;
     }
     if (sending.pto_probe && core.probes_remaining < 255) {
         core.probes_remaining = core.probes_remaining + 1;
-    }
-    if (sending.path_send.source != 0) {
-        ok = path_api.cancel_send_scoped(core.paths, core.config.source,
-            sending.path_send).status == path_api.STATUS_OK && ok;
     }
     if (sending.pacer.ok) {
         if (owner.path.source == 0 ||
@@ -3326,7 +3432,7 @@ fun cancel_payload(core: *Core, secrets: *Secrets, sending: *Sending) bool {
                 sending.pacer).ok && ok;
         }
     }
-    drop_room(core, owner.space, owner.packet_number);
+    drop_room(core, sending, 0);
     ret ok;
 }
 
@@ -3409,14 +3515,16 @@ val SOURCE_PROBE:          u8 = 14;
 # frame as it would be sent, except an ACK, whose ranges are only counted in
 # `ack_size`
 rec Choice {
-    source:                u8;
-    kind:                  OwnerKind;
-    level:                 handshake_api.Level;
-    space:                 u8;
-    path:                  path_api.Handle;
-    stream:                stream_api.Handle;
-    value:                 frame.Frame;
-    ack_size:              usize;
+    source:   u8;
+    kind:     OwnerKind;
+    level:    handshake_api.Level;
+    space:    u8;
+    path:     path_api.Handle;
+    stream:   stream_api.Handle;
+    value:    frame.Frame;
+    ack_size: usize;
+    # the data bytes its source is asked for at most
+    maximum:               usize;
     mtu_size:              u16;
     minimum_datagram_size: u16;
     # the source repeats what it already sent, as it has nothing new
@@ -3424,7 +3532,12 @@ rec Choice {
     # sent as the probe a timeout asked for, which the window never holds back
     probing:      bool;
     include_ping: bool;
+    # it routes, sizes or ends its packet, so no other frame joins it
+    alone: bool;
 }
+
+# the least of a stream's data worth cutting off to fill a packet up
+val CUT_MINIMUM: usize = 64;
 
 # the frame a stream manager's flow-control attempt is sent as
 fun control_frame(control: *stream_api.Prepared) frame.Frame {
@@ -3459,6 +3572,7 @@ fun stream_frame(prepared: *stream_api.Prepared) frame.Frame {
         value.stream_id = prepared.handle.id;
         value.offset    = prepared.offset;
         value.data      = prepared.data;
+        value.tail      = prepared.tail;
         value.fin       = prepared.fin;
     }
     if (prepared.kind == stream_api.SEND_RESET) {
@@ -3481,15 +3595,69 @@ fun stream_storage_refused(core: *Core) bool {
     ret core.send_refused && !stream_api.attempt_ready(core.streams);
 }
 
-# the frame generate would send next, chosen without taking anything. false
-# when there is none, or when a source refuses in a way that ends the search,
-# as it did when this choice and its taking were one step
-fun select_frame(core: *Core, secrets: *Secrets, now_ns: u64, maximum: usize,
-    choice: *Choice) bool {
-    if (!select_source(core, secrets, now_ns, maximum, choice)) { ret false; }
-    # rfc 9002 6.2.4: any ack-eliciting packet in the space probes it
-    choice.probing = probe_due(core, packet.number_space(kind_for_level(choice.level))) &&
+# the next frame of the packet `plan` describes, chosen without taking
+# anything: any frame for one that is empty, and otherwise one that fits beside
+# what it holds. false when there is none, or when a source refuses in a way
+# that ends the search
+fun select_frame(core: *Core, secrets: *Secrets, now_ns: u64, available: usize,
+    plan: *Plan, choice: *Choice) bool {
+    if (!select_source(core, secrets, now_ns, available, plan, choice)) { ret false; }
+    # rfc 9002 6.2.4: any ack-eliciting packet in the space probes it, so the
+    # first frame that elicits is the probe and the rest are not
+    choice.probing = !plan.ack_eliciting &&
+        probe_due(core, packet.number_space(kind_for_level(choice.level))) &&
         frame.ack_eliciting(choice.value.kind);
+    ret true;
+}
+
+# whether a frame at `level` may go in the packet `plan` describes
+fun joins(plan: *Plan, level: handshake_api.Level) bool {
+    ret plan.frames == 0 || plan.level == level;
+}
+
+# whether a frame of `size` bytes is one to take next. a packet's first frame
+# always is, and what the packet cannot carry is an error of its plan
+fun fits(plan: *Plan, size: usize) bool {
+    ret plan.frames == 0 || (size != 0 && size <= plan.capacity - plan.frame_bytes);
+}
+
+# whether the frame in `choice` goes next. one that does not is cleared, so the
+# next source starts from an empty one
+fun offered(plan: *Plan, choice: *Choice) bool {
+    if (fits(plan, encoded_bytes(?choice.value))) { ret true; }
+    clear_value(choice);
+    ret false;
+}
+
+fun clear_value(choice: *Choice) {
+    var empty: frame.Frame;
+    choice.value = empty;
+}
+
+# cuts the data of the frame chosen to what fits in its packet. false when too
+# little would be left to be worth a frame, with that one cleared
+fun cut_to_fit(core: *Core, secrets: *Secrets, now_ns: u64, available: usize,
+    plan: *Plan, choice: *Choice) bool {
+    if (!open_plan(core, secrets, plan, choice.level, choice.path, now_ns, available)) {
+        ret false;
+    }
+    val value: *frame.Frame = ?choice.value;
+    val size:  usize        = encoded_bytes(value);
+    val room:  usize        = plan.capacity - plan.frame_bytes;
+    if (size <= room) { ret size != 0; }
+    val length: usize = frame.data_length(value);
+    val excess: usize = size - room;
+    if (length < excess + CUT_MINIMUM) {
+        clear_value(choice);
+        ret false;
+    }
+    choice.maximum = length - excess;
+    if (value.data.len > choice.maximum) { value.data.len = choice.maximum; }
+    value.tail.len = choice.maximum - value.data.len;
+    if (value.fin) {
+        value.fin  = false;
+        value.kind = value.kind & ~(0x01::u64);
+    }
     ret true;
 }
 
@@ -3498,15 +3666,18 @@ fun probe_due(core: *Core, space: u8) bool {
     ret core.probes_remaining > 0 && core.probe_space == space;
 }
 
-fun select_source(core: *Core, secrets: *Secrets, now_ns: u64, maximum: usize,
-    choice: *Choice) bool {
+fun select_source(core: *Core, secrets: *Secrets, now_ns: u64, available: usize,
+    plan: *Plan, choice: *Choice) bool {
     var clean: Choice;
     @choice = clean;
     val selected: path_api.PathResult = selected_path(core);
     if (selected.status != path_api.STATUS_OK) { ret false; }
     choice.path = selected.handle;
+    # no packet carries more, and cut_to_fit finds what this one does
+    choice.maximum = path_limit(core, selected.handle, available);
+    val filling: bool = plan.frames > 0;
 
-    if (core.close_queued) {
+    if (core.close_queued && !filling) {
         val level: handshake_api.Level = choose_close_level(core, secrets);
         if (level == 0) { ret false; }
         choice.value.kind = frame.CONNECTION_CLOSE_TRANSPORT;
@@ -3520,36 +3691,42 @@ fun select_source(core: *Core, secrets: *Secrets, now_ns: u64, maximum: usize,
         choice.source = SOURCE_CLOSE;
         choice.kind   = OWNER_CLOSE;
         choice.level  = level;
+        choice.alone  = true;
         ret true;
     }
     if (core.closing) { ret false; }
 
+    # an ack leads once it is due. one still held back joins a packet that goes
+    # anyway
     var space: u8 = packet.SPACE_INITIAL;
-    for (space <= packet.SPACE_APPLICATION) {
-        val index: usize               = space_index(space);
+    for (space <= packet.SPACE_APPLICATION && !plan.has_ack) {
         val level: handshake_api.Level = level_for_space(core, secrets, space);
-        if (level != 0 && ack_api.ack_due(?core.acknowledgements, space, now_ns)) {
+        if (level != 0 && joins(plan, level) &&
+            (ack_api.ack_due(?core.acknowledgements, space, now_ns) ||
+            (filling && ack_api.ack_waiting(?core.acknowledgements, space)))) {
             choice.ack_size = ack_api.frame_size(?core.acknowledgements, space, now_ns,
                 core.storage.frame_ack_capacity);
             if (choice.ack_size == 0) { ret false; }
-            choice.value.kind = frame.ACK;
-            choice.source     = SOURCE_ACK;
-            choice.kind       = OWNER_ACK;
-            choice.level      = level;
-            choice.space      = space;
-            ret true;
+            if (fits(plan, choice.ack_size)) {
+                choice.value.kind = frame.ACK;
+                choice.source     = SOURCE_ACK;
+                choice.kind       = OWNER_ACK;
+                choice.level      = level;
+                choice.space      = space;
+                ret true;
+            }
         }
         space = space + 1;
     }
 
     var level: handshake_api.Level = handshake_api.INITIAL;
     for (level <= handshake_api.APPLICATION) {
-        if (level != handshake_api.EARLY && level_available(core, secrets, level)) {
-            val probe_owner: *Owner = flight.find[Owner](?core.owners, core.probe_owner);
-            val repeating:   bool   = core.probes_remaining > 0 && probe_owner != nil &&
-                probe_owner.kind == OWNER_CRYPTO && probe_owner.level == level;
+        if (level != handshake_api.EARLY && joins(plan, level) &&
+            level_available(core, secrets, level)) {
+            val repeating: bool = core.probes_remaining > 0 && !plan.ack_eliciting &&
+                owner_carries(core, core.probe_owner, OWNER_CRYPTO, level);
             val prepared: handshake_api.Prepared = handshake_api.peek_scoped(secrets.handshake,
-                core.config.source, level, maximum, repeating);
+                core.config.source, level, choice.maximum, repeating);
             if (prepared.status == handshake_api.STATUS_OK) {
                 choice.value.kind   = frame.CRYPTO;
                 choice.value.offset = prepared.offset;
@@ -3559,7 +3736,7 @@ fun select_source(core: *Core, secrets: *Secrets, now_ns: u64, maximum: usize,
                 choice.kind      = OWNER_CRYPTO;
                 choice.level     = level;
                 choice.repeating = repeating;
-                ret true;
+                ret cut_to_fit(core, secrets, now_ns, available, plan, choice);
             }
             if (prepared.status == handshake_api.STATUS_ERROR) { ret false; }
         }
@@ -3569,14 +3746,15 @@ fun select_source(core: *Core, secrets: *Secrets, now_ns: u64, maximum: usize,
     # nothing of the handshake is left to repeat, and application data does not
     # probe its spaces
     if (core.probes_remaining > 0 && core.probe_space != packet.SPACE_APPLICATION &&
-        select_ping(core, secrets, choice)) { ret true; }
+        !plan.ack_eliciting && select_ping(core, secrets, plan, choice)) { ret true; }
 
     val application: handshake_api.Level = app_send_level(core, secrets);
-    if (application == 0) { ret false; }
+    if (application == 0 || !joins(plan, application)) { ret false; }
     choice.level = application;
-    val probing: bool = probe_due(core, packet.SPACE_APPLICATION);
+    val probing: bool = !plan.ack_eliciting && probe_due(core, packet.SPACE_APPLICATION);
 
-    if (application == handshake_api.APPLICATION && core.handshake_done_queued) {
+    if (application == handshake_api.APPLICATION && core.handshake_done_queued &&
+        fits(plan, 1)) {
         choice.value.kind = frame.HANDSHAKE_DONE;
         choice.source     = SOURCE_HANDSHAKE_DONE;
         choice.kind       = OWNER_HANDSHAKE_DONE;
@@ -3589,7 +3767,7 @@ fun select_source(core: *Core, secrets: *Secrets, now_ns: u64, maximum: usize,
             len: core.send_token_length};
         choice.source = SOURCE_NEW_TOKEN;
         choice.kind   = OWNER_NEW_TOKEN;
-        ret true;
+        if (offered(plan, choice)) { ret true; }
     }
 
     if (application == handshake_api.APPLICATION) {
@@ -3602,7 +3780,7 @@ fun select_source(core: *Core, secrets: *Secrets, now_ns: u64, maximum: usize,
             choice.value.stateless_reset_token = advertisement.reset_token;
             choice.source                      = SOURCE_NEW_CID;
             choice.kind                        = OWNER_NEW_CID;
-            ret true;
+            if (offered(plan, choice)) { ret true; }
         }
         val retirement: cid_api.Result = cid_api.next_retirement(core.cids);
         if (retirement.status == cid_api.STATUS_OK) {
@@ -3612,9 +3790,11 @@ fun select_source(core: *Core, secrets: *Secrets, now_ns: u64, maximum: usize,
             choice.value.sequence = retirement.handle.sequence;
             choice.source         = SOURCE_RETIRE_CID;
             choice.kind           = OWNER_CID_RETIREMENT;
-            ret true;
+            if (offered(plan, choice)) { ret true; }
         }
+    }
 
+    if (application == handshake_api.APPLICATION && !filling) {
         var path_index: usize = 0;
         for (path_index < core.paths.storage.path_capacity) {
             if (core.paths.storage.paths[path_index].valid) {
@@ -3632,6 +3812,7 @@ fun select_source(core: *Core, secrets: *Secrets, now_ns: u64, maximum: usize,
                     choice.include_ping          = response.require_non_probing;
                     choice.minimum_datagram_size = response.minimum_datagram_size;
                     choice.path                  = response.handle;
+                    choice.alone                 = true;
                     ret true;
                 }
                 val challenge: path_api.PreparedChallenge =
@@ -3643,6 +3824,7 @@ fun select_source(core: *Core, secrets: *Secrets, now_ns: u64, maximum: usize,
                     choice.kind                  = OWNER_PATH_CHALLENGE;
                     choice.minimum_datagram_size = challenge.minimum_datagram_size;
                     choice.path                  = challenge.handle;
+                    choice.alone                 = true;
                     ret true;
                 }
             }
@@ -3658,6 +3840,7 @@ fun select_source(core: *Core, secrets: *Secrets, now_ns: u64, maximum: usize,
             choice.mtu_size              = mtu.size;
             choice.minimum_datagram_size = mtu.size;
             choice.path                  = mtu.handle;
+            choice.alone                 = true;
             ret true;
         }
     }
@@ -3668,7 +3851,7 @@ fun select_source(core: *Core, secrets: *Secrets, now_ns: u64, maximum: usize,
         choice.value  = control_frame(?control);
         choice.source = SOURCE_STREAM_CONTROL;
         choice.kind   = OWNER_STREAM;
-        ret true;
+        if (offered(plan, choice)) { ret true; }
     }
     if (control.status == stream_api.STATUS_ERROR) { ret false; }
 
@@ -3677,14 +3860,15 @@ fun select_source(core: *Core, secrets: *Secrets, now_ns: u64, maximum: usize,
         val handle: stream_api.Handle = stream_api.handle_at(core.streams, stream_index);
         if (handle.source != 0) {
             val prepared: stream_api.Prepared = stream_api.peek_scoped(core.streams,
-                core.config.source, handle, maximum, probing);
+                core.config.source, handle, choice.maximum, probing);
             if (prepared.status == stream_api.STATUS_OK && !stream_storage_refused(core)) {
                 choice.value     = stream_frame(?prepared);
                 choice.source    = SOURCE_STREAM;
                 choice.kind      = OWNER_STREAM;
                 choice.stream    = handle;
                 choice.repeating = probing;
-                ret true;
+                if (cut_to_fit(core, secrets, now_ns, available, plan, choice)) { ret true; }
+                if (plan.status == transport_api.STATUS_ERROR)                  { ret false; }
             }
             if (prepared.status == stream_api.STATUS_ERROR) { ret false; }
         }
@@ -3698,18 +3882,18 @@ fun select_source(core: *Core, secrets: *Secrets, now_ns: u64, maximum: usize,
         choice.value.data = datagram.data;
         choice.source     = SOURCE_DATAGRAM;
         choice.kind       = OWNER_DATAGRAM;
-        ret true;
+        if (offered(plan, choice)) { ret true; }
     }
     if (datagram.status == datagram_api.STATUS_ERROR &&
         datagram.error != datagram_api.ERROR_DISABLED) { ret false; }
 
-    ret probing && select_ping(core, secrets, choice);
+    ret probing && select_ping(core, secrets, plan, choice);
 }
 
 # a bare probe of the space that is due one, when it has nothing else to send
-fun select_ping(core: *Core, secrets: *Secrets, choice: *Choice) bool {
+fun select_ping(core: *Core, secrets: *Secrets, plan: *Plan, choice: *Choice) bool {
     val level: handshake_api.Level = level_for_space(core, secrets, core.probe_space);
-    if (level == 0) { ret false; }
+    if (level == 0 || !joins(plan, level) || !fits(plan, 1)) { ret false; }
     choice.value.kind = frame.PING;
     choice.source     = SOURCE_PROBE;
     choice.kind       = OWNER_PROBE;
@@ -3720,17 +3904,16 @@ fun select_ping(core: *Core, secrets: *Secrets, choice: *Choice) bool {
 val TAKEN:   u8 = 1;
 val REFUSED: u8 = 2;
 val FAILED:  u8 = 3;
+val INVALID: u8 = 4;
 
 # takes the chosen frame from its source into `sending` and `output`. REFUSED
 # when the source's pool refused the storage it needed, FAILED when the source
 # no longer gives what was chosen
 fun take_frame(core: *Core, secrets: *Secrets, sending: *Sending, choice: *Choice,
-    now_ns: u64, maximum: usize, output: *frame.Frame, path: *path_api.Handle) u8 {
+    now_ns: u64, output: *frame.Frame) u8 {
     @output = choice.value;
-    @path   = choice.path;
-    val owner: *Owner = ?sending.owner;
-    owner.kind  = choice.kind;
-    owner.level = choice.level;
+    val carried: *Carried = ?sending.frames[sending.owner.frames::usize];
+    carried.kind = choice.kind;
     val source: u8 = choice.source;
     if (source == SOURCE_CLOSE) {
         core.close_queued = false;
@@ -3742,7 +3925,7 @@ fun take_frame(core: *Core, secrets: *Secrets, sending: *Sending, choice: *Choic
             core.storage.frame_ack_capacity, output);
         if (!built.ok) { ret FAILED; }
         sending.ack_generation        = built.generation;
-        owner.ack_largest             = built.largest_acknowledged;
+        carried.token.ack_largest     = built.largest_acknowledged;
         sending.ack_update_generation = pending_update_generation(core,
             secrets, choice.space, built.largest_acknowledged);
         ret TAKEN;
@@ -3751,16 +3934,16 @@ fun take_frame(core: *Core, secrets: *Secrets, sending: *Sending, choice: *Choic
         var prepared: handshake_api.Prepared;
         if (choice.repeating) {
             prepared = handshake_api.prepare_probe_scoped(secrets.handshake, core.config.source,
-                choice.level, maximum);
+                choice.level, choice.maximum);
         }
         or {
             prepared = handshake_api.prepare_scoped(secrets.handshake, core.config.source,
-                choice.level, maximum);
+                choice.level, choice.maximum);
         }
         if (prepared.status != handshake_api.STATUS_OK) { ret FAILED; }
-        output.offset         = prepared.offset;
-        output.data           = packet.Span{data: prepared.data.data, len: prepared.data.length};
-        owner.token.handshake = prepared.token;
+        output.offset           = prepared.offset;
+        output.data             = packet.Span{data: prepared.data.data, len: prepared.data.length};
+        carried.token.handshake = prepared.token;
         ret TAKEN;
     }
     if (source == SOURCE_HANDSHAKE_DONE) {
@@ -3776,7 +3959,7 @@ fun take_frame(core: *Core, secrets: *Secrets, sending: *Sending, choice: *Choic
         if (advertisement.status != cid_api.STATUS_OK ||
             cid_api.advertisement_sent_scoped(core.cids, core.config.source,
             advertisement.handle).status != cid_api.STATUS_OK) { ret FAILED; }
-        owner.token.cid_retirement = advertisement.handle;
+        carried.token.cid_retirement = advertisement.handle;
         ret TAKEN;
     }
     if (source == SOURCE_RETIRE_CID) {
@@ -3784,34 +3967,30 @@ fun take_frame(core: *Core, secrets: *Secrets, sending: *Sending, choice: *Choic
         if (retirement.status != cid_api.STATUS_OK ||
             cid_api.retirement_sent_scoped(core.cids, core.config.source,
             retirement.handle).status != cid_api.STATUS_OK) { ret FAILED; }
-        owner.token.cid_retirement = retirement.handle;
+        carried.token.cid_retirement = retirement.handle;
         ret TAKEN;
     }
     if (source == SOURCE_PATH_RESPONSE) {
         val response: path_api.PreparedResponse = path_api.prepare_response_scoped(core.paths,
             core.config.source, choice.path);
         if (response.status != path_api.STATUS_OK) { ret FAILED; }
-        output.path_data              = response.data;
-        owner.token.path_response     = response.token;
-        sending.include_ping          = response.require_non_probing;
-        sending.minimum_datagram_size = response.minimum_datagram_size;
+        output.path_data            = response.data;
+        carried.token.path_response = response.token;
         ret TAKEN;
     }
     if (source == SOURCE_PATH_CHALLENGE) {
         val challenge: path_api.PreparedChallenge = path_api.prepare_challenge_scoped(
             core.paths, core.config.source, choice.path);
         if (challenge.status != path_api.STATUS_OK) { ret FAILED; }
-        output.path_data              = challenge.data;
-        owner.token.path_challenge    = challenge.token;
-        sending.minimum_datagram_size = challenge.minimum_datagram_size;
+        output.path_data             = challenge.data;
+        carried.token.path_challenge = challenge.token;
         ret TAKEN;
     }
     if (source == SOURCE_MTU_PROBE) {
         val mtu: path_api.MtuPrepared = path_api.prepare_mtu_probe_scoped(core.paths,
             core.config.source, choice.path);
         if (mtu.status != path_api.STATUS_OK) { ret FAILED; }
-        owner.token.mtu_probe         = mtu.token;
-        sending.minimum_datagram_size = mtu.size;
+        carried.token.mtu_probe = mtu.token;
         ret TAKEN;
     }
     if (source == SOURCE_STREAM_CONTROL) {
@@ -3820,52 +3999,88 @@ fun take_frame(core: *Core, secrets: *Secrets, sending: *Sending, choice: *Choic
         if (control.status == stream_api.STATUS_BLOCKED &&
             control.error == stream_api.ERROR_STORAGE) { ret REFUSED; }
         if (control.status != stream_api.STATUS_OK) { ret FAILED; }
-        @output            = control_frame(?control);
-        owner.token.stream = control.token;
+        @output              = control_frame(?control);
+        carried.token.stream = control.token;
         ret TAKEN;
     }
     if (source == SOURCE_STREAM) {
         val prepared: stream_api.Prepared = stream_api.prepare_scoped(core.streams,
-            core.config.source, choice.stream, maximum, choice.repeating);
+            core.config.source, choice.stream, choice.maximum, choice.repeating);
         if (prepared.status == stream_api.STATUS_BLOCKED &&
             prepared.error == stream_api.ERROR_STORAGE) { ret REFUSED; }
         if (prepared.status != stream_api.STATUS_OK) { ret FAILED; }
-        @output            = stream_frame(?prepared);
-        owner.token.stream = prepared.token;
+        @output              = stream_frame(?prepared);
+        carried.token.stream = prepared.token;
         ret TAKEN;
     }
     if (source == SOURCE_DATAGRAM) {
         val datagram: datagram_api.Prepared = datagram_api.prepare_scoped(core.datagrams,
             core.config.source, true);
         if (datagram.status != datagram_api.STATUS_OK) { ret FAILED; }
-        output.data          = datagram.data;
-        owner.token.datagram = datagram.token;
+        output.data            = datagram.data;
+        carried.token.datagram = datagram.token;
         ret TAKEN;
     }
     if (source == SOURCE_PROBE) { ret TAKEN; }
     ret FAILED;
 }
 
-# the packet a choice becomes, sized and admitted without sending anything
+# takes the chosen frame and writes it after those before it. INVALID when it
+# was taken and cannot be written, which leaves the packet to be cancelled
+fun add_frame(core: *Core, secrets: *Secrets, sending: *Sending, choice: *Choice,
+    now_ns: u64, plaintext: *binary.Builder) u8 {
+    var value: frame.Frame;
+    val taken: u8 = take_frame(core, secrets, sending, choice, now_ns, ?value);
+    if (taken != TAKEN) { ret taken; }
+    sending.owner.frames = sending.owner.frames + 1;
+    if (choice.probing) {
+        sending.pto_probe     = true;
+        core.probes_remaining = core.probes_remaining - 1;
+    }
+    if (!encode_frame(plaintext, ?value)) { ret INVALID; }
+    if (choice.include_ping) {
+        var ping: frame.Frame;
+        ping.kind = frame.PING;
+        if (!encode_frame(plaintext, ?ping)) { ret INVALID; }
+    }
+    ret TAKEN;
+}
+
+# a packet as it fills: what it holds, sized and admitted without sending
+# anything
+# ---
+# capacity: the bytes of frames that fill it to the path's mtu
+# opened:   the header, the capacity and the path's transport state are set for
+#           `level` and `path`
+# closed:   no other frame may join
 rec Plan {
     status:           transport_api.Status;
     error:            u64;
     header:           packet.Packet;
-    number:           u64;
+    path:             path_api.Handle;
+    level:            handshake_api.Level;
     space:            u8;
+    number:           u64;
+    capacity:         usize;
+    congestion:       congestion_api.State;
+    pacer:            pacer_api.State;
+    frames:           usize;
     frame_bytes:      usize;
     padding:          usize;
     header_count:     usize;
     packet_size:      usize;
     pace_ready_at_ns: u64;
+    opened:           bool;
+    closed:           bool;
+    has_ack:          bool;
     ack_eliciting:    bool;
+    probing:          bool;
 }
 
-fun plan_refused(status: transport_api.Status, error: u64) Plan {
-    var plan: Plan;
+fun refuse_plan(plan: *Plan, status: transport_api.Status, error: u64) bool {
     plan.status = status;
     plan.error  = error;
-    ret plan;
+    ret false;
 }
 
 fun encoded_bytes(value: *frame.Frame) usize {
@@ -3874,148 +4089,185 @@ fun encoded_bytes(value: *frame.Frame) usize {
     ret encoded.count;
 }
 
-# sizes the packet that carries `choice` and runs every check generate makes
-# before it seals one: packet number, padding, header, congestion, pacing and the path's amplification limit. it changes nothing.
-# BLOCKED and ERROR carry what generate answers, and a pacing BLOCKED the
-# instant the pacer is ready
-fun plan_packet(core: *Core, secrets: *Secrets, choice: *Choice, now_ns: u64,
-    available: usize) Plan {
-    var plan: Plan;
-    if (choice.source == SOURCE_ACK) { plan.frame_bytes = choice.ack_size; }
-    or                               { plan.frame_bytes = encoded_bytes(?choice.value); }
-    if (plan.frame_bytes == 0)       { ret plan_refused(transport_api.STATUS_ERROR, FRAME_ENCODING_ERROR); }
-    if (choice.include_ping) {
-        var ping: frame.Frame;
-        ping.kind        = frame.PING;
-        plan.frame_bytes = plan.frame_bytes + encoded_bytes(?ping);
-    }
-    if (plan.frame_bytes > core.storage.send_plaintext_capacity) {
-        ret plan_refused(transport_api.STATUS_ERROR, FRAME_ENCODING_ERROR);
-    }
-    plan.space = packet.number_space(kind_for_level(choice.level));
+# the largest datagram that is not a probe on `path`, within what the buffer
+# takes
+fun path_limit(core: *Core, path: path_api.Handle, available: usize) usize {
+    if (path.index >= core.paths.storage.path_capacity) { ret available; }
+    val mtu: usize = core.paths.storage.paths[path.index].current_mtu::usize;
+    if (mtu < available) { ret mtu; }
+    ret available;
+}
+
+# starts an empty packet at `level` on `path`, or keeps the one started there.
+# false with the plan's status and error set when none can be
+fun open_plan(core: *Core, secrets: *Secrets, plan: *Plan, level: handshake_api.Level,
+    path: path_api.Handle, now_ns: u64, available: usize) bool {
+    if (plan.opened && plan.level == level && same_path(plan.path, path)) { ret true; }
+    var fresh: Plan;
+    fresh.level = level;
+    fresh.path  = path;
+    fresh.space = packet.number_space(kind_for_level(level));
+    @plan       = fresh;
     val index: usize = space_index(plan.space);
     plan.number = core.packet_numbers[index];
     if (plan.number > packet.MAX_PACKET_NUMBER) {
-        ret plan_refused(transport_api.STATUS_ERROR, PROTOCOL_VIOLATION);
+        ret refuse_plan(plan, transport_api.STATUS_ERROR, PROTOCOL_VIOLATION);
     }
     val history:       *recovery.History = ?core.recovery_state.spaces[index];
     var largest_acked: u64               = 0 - 1::u64;
     if (history.has_largest_acked) { largest_acked = history.largest_acked; }
-    val width: u8 = packet.packet_number_width(plan.number, largest_acked);
-    plan.header.header.kind              = kind_for_level(choice.level);
-    plan.header.header.version           = core.config.version;
-    plan.header.header.packet_number     = plan.number;
-    plan.header.header.packet_number_len = width;
-    plan.header.header.key_phase         = choice.level == handshake_api.APPLICATION &&
+    val header: *packet.Header = ?plan.header.header;
+    header.kind              = kind_for_level(level);
+    header.version           = core.config.version;
+    header.packet_number     = plan.number;
+    header.packet_number_len = packet.packet_number_width(plan.number, largest_acked);
+    header.key_phase         = level == handshake_api.APPLICATION &&
         secrets.application_send.phase;
     val destination: cid_api.Selected = cid_api.current(core.cids, false);
     val source:      cid_api.Selected = cid_api.current(core.cids, true);
     if (destination.status != cid_api.STATUS_OK || source.status != cid_api.STATUS_OK) {
-        ret plan_refused(transport_api.STATUS_ERROR, INTERNAL_ERROR);
+        ret refuse_plan(plan, transport_api.STATUS_ERROR, INTERNAL_ERROR);
     }
-    plan.header.header.destination = destination.id;
-    plan.header.header.source      = source.id;
-    if (plan.header.header.kind == packet.PACKET_INITIAL &&
-        core.role == transport_api.CLIENT) {
+    header.destination = destination.id;
+    header.source      = source.id;
+    if (header.kind == packet.PACKET_INITIAL && core.role == transport_api.CLIENT) {
         plan.header.token = negotiation_api.token(?core.negotiation);
     }
-    var padding_ok:        bool  = true;
-    var minimum_plaintext: usize = 0;
-    if (width < 4) { minimum_plaintext = 4 - width::usize; }
-    if (plan.header.header.kind == packet.PACKET_INITIAL) {
-        val measured: packet.ProtectedHeaderResult = packet.protected_header_size(
-            ?plan.header, 1200, packet.default_limits());
-        if (!measured.ok || measured.count + 16 >= 1200) {
-            padding_ok = false;
-        }
-        or {
-            val initial_minimum: usize = 1200 - measured.count - 16;
-            if (initial_minimum > minimum_plaintext) {
-                minimum_plaintext = initial_minimum;
-            }
-        }
+    # a header names its packet's length, so it is sized for a full one
+    val limit:    usize                        = path_limit(core, path, available);
+    val measured: packet.ProtectedHeaderResult = packet.protected_header_size(
+        ?plan.header, limit, packet.default_limits());
+    if (!measured.ok || measured.count + TAG_BYTES >= limit ||
+        !path_api.peek_transport_scoped(core.paths, core.config.source, path,
+        core.recovery_state.rtt.smoothed_ns, now_ns, ?plan.congestion, ?plan.pacer)) {
+        ret refuse_plan(plan, transport_api.STATUS_ERROR, INTERNAL_ERROR);
     }
-    if (plan.header.header.kind != packet.PACKET_INITIAL &&
-        choice.minimum_datagram_size > 0) {
-        val measured: packet.ProtectedHeaderResult = packet.protected_header_size(
-            ?plan.header, plan.frame_bytes + 16, packet.default_limits());
-        if (!measured.ok || measured.count + 16 >=
-            choice.minimum_datagram_size::usize) {
-            if (!measured.ok) { padding_ok = false; }
-        }
-        or {
-            val path_minimum: usize = choice.minimum_datagram_size::usize -
-                measured.count - 16;
-            if (path_minimum > minimum_plaintext) {
-                minimum_plaintext = path_minimum;
-            }
-        }
+    plan.capacity = limit - measured.count - TAG_BYTES;
+    if (plan.capacity > core.storage.send_plaintext_capacity) {
+        plan.capacity = core.storage.send_plaintext_capacity;
     }
-    if (plan.frame_bytes < minimum_plaintext) {
-        plan.padding = minimum_plaintext - plan.frame_bytes;
-        if (plan.padding > core.storage.send_plaintext_capacity - plan.frame_bytes) {
-            padding_ok = false;
-        }
+    plan.opened = true;
+    ret true;
+}
+
+# the frame bytes a datagram of `size` holds at least, or 0 when the header
+# alone passes it. false when no such header can be written
+fun minimum_payload(plan: *Plan, ciphertext: usize, size: usize, minimum: *usize) bool {
+    val measured: packet.ProtectedHeaderResult = packet.protected_header_size(
+        ?plan.header, ciphertext, packet.default_limits());
+    if (!measured.ok) { ret false; }
+    @minimum = 0;
+    if (measured.count + TAG_BYTES < size) {
+        @minimum = size - measured.count - TAG_BYTES;
     }
-    val plaintext: usize = plan.frame_bytes + plan.padding;
-    var header:    packet.ProtectedHeaderResult;
-    if (padding_ok) {
-        header = packet.protected_header_size(?plan.header, plaintext + 16,
-            packet.default_limits());
+    ret true;
+}
+
+# the packet `base` describes with `choice` in it too, after every check
+# generate makes before it seals one: padding, header, congestion, pacing and
+# the path's amplification limit. it changes nothing. BLOCKED and ERROR carry
+# what generate answers, and a pacing BLOCKED the instant the pacer is ready
+fun plan_frame(core: *Core, secrets: *Secrets, base: *Plan, choice: *Choice,
+    now_ns: u64, available: usize) Plan {
+    var plan: Plan = @base;
+    if (!open_plan(core, secrets, ?plan, choice.level, choice.path, now_ns, available)) {
+        ret plan;
     }
-    if (!padding_ok || !header.ok || header.count > available ||
-        plaintext + 16 > available - header.count) {
-        ret plan_refused(transport_api.STATUS_ERROR, INTERNAL_ERROR);
+    var added: usize = choice.ack_size;
+    if (choice.source != SOURCE_ACK) { added = encoded_bytes(?choice.value); }
+    # a ping is one byte
+    if (added != 0 && choice.include_ping) { added = added + 1; }
+    if (added == 0 || added > core.storage.send_plaintext_capacity - plan.frame_bytes) {
+        refuse_plan(?plan, transport_api.STATUS_ERROR, FRAME_ENCODING_ERROR);
+        ret plan;
     }
-    plan.header_count  = header.count;
-    plan.packet_size   = header.count + plaintext + 16;
-    plan.ack_eliciting = frame.ack_eliciting(choice.value.kind);
-    var congestion: congestion_api.State;
-    var pacer:      pacer_api.State;
-    if (!path_api.peek_transport_scoped(core.paths, core.config.source, choice.path,
-        core.recovery_state.rtt.smoothed_ns, now_ns, ?congestion, ?pacer)) {
-        ret plan_refused(transport_api.STATUS_ERROR, INTERNAL_ERROR);
+    plan.frame_bytes   = plan.frame_bytes + added;
+    plan.frames        = plan.frames + 1;
+    plan.closed        = choice.alone;
+    plan.has_ack       = plan.has_ack || choice.source == SOURCE_ACK;
+    plan.probing       = plan.probing || choice.probing;
+    plan.ack_eliciting = plan.ack_eliciting || frame.ack_eliciting(choice.value.kind);
+    size_plan(core, ?plan, choice, available);
+    if (plan.status == transport_api.STATUS_OK) { admit_plan(core, ?plan, choice, now_ns); }
+    ret plan;
+}
+
+# pads the packet to what its number, its kind and `choice` call for, and
+# measures it
+fun size_plan(core: *Core, plan: *Plan, choice: *Choice, available: usize) bool {
+    val width:   u8    = plan.header.header.packet_number_len;
+    var minimum: usize = 0;
+    if (width < 4) { minimum = 4 - width::usize; }
+    var sized:  bool  = true;
+    var padded: usize = 0;
+    if (plan.level == handshake_api.INITIAL) {
+        sized = minimum_payload(plan, 1200, 1200, ?padded) && padded != 0;
     }
-    val transport_path: *path_api.Path = ?core.paths.storage.paths[choice.path.index];
+    or (choice.minimum_datagram_size > 0) {
+        sized = minimum_payload(plan, plan.frame_bytes + TAG_BYTES,
+            choice.minimum_datagram_size::usize, ?padded);
+    }
+    if (padded > minimum) { minimum = padded; }
+    plan.padding = 0;
+    if (plan.frame_bytes < minimum) { plan.padding = minimum - plan.frame_bytes; }
+    val plaintext: usize                        = plan.frame_bytes + plan.padding;
+    val header:    packet.ProtectedHeaderResult = packet.protected_header_size(
+        ?plan.header, plaintext + TAG_BYTES, packet.default_limits());
+    if (!sized || plaintext > core.storage.send_plaintext_capacity || !header.ok ||
+        header.count > available || plaintext + TAG_BYTES > available - header.count) {
+        ret refuse_plan(plan, transport_api.STATUS_ERROR, INTERNAL_ERROR);
+    }
+    plan.header_count = header.count;
+    plan.packet_size  = header.count + plaintext + TAG_BYTES;
+    plan.status       = transport_api.STATUS_OK;
+    ret true;
+}
+
+fun admit_plan(core: *Core, plan: *Plan, choice: *Choice, now_ns: u64) bool {
+    val path: *path_api.Path = ?core.paths.storage.paths[plan.path.index];
     if (plan.ack_eliciting &&
-        (transport_path.recovery_owners == 0 - 1::usize ||
-        plan.packet_size::u64 > (0 - 1::u64) -
-        transport_path.recovery_bytes_in_flight ||
+        (path.recovery_owners == 0 - 1::usize ||
+        plan.packet_size::u64 > (0 - 1::u64) - path.recovery_bytes_in_flight ||
         plan.packet_size > (0 - 1::usize) - core.recovery_state.bytes_in_flight)) {
-        ret plan_refused(transport_api.STATUS_BLOCKED, 0);
+        ret refuse_plan(plan, transport_api.STATUS_BLOCKED, 0);
     }
     val admitted: congestion_api.Admission = congestion_api.admit(
-        ?congestion, transport_path.recovery_bytes_in_flight,
+        ?plan.congestion, path.recovery_bytes_in_flight,
         0 - 1::u64, plan.packet_size::u64, 0, plan.ack_eliciting,
-        choice.probing);
+        plan.probing);
     if (!admitted.ok || !admitted.permitted) {
-        ret plan_refused(transport_api.STATUS_BLOCKED, 0);
+        ret refuse_plan(plan, transport_api.STATUS_BLOCKED, 0);
     }
+    # scheduling marks the pacer, and the plan's own stays as the path's is
+    var pacer:     pacer_api.State    = plan.pacer;
     val scheduled: pacer_api.Schedule = pacer_api.schedule(?pacer, now_ns,
-        congestion.congestion_window, core.recovery_state.rtt.smoothed_ns,
+        plan.congestion.congestion_window, core.recovery_state.rtt.smoothed_ns,
         plan.packet_size::u64, !plan.ack_eliciting);
-    if (!scheduled.ok) { ret plan_refused(transport_api.STATUS_ERROR, INTERNAL_ERROR); }
+    if (!scheduled.ok) { ret refuse_plan(plan, transport_api.STATUS_ERROR, INTERNAL_ERROR); }
     if (!scheduled.ready) {
-        var paced: Plan = plan_refused(transport_api.STATUS_BLOCKED, 0);
-        paced.pace_ready_at_ns = scheduled.ready_at_ns;
-        ret paced;
+        plan.pace_ready_at_ns = scheduled.ready_at_ns;
+        ret refuse_plan(plan, transport_api.STATUS_BLOCKED, 0);
     }
     var reserved: path_api.SendResult;
     if (choice.source == SOURCE_MTU_PROBE) {
-        reserved = path_api.peek_mtu_send_scoped(core.paths, core.config.source, choice.path,
+        reserved = path_api.peek_mtu_send_scoped(core.paths, core.config.source, plan.path,
             plan.packet_size::u64, true, choice.mtu_size);
     }
     or {
-        reserved = path_api.peek_send_scoped(core.paths, core.config.source, choice.path,
-            plan.packet_size::u64, choice.include_ping ||
-            (choice.value.kind != frame.PATH_CHALLENGE &&
-            choice.value.kind != frame.PATH_RESPONSE));
+        reserved = path_api.peek_send_scoped(core.paths, core.config.source, plan.path,
+            plan.packet_size::u64, non_probing(choice));
     }
     if (reserved.status != path_api.STATUS_OK) {
-        ret plan_refused(transport_api.STATUS_BLOCKED, 0);
+        ret refuse_plan(plan, transport_api.STATUS_BLOCKED, 0);
     }
-    plan.status = transport_api.STATUS_OK;
-    ret plan;
+    ret true;
+}
+
+# rfc 9000 9.1: a packet of path frames alone probes a path without moving to
+# it. those frames travel alone, so the last frame chosen speaks for its packet
+fun non_probing(choice: *Choice) bool {
+    ret choice.include_ping || (choice.source != SOURCE_PATH_CHALLENGE &&
+        choice.source != SOURCE_PATH_RESPONSE);
 }
 
 fun send_key(core: *Core, secrets: *Secrets,
@@ -4034,6 +4286,83 @@ fun endpoint_for(core: *Core, value: path_api.Handle,
     val snapshot: path_api.Snapshot = path_api.snapshot(core.paths, value);
     if (snapshot.status != path_api.STATUS_OK) { ret false; }
     @output = snapshot.endpoint;
+    ret true;
+}
+
+# chooses, plans and takes the first frame of a packet. it decides whether
+# there is one: false leaves in the plan's status and error what generate
+# answers
+fun lead_packet(core: *Core, secrets: *Secrets, now_ns: u64, available: usize,
+    plan: *Plan, sending: *Sending, choice: *Choice, plaintext: *binary.Builder) bool {
+    # a source refused storage is passed over from then on, so a second choice
+    # never meets the same refusal
+    var tries: usize = 0;
+    for (tries < 2) {
+        var empty: Plan;
+        @plan = empty;
+        if (!select_frame(core, secrets, now_ns, available, plan, choice)) {
+            if (plan.status == transport_api.STATUS_ERROR) { ret false; }
+            if (!core.closing && core.handshake_confirmed) { mark_idle(core); }
+            ret refuse_plan(plan, transport_api.STATUS_EMPTY, 0);
+        }
+        @plan = plan_frame(core, secrets, plan, choice, now_ns, available);
+        if (plan.status != transport_api.STATUS_OK) {
+            if (plan.pace_ready_at_ns != 0) { core.pace_deadline_ns = plan.pace_ready_at_ns; }
+            ret false;
+        }
+        var fresh: Sending;
+        fresh.owner.packet_number = plan.number;
+        fresh.owner.space         = plan.space;
+        fresh.owner.level         = plan.level;
+        fresh.owner.path          = plan.path;
+        @sending                  = fresh;
+        # a refused block is backpressure. send_refused says when to try the
+        # pool again
+        if (!owner_storage_ready(core, plan) || !make_room(core, sending, plan)) {
+            refuse_sends(core);
+            ret refuse_plan(plan, transport_api.STATUS_BLOCKED, 0);
+        }
+        val taken: u8 = add_frame(core, secrets, sending, choice, now_ns, plaintext);
+        if (taken == TAKEN) { ret true; }
+        if (taken == INVALID) {
+            cancel_payload(core, secrets, sending);
+            ret refuse_plan(plan, transport_api.STATUS_ERROR, FRAME_ENCODING_ERROR);
+        }
+        drop_room(core, sending, 0);
+        if (taken == FAILED) {
+            if (!core.closing && core.handshake_confirmed) { mark_idle(core); }
+            ret refuse_plan(plan, transport_api.STATUS_EMPTY, 0);
+        }
+        refuse_sends(core);
+        tries = tries + 1;
+    }
+    ret refuse_plan(plan, transport_api.STATUS_BLOCKED, 0);
+}
+
+# adds frames to a packet that has one until none fits. a frame refused leaves
+# the packet as it was, to go without it. false when one taken cannot be written
+fun fill_packet(core: *Core, secrets: *Secrets, now_ns: u64, available: usize,
+    plan: *Plan, sending: *Sending, choice: *Choice, plaintext: *binary.Builder) bool {
+    for (!plan.closed && plan.frames < FRAMES && plan.frame_bytes < plan.capacity) {
+        var next: Choice;
+        if (!select_frame(core, secrets, now_ns, available, plan, ?next)) { ret true; }
+        var grown: Plan = plan_frame(core, secrets, plan, ?next, now_ns, available);
+        if (grown.status != transport_api.STATUS_OK) { ret true; }
+        val before: usize = sending.room;
+        if (!owner_storage_ready(core, ?grown) || !make_room(core, sending, ?grown)) {
+            refuse_sends(core);
+            ret true;
+        }
+        val taken: u8 = add_frame(core, secrets, sending, ?next, now_ns, plaintext);
+        if (taken == INVALID) { ret false; }
+        if (taken != TAKEN) {
+            drop_room(core, sending, before);
+            if (taken == REFUSED) { refuse_sends(core); }
+            ret true;
+        }
+        @plan   = grown;
+        @choice = next;
+    }
     ret true;
 }
 
@@ -4078,73 +4407,26 @@ pub fun generate(core: *Core, secrets: *Secrets, output: *u8,
     }
     # the caller is generating now, so a pacing wake has served its purpose
     core.pace_deadline_ns = 0;
-    val available: usize = send_available(core, capacity);
-    # only an mtu probe may exceed the validated path mtu, and it is padded
-    # against `available` rather than sized by `maximum`
-    val selected: path_api.PathResult = selected_path(core);
+    val available: usize               = send_available(core, capacity);
+    val selected:  path_api.PathResult = selected_path(core);
     if (selected.status != path_api.STATUS_OK ||
         selected.handle.index >= core.paths.storage.path_capacity) {
         result.status = transport_api.STATUS_ERROR;
         result.error  = NO_VIABLE_PATH;
         ret result;
     }
-    val maximum: usize = frame_maximum(core, selected.handle, available);
-    # the plan decides; the frame is taken only once it would be sent. a
-    # source refused storage is passed over from then on, so a second choice
-    # never meets the same refusal
-    var choice:  Choice;
+    var plaintext: binary.Builder = binary.builder(
+        core.storage.send_plaintext, core.storage.send_plaintext_capacity,
+        binary.BIG);
     var plan:    Plan;
-    var value:   frame.Frame;
-    var path:    path_api.Handle;
     var sending: Sending;
-    var taken:   u8    = FAILED;
-    var tries:   usize = 0;
-    for (tries < 2 && taken != TAKEN) {
-        if (!select_frame(core, secrets, now_ns, maximum, ?choice)) {
-            if (!core.closing && core.handshake_confirmed) { mark_idle(core); }
-            result.status = transport_api.STATUS_EMPTY;
-            ret result;
-        }
-        plan = plan_packet(core, secrets, ?choice, now_ns, available);
-        if (plan.status != transport_api.STATUS_OK) {
-            if (plan.pace_ready_at_ns != 0) { core.pace_deadline_ns = plan.pace_ready_at_ns; }
-            result.status = plan.status;
-            result.error  = plan.error;
-            ret result;
-        }
-        # a refused block is backpressure. send_refused says when to try
-        # the pool again
-        if (!owner_storage_ready(core, ?plan) || !make_room(core, ?plan)) {
-            refuse_sends(core);
-            result.status = transport_api.STATUS_BLOCKED;
-            ret result;
-        }
-        var fresh: Sending;
-        sending                     = fresh;
-        sending.owner.packet_number = plan.number;
-        sending.owner.space         = plan.space;
-        sending.owner.bytes         = plan.packet_size;
-        sending.ack_eliciting       = plan.ack_eliciting;
-        taken                       = take_frame(core, secrets, ?sending, ?choice, now_ns, maximum, ?value, ?path);
-        if (taken != TAKEN)   { drop_room(core, plan.space, plan.number); }
-        if (taken == REFUSED) { refuse_sends(core); }
-        if (taken == TAKEN && choice.probing) {
-            sending.pto_probe     = true;
-            core.probes_remaining = core.probes_remaining - 1;
-        }
-        if (taken == FAILED) {
-            if (!core.closing && core.handshake_confirmed) { mark_idle(core); }
-            result.status = transport_api.STATUS_EMPTY;
-            ret result;
-        }
-        tries = tries + 1;
-    }
-    if (taken != TAKEN) {
-        result.status = transport_api.STATUS_BLOCKED;
+    var choice:  Choice;
+    if (!lead_packet(core, secrets, now_ns, available, ?plan, ?sending, ?choice, ?plaintext)) {
+        result.status = plan.status;
+        result.error  = plan.error;
         ret result;
     }
-    val owner: *Owner = ?sending.owner;
-    if (path_api.configure_transport_scoped(core.paths, core.config.source, path,
+    if (path_api.configure_transport_scoped(core.paths, core.config.source, plan.path,
         core.recovery_state.rtt.smoothed_ns,
         now_ns).status != path_api.STATUS_OK) {
         cancel_payload(core, secrets, ?sending);
@@ -4152,25 +4434,11 @@ pub fun generate(core: *Core, secrets: *Secrets, output: *u8,
         result.error  = INTERNAL_ERROR;
         ret result;
     }
-    owner.path = path;
-    var plaintext: binary.Builder = binary.builder(
-        core.storage.send_plaintext, core.storage.send_plaintext_capacity,
-        binary.BIG);
-    if (!encode_frame(?plaintext, ?value)) {
+    if (!fill_packet(core, secrets, now_ns, available, ?plan, ?sending, ?choice, ?plaintext)) {
         cancel_payload(core, secrets, ?sending);
         result.status = transport_api.STATUS_ERROR;
         result.error  = FRAME_ENCODING_ERROR;
         ret result;
-    }
-    if (sending.include_ping) {
-        var ping: frame.Frame;
-        ping.kind = frame.PING;
-        if (!encode_frame(?plaintext, ?ping)) {
-            cancel_payload(core, secrets, ?sending);
-            result.status = transport_api.STATUS_ERROR;
-            result.error  = FRAME_ENCODING_ERROR;
-            ret result;
-        }
     }
     if (plan.padding > 0) {
         var padding_frame: frame.Frame;
@@ -4186,7 +4454,7 @@ pub fun generate(core: *Core, secrets: *Secrets, output: *u8,
     var header_builder: binary.Builder = binary.builder(output, available,
         binary.BIG);
     val header: packet.ProtectedHeaderResult = packet.encode_protected_header(
-        ?header_builder, ?plan.header, plaintext.len + 16, packet.default_limits());
+        ?header_builder, ?plan.header, plaintext.len + TAG_BYTES, packet.default_limits());
     # the packet is exactly the one planned, or the plan and the send disagree
     if (plaintext.len != plan.frame_bytes + plan.padding || !header.ok ||
         header.count != plan.header_count) {
@@ -4195,6 +4463,9 @@ pub fun generate(core: *Core, secrets: *Secrets, output: *u8,
         result.error  = INTERNAL_ERROR;
         ret result;
     }
+    val owner: *Owner          = ?sending.owner;
+    val path:  path_api.Handle = plan.path;
+    owner.bytes = plan.packet_size;
     val packet_size:    usize          = plan.packet_size;
     val index:          usize          = space_index(plan.space);
     val number:         u64            = plan.number;
@@ -4211,15 +4482,13 @@ pub fun generate(core: *Core, secrets: *Secrets, output: *u8,
         ret result;
     }
     var reserved: path_api.SendResult;
-    if (owner.kind == OWNER_MTU_PROBE) {
+    if (choice.source == SOURCE_MTU_PROBE) {
         reserved = path_api.reserve_mtu_send_scoped(core.paths, core.config.source, path,
-            packet_size::u64, true, owner.token.mtu_probe);
+            packet_size::u64, true, sending.frames[0].token.mtu_probe);
     }
     or {
         reserved = path_api.reserve_send_scoped(core.paths, core.config.source, path,
-            packet_size::u64, sending.include_ping ||
-            (value.kind != frame.PATH_CHALLENGE &&
-            value.kind != frame.PATH_RESPONSE));
+            packet_size::u64, non_probing(?choice));
     }
     if (reserved.status != path_api.STATUS_OK) {
         cancel_payload(core, secrets, ?sending);
@@ -4264,7 +4533,7 @@ pub fun generate(core: *Core, secrets: *Secrets, output: *u8,
         result.error  = NO_VIABLE_PATH;
         ret result;
     }
-    if (!record_sent(core, secrets, ?sending, now_ns)) {
+    if (!record_sent(core, secrets, ?sending, plan.ack_eliciting, now_ns)) {
         if (!sending.settled) { cancel_payload(core, secrets, ?sending); }
         val failed: transport_api.CoreResult = fail(core, INTERNAL_ERROR, now_ns);
         result.status = transport_api.STATUS_ERROR;
@@ -4290,14 +4559,6 @@ fun owner_storage_ready(core: *Core, plan: *Plan) bool {
 fun send_available(core: *Core, capacity: usize) usize {
     if (capacity > core.send_max_udp_payload) { ret core.send_max_udp_payload; }
     ret capacity;
-}
-
-# the room a frame gets in a packet on `selected`: the path's mtu within what
-# the buffer takes, less the packet's own overhead
-fun frame_maximum(core: *Core, selected: path_api.Handle, available: usize) usize {
-    var sized: usize = core.paths.storage.paths[selected.index].current_mtu::usize;
-    if (sized > available) { sized = available; }
-    ret sized - 96;
 }
 
 # whether the provider may hand over crypto or events on its next poll: new
@@ -4329,16 +4590,17 @@ pub fun pending_output(core: *Core, secrets: *Secrets, now_ns: u64) bool {
     if (selected.status != path_api.STATUS_OK ||
         selected.handle.index >= core.paths.storage.path_capacity) { ret false; }
     val available: usize = send_available(core, core.send_max_udp_payload);
-    var choice:    Choice;
-    if (!select_frame(core, secrets, now_ns, frame_maximum(core, selected.handle, available),
-        ?choice)) { ret false; }
-    val plan: Plan = plan_packet(core, secrets, ?choice, now_ns, available);
+    # the first frame decides. those that join it never hold the packet back
+    var choice: Choice;
+    var empty:  Plan;
+    if (!select_frame(core, secrets, now_ns, available, ?empty, ?choice)) { ret false; }
+    var plan: Plan = plan_frame(core, secrets, ?empty, ?choice, now_ns, available);
     ret plan.status == transport_api.STATUS_OK && owner_storage_ready(core, ?plan);
 }
 
 # the receive generation whose update this ack reports, or zero. rfc 9001 6.5:
 # a peer may update again only once we acknowledged its update from packets
-# protected with the keys it asked for
+# protected with the keys it asked for, or newer ones
 fun pending_update_generation(core: *Core, secrets: *Secrets, space: u8,
     largest: u64) u64 {
     val receive: *protection.ReceiveKeys = ?secrets.application_receive;
@@ -4354,7 +4616,7 @@ fun pending_update_generation(core: *Core, secrets: *Secrets, space: u8,
 fun confirm_update_response(secrets: *Secrets, sending: *Sending) bool {
     val receive: *protection.ReceiveKeys = ?secrets.application_receive;
     if (sending.ack_update_generation == 0 ||
-        sending.send_generation != sending.ack_update_generation ||
+        sending.send_generation < sending.ack_update_generation ||
         receive.state != protection.STATE_ACTIVE ||
         receive.generation != sending.ack_update_generation ||
         receive.update_response_confirmed) { ret true; }
@@ -4362,33 +4624,47 @@ fun confirm_update_response(secrets: *Secrets, sending: *Sending) bool {
         receive.update_packet_number) == protection.OK;
 }
 
+fun publish_frame(core: *Core, secrets: *Secrets, sending: *Sending, carried: *Carried,
+    now_ns: u64) bool {
+    val source: u64       = core.config.source;
+    val kind:   OwnerKind = carried.kind;
+    if (kind == OWNER_ACK) {
+        ret confirm_update_response(secrets, sending) &&
+            ack_api.on_ack_sent(?core.acknowledgements, sending.owner.space, sending.ack_generation);
+    }
+    if (kind == OWNER_CRYPTO) {
+        ret handshake_api.publish_scoped(secrets.handshake, source,
+            carried.token.handshake).status == handshake_api.STATUS_OK;
+    }
+    if (kind == OWNER_STREAM) {
+        ret stream_api.publish_scoped(core.streams, source,
+            stream_prepared_token(carried.token.stream)).status == stream_api.STATUS_OK;
+    }
+    if (kind == OWNER_DATAGRAM) {
+        ret datagram_api.publish_scoped(core.datagrams, source,
+            datagram_prepared_token(carried.token.datagram)).status == datagram_api.STATUS_OK;
+    }
+    if (kind == OWNER_PATH_CHALLENGE) {
+        ret path_api.publish_challenge_scoped(core.paths, source,
+            carried.token.path_challenge, now_ns).status == path_api.STATUS_OK;
+    }
+    if (kind == OWNER_PATH_RESPONSE) {
+        ret path_api.publish_response_scoped(core.paths, source,
+            carried.token.path_response).status == path_api.STATUS_OK;
+    }
+    if (kind == OWNER_MTU_PROBE) {
+        ret path_api.publish_mtu_probe_scoped(core.paths, source,
+            carried.token.mtu_probe).status == path_api.STATUS_OK;
+    }
+    ret true;
+}
+
 fun publish_payload(core: *Core, secrets: *Secrets, sending: *Sending,
     now_ns: u64) bool {
-    val owner: *Owner = ?sending.owner;
-    if (owner.kind == OWNER_ACK) {
-        ret confirm_update_response(secrets, sending) &&
-            ack_api.on_ack_sent(?core.acknowledgements, owner.space, sending.ack_generation);
-    }
-    if (owner.kind == OWNER_CRYPTO) {
-        ret handshake_api.publish_scoped(secrets.handshake, core.config.source, owner.token.handshake).status == handshake_api.STATUS_OK;
-    }
-    if (owner.kind == OWNER_STREAM) {
-        ret stream_api.publish_scoped(core.streams, core.config.source, stream_prepared_token(owner.token.stream)).status == stream_api.STATUS_OK;
-    }
-    if (owner.kind == OWNER_DATAGRAM) {
-        ret datagram_api.publish_scoped(core.datagrams, core.config.source, datagram_prepared_token(owner.token.datagram)).status == datagram_api.STATUS_OK;
-    }
-    if (owner.kind == OWNER_PATH_CHALLENGE) {
-        ret path_api.publish_challenge_scoped(core.paths, core.config.source, owner.token.path_challenge,
-            now_ns).status == path_api.STATUS_OK;
-    }
-    if (owner.kind == OWNER_PATH_RESPONSE) {
-        ret path_api.publish_response_scoped(core.paths, core.config.source,
-            owner.token.path_response).status == path_api.STATUS_OK;
-    }
-    if (owner.kind == OWNER_MTU_PROBE) {
-        ret path_api.publish_mtu_probe_scoped(core.paths, core.config.source,
-            owner.token.mtu_probe).status == path_api.STATUS_OK;
+    var i: usize = 0;
+    for (i < sending.owner.frames::usize) {
+        if (!publish_frame(core, secrets, sending, ?sending.frames[i], now_ns)) { ret false; }
+        i = i + 1;
     }
     ret true;
 }
@@ -4396,7 +4672,8 @@ fun publish_payload(core: *Core, secrets: *Secrets, sending: *Sending,
 # commits a sealed packet as sent: its frames, its congestion and pacing cost
 # and its place in the history. false when a component refuses, which leaves
 # the connection to be failed
-fun record_sent(core: *Core, secrets: *Secrets, sending: *Sending, now_ns: u64) bool {
+fun record_sent(core: *Core, secrets: *Secrets, sending: *Sending, ack_eliciting: bool,
+    now_ns: u64) bool {
     val owner: *Owner = ?sending.owner;
     core.last_now_ns = now_ns;
     val transport_path: *path_api.Path =
@@ -4409,14 +4686,14 @@ fun record_sent(core: *Core, secrets: *Secrets, sending: *Sending, now_ns: u64) 
         !publish_payload(core, secrets, sending, now_ns)) {
         ret false;
     }
-    if (sending.ack_eliciting &&
+    if (ack_eliciting &&
         core.last_received_ns >= core.last_activity_ns) {
         core.last_activity_ns = now_ns;
     }
-    if (!sending.ack_eliciting && owner.kind == OWNER_CLOSE) {
+    if (sending.frames[0].kind == OWNER_CLOSE) {
         core.close_transmissions = core.close_transmissions + 1;
     }
-    if (!sending.ack_eliciting) {
+    if (!ack_eliciting) {
         # the peer may acknowledge this number, so recovery must know it was sent
         if (!recovery.on_untracked_sent(?core.recovery_state, owner.space,
             owner.packet_number, now_ns).ok) {
@@ -4450,8 +4727,17 @@ fun record_sent(core: *Core, secrets: *Secrets, sending: *Sending, now_ns: u64) 
         path_api.release_recovery_scoped(core.paths, core.config.source, owner.path);
         ret false;
     }
-    flight.put[Owner](?core.owners, core.next_owner, @owner);
-    core.next_owner = core.next_owner + 1;
+    val key:    u64 = core.next_owner;
+    var record: Record;
+    record.owner = @owner;
+    flight.put[Record](?core.owners, key, record);
+    var i: usize = 0;
+    for (i < owner.frames::usize) {
+        record.frame = sending.frames[i];
+        flight.put[Record](?core.owners, key + 1 + i::u64, record);
+        i = i + 1;
+    }
+    core.next_owner = after_owner(key, owner);
     sending.settled = true;
     if (core.role == transport_api.SERVER &&
         owner.level == handshake_api.HANDSHAKE &&
