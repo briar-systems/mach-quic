@@ -40,7 +40,8 @@ Uses types from [`quic.frame.frame`](../frame/frame.md), [`quic.storage.flight`]
 | [`on_timeout_path`](#on_timeout_path) | as on_ack_path, the packets a loss timeout settles come from next_event |
 | [`on_timeout`](#on_timeout) | |
 | [`discard_space`](#discard_space) | drops the Initial or Handshake space with its keys |
-| [`on_retry`](#on_retry) | starts over after a Retry or a version change, keeping only the packet numbers used |
+| [`on_retry`](#on_retry) | starts over after a Retry, keeping only the packet numbers used |
+| [`on_version_change`](#on_version_change) | starts over after a version change, as on_retry does, but with every packet number free again: the connection in the new version counts from zero |
 | [`discard_all`](#discard_all) | drains every packet-number space during terminal connection teardown |
 
 ---
@@ -452,8 +453,17 @@ come from next_event
 pub fun on_retry(recovery: *Recovery, now_ns: u64) DiscardResult
 ```
 
-starts over after a Retry or a version change, keeping only the packet
-numbers used. every tracked packet comes from next_event
+starts over after a Retry, keeping only the packet numbers used. every
+tracked packet comes from next_event
+
+### on_version_change
+
+```mach
+pub fun on_version_change(recovery: *Recovery, now_ns: u64) DiscardResult
+```
+
+starts over after a version change, as on_retry does, but with every packet
+number free again: the connection in the new version counts from zero
 
 ### discard_all
 

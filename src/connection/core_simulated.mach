@@ -643,6 +643,12 @@ test core__version_negotiation_releases_sent_initial_ownership {
     if (fixture.engine.recovery_state.bytes_in_flight != 0) { ret 55; }
     if (fixture.engine.recovery_state.spaces[0].len != 0)   { ret 56; }
     if (core.snapshot(?fixture.engine).active_owners != 0)  { ret 57; }
+
+    # the restarted connection numbers its packets from zero again
+    val restarted: transport.CoreDatagram = core.generate(?fixture.engine,
+        ?fixture.secrets, ?output[0], 1200, pto.deadline_ns + 2);
+    if (restarted.status != transport.STATUS_OK)          { ret 58; }
+    if (fixture.engine.recovery_state.spaces[0].len != 1) { ret 59; }
     ret 0;
 }
 

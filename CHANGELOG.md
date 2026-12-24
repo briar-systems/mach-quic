@@ -16,6 +16,7 @@
 ### Fixed
 
 - A probe timeout sends its probe whatever frame is next (#321). Before, a waiting control frame, connection ID or path MTU probe was held to a full congestion window and the probe behind it never went out.
+- A client that restarts in another version after Version Negotiation sends its first packet again (#321). Recovery still held the packet numbers of the first attempt and refused the new ones, which start from zero. `recovery.on_version_change` is the restart that frees them, and `on_retry` keeps them.
 
 ## [0.31.0] - 2026-12-23
 

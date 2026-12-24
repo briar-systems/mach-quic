@@ -2522,7 +2522,11 @@ fun apply_plaintext(core: *Core, secrets: *Secrets,
 fun restart_client(core: *Core, secrets: *Secrets, value: negotiation_api.Result,
     now_ns: u64) bool {
     if (value.status != negotiation_api.STATUS_RESTART) { ret false; }
-    val retried: recovery.DiscardResult = recovery.on_retry(?core.recovery_state, now_ns);
+    var retried: recovery.DiscardResult;
+    if (value.restart == negotiation_api.RESTART_RETRY) {
+        retried = recovery.on_retry(?core.recovery_state, now_ns);
+    }
+    or { retried = recovery.on_version_change(?core.recovery_state, now_ns); }
     if (!retried.ok || !apply_recovery_events(core, secrets, now_ns, false) ||
         (retried.event_count == 0 && !reset_retried_path(core, now_ns))) { ret false; }
     if (value.restart == negotiation_api.RESTART_RETRY) {

@@ -1033,8 +1033,8 @@ pub fun discard_space(recovery: *Recovery, pn_space: u8, now_ns: u64) DiscardRes
     ret result;
 }
 
-# starts over after a Retry or a version change, keeping only the packet
-# numbers used. every tracked packet comes from next_event
+# starts over after a Retry, keeping only the packet numbers used. every
+# tracked packet comes from next_event
 pub fun on_retry(recovery: *Recovery, now_ns: u64) DiscardResult {
     val allowed: DiscardResult = discard_refused(recovery, now_ns);
     if (!allowed.ok) { ret allowed; }
@@ -1072,6 +1072,20 @@ pub fun on_retry(recovery: *Recovery, now_ns: u64) DiscardResult {
     result.ok          = true;
     result.event_count = count;
     result.timer       = recompute_timer(recovery, now_ns);
+    ret result;
+}
+
+# starts over after a version change, as on_retry does, but with every packet
+# number free again: the connection in the new version counts from zero
+pub fun on_version_change(recovery: *Recovery, now_ns: u64) DiscardResult {
+    val result: DiscardResult = on_retry(recovery, now_ns);
+    if (!result.ok) { ret result; }
+    var i: usize = 0;
+    for (i < 3) {
+        recovery.spaces[i].largest_sent     = 0;
+        recovery.spaces[i].has_largest_sent = false;
+        i                                   = i + 1;
+    }
     ret result;
 }
 
