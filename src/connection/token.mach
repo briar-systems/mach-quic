@@ -317,9 +317,9 @@ fun read_endpoint(input: *u8) ip.Endpoint {
     ret endpoint;
 }
 
-fun endpoint_equal(left: ip.Endpoint, right: ip.Endpoint) bool {
-    if (left.addr.is_v6 != right.addr.is_v6 || left.port != right.port ||
-        left.scope != right.scope) { ret false; }
+# whether two endpoints share an address, whatever their ports
+fun address_equal(left: ip.Endpoint, right: ip.Endpoint) bool {
+    if (left.addr.is_v6 != right.addr.is_v6 || left.scope != right.scope) { ret false; }
     var length:     usize = 4;
     var left_data:  *u8   = ?left.addr.v4.octets[0];
     var right_data: *u8   = ?right.addr.v4.octets[0];
@@ -334,6 +334,16 @@ fun endpoint_equal(left: ip.Endpoint, right: ip.Endpoint) bool {
         i = i + 1;
     }
     ret true;
+}
+
+# whether a token reads as a Retry's from this library, authentic or not
+# ---
+# input:  the token
+# length: its length
+# ret:    whether it has the form of a Retry token
+pub fun retry_form(input: *u8, length: usize) bool {
+    ret input != nil && length == TOKEN_SIZE && input[0] == 'M' && input[1] == 'Q'
+        && input[2] == 'T' && input[3] == '1' && input[4] == PURPOSE_RETRY;
 }
 
 fun mac(manager: *Manager, generation: u64, input: *u8, output: *u8) bool {
@@ -593,7 +603,10 @@ pub fun open_scoped(manager: *Manager, listener_source: u64, input: *u8,
         ret result;
     }
     val encoded_peer: ip.Endpoint = read_endpoint(input);
-    if (!endpoint_equal(encoded_peer, expected_peer)) {
+    # a Retry is answered from the port it was sent to. an address token is for a
+    # later connection, which comes from a port of its own
+    if (!address_equal(encoded_peer, expected_peer) ||
+        (input[4] == PURPOSE_RETRY && encoded_peer.port != expected_peer.port)) {
         result.status = STATUS_ERROR;
         result.error  = ERROR_ADDRESS;
         ret result;
