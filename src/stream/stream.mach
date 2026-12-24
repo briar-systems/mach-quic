@@ -1150,8 +1150,10 @@ pub fun write(manager: *Manager, value: Handle, data: *u8, length: usize) WriteR
 pub fun finish(manager: *Manager, value: Handle) OperationResult {
     if (!valid_handle(manager, value) || manager.closing) { ret operation_error(ERROR_TOKEN); }
     val stream: *Stream = record(manager, value.index);
-    if (!stream.can_send)                              { ret operation_error(ERROR_DIRECTION); }
-    if (stream.send_cancelled || stream.stop_received) { ret operation_error(ERROR_CANCELLED); }
+    if (!stream.can_send) { ret operation_error(ERROR_DIRECTION); }
+    if (stream.send_cancelled || stream.stop_received) {
+        ret OperationResult{status: STATUS_CANCELLED, error: ERROR_CANCELLED};
+    }
     if (!stream.send_finished) {
         stream.send_finished  = true;
         stream.fin_pending    = true;
