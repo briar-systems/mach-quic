@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.32.1] - 2026-12-24
+
 ### Fixed
 
 - `finish_stream` answers `STATUS_CANCELLED` on a stream whose peer asked for no more of it, or whose sending was cancelled, as `write_stream` does (#335). It answered `STATUS_ERROR`, which reads as a failure of the transport.
