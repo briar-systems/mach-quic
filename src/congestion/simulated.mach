@@ -183,6 +183,38 @@ test congestion__pacing_responds_to_rtt_and_caps_a_post_loss_burst {
     ret 0;
 }
 
+# full packets a pacer lets out back to back
+#[testing]
+fun burst_of(config: pacer.Config, window: u64, smoothed_rtt_ns: u64) usize {
+    var state: pacer.State = pacer.init(config, window, smoothed_rtt_ns, 0);
+    var count: usize       = 0;
+    for (count < 1024) {
+        val next: pacer.Schedule = pacer.schedule(?state, 0, window, smoothed_rtt_ns, 1200, false);
+        if (!next.ready) { ret count; }
+        pacer.publish(?state, next, 0, window, smoothed_rtt_ns);
+        count = count + 1;
+    }
+    ret count;
+}
+
+test congestion__a_burst_is_a_millisecond_of_the_rate_within_the_window {
+    val config: pacer.Config = pacer.default_config(1200, 12000);
+    # 960 kB each 10 ms leaves at 120 kB a millisecond
+    if (burst_of(config, 960000, 10000000) != 100) { ret 1; }
+    # a slow path keeps the initial window, and a short one its whole window
+    if (burst_of(config, 96000, 100000000) != 10) { ret 2; }
+    if (burst_of(config, 24000, 100000) != 20)    { ret 3; }
+    var held: pacer.Config = config;
+    held.quantum_ns = 0;
+    if (burst_of(held, 960000, 10000000) != 10) { ret 4; }
+
+    # a burst follows the window down as soon as the window shrinks
+    var state: pacer.State    = pacer.init(config, 960000, 10000000, 0);
+    val sunk:  pacer.Schedule = pacer.schedule(?state, 0, 12000, 10000000, 1200, false);
+    if (!sunk.ready || state.budget != 12000.0) { ret 5; }
+    ret 0;
+}
+
 test congestion__pacing_deadline_overflow_is_transactional {
     var state: pacer.State = pacer.init(pacer.default_config(1200, 1200), 1200, 100000000,
         0 - 2::u64);

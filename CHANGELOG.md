@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- A burst grows with the path (#344). The pacer lets out what its rate sends in a millisecond, up to the congestion window, where it stopped at 14,720 bytes on every path. A path too slow for that keeps the burst it had. `pacer.Config.quantum_ns` holds the millisecond, and 0 keeps every burst to `maximum_burst`.
+
 ## [0.32.2] - 2026-12-24
 
 ### Added

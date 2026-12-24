@@ -178,8 +178,10 @@ through the explicit probe input. It still passes through the pacer. Any
 ack-eliciting packet sent in the space a timeout probes is that probe, whatever
 frame it carries, except a path MTU probe, which waits.
 
-`congestion.pacer` uses a token bucket capped at the standard initial congestion
-window and a default rate of 1.25 times congestion window divided by smoothed RTT.
+`congestion.pacer` uses a token bucket with a default rate of 1.25 times congestion
+window divided by smoothed RTT. A burst is capped at the standard initial congestion
+window, or at what the rate sends in a millisecond when that is more, and never
+exceeds the congestion window.
 ACK-only packets bypass pacing and do not consume pacing budget. Every schedule is
 generation tagged. Synchronizing RTT or congestion-window changes and applying a
 PMTU reconfiguration preserve the one outstanding send schedule. Publishing or
