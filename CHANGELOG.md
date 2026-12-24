@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Added
+
+- `listener.Request.require_retry` asks for a Retry for one Initial, beside the listener's own setting, and `listener.Result.peer_validated` tells whether a token proved the address of an accepted one (#338).
+
+### Fixed
+
+- A client that brings an address token this server did not issue, or can no longer read, is treated as one without a token (#339). It was never answered, so a browser that had visited another server under the same name lost HTTP/3.
+- A token from `issue_address_token` validates from any port of its address (#339). It held the port of the connection it was issued on, which a returning client does not have.
+
 ## [0.32.1] - 2026-12-24
 
 ### Fixed

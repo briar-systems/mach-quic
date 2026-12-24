@@ -138,12 +138,15 @@ pub rec Listener {
 }
 
 pub rec Request {
-    peer:                     ip.Endpoint;
-    data:                     *u8;
-    length:                   usize;
-    now:                      time.Instant;
-    retry_source:             ConnectionId;
-    retry_nonce:              u64;
+    peer:         ip.Endpoint;
+    data:         *u8;
+    length:       usize;
+    now:          time.Instant;
+    retry_source: ConnectionId;
+    retry_nonce:  u64;
+    # asks for a Retry when no token proves the address, as the listener's own
+    # setting does for every Initial
+    require_retry:            bool;
     version_negotiation_bits: u8;
     output:                   *u8;
     output_capacity:          usize;
@@ -198,7 +201,9 @@ pub rec Result {
     acceptance:   Acceptance;
     output_count: usize;
     version:      u32;
-    cleanup:      CleanupResult;
+    # whether a token proved the address of an accepted Initial
+    peer_validated: bool;
+    cleanup:        CleanupResult;
 }
 
 pub rec Accepted {
@@ -1019,15 +1024,6 @@ pub fun preflight(listener: *Listener, request: *Request) Result {
     }
     pending.charge         = admitted.charge;
     pending.owns_admission = true;
-    if (initial.token_length == 0 && listener.config.require_retry) {
-        result         = retry(listener, request, ?initial);
-        result.cleanup = cleanup_owned(listener, pending, acceptance);
-        if (result.cleanup.status == CLEANUP_RETAINED) {
-            result.action = ACTION_ERROR;
-            result.error  = ERROR_CLEANUP;
-        }
-        ret result;
-    }
 
     var opened:               token.Result;
     var peer_validated:       bool                = false;
@@ -1037,7 +1033,11 @@ pub fun preflight(listener: *Listener, request: *Request) Result {
     if (initial.token_length > 0) {
         opened = token.open_scoped(listener.token_manager, listener.config.source,
             initial.token_data, initial.token_length, request.peer, request.now);
-        if (opened.status != token.STATUS_OK) {
+        peer_validated = opened.status == token.STATUS_OK;
+        # a token that proves nothing is as good as none, whoever issued it (RFC
+        # 9000 8.1.3). not so a Retry's: its client takes no second one
+        if (!peer_validated && (opened.status == token.STATUS_BLOCKED
+            || token.retry_form(initial.token_data, initial.token_length))) {
             result.action = ACTION_DROP;
             # a refusal to remember a valid token is load, not a bad packet
             if (opened.status == token.STATUS_BLOCKED) { result.action = ACTION_BLOCKED; }
@@ -1050,8 +1050,7 @@ pub fun preflight(listener: *Listener, request: *Request) Result {
             }
             ret result;
         }
-        peer_validated = true;
-        if (opened.claims.purpose == token.PURPOSE_RETRY) {
+        if (peer_validated && opened.claims.purpose == token.PURPOSE_RETRY) {
             has_replay           = true;
             pending.replay       = opened.claims.reservation;
             pending.owns_replay  = true;
@@ -1070,6 +1069,15 @@ pub fun preflight(listener: *Listener, request: *Request) Result {
             }
         }
     }
+    if (!peer_validated && (listener.config.require_retry || request.require_retry)) {
+        result         = retry(listener, request, ?initial);
+        result.cleanup = cleanup_owned(listener, pending, acceptance);
+        if (result.cleanup.status == CLEANUP_RETAINED) {
+            result.action = ACTION_ERROR;
+            result.error  = ERROR_CLEANUP;
+        }
+        ret result;
+    }
     pending.original_destination = original_destination;
     pending.initial_destination  = initial.destination;
     pending.initial_source       = initial.source;
@@ -1080,6 +1088,7 @@ pub fun preflight(listener: *Listener, request: *Request) Result {
     pending.retry_source_present = has_replay;
     result.action                = ACTION_ACCEPT;
     result.version               = initial.version;
+    result.peer_validated        = peer_validated;
     result.acceptance            = acceptance;
     ret result;
 }
@@ -1767,6 +1776,86 @@ test listener__retry_identity_replay_cancellation_and_admission_are_atomic {
     if (preflight(?listener, ?request).error != ERROR_TOKEN ||
         release_connection(?listener, accepted.charge).action != ACTION_ACCEPT ||
         admission.snapshot(?admission_manager).active != 0) { ret 8; }
+    ct.zeroize(?key[0], 32);
+    ret 0;
+}
+
+# answer an Initial that carries `length` bytes of `carried` as its token, and
+# give back what an acceptance holds
+#[testing]
+fun answer(listener: *Listener, request: *Request, carried: *u8, length: usize) Result {
+    var initial: [1200]u8;
+    var failed:  Result;
+    if (!test_initial(?initial[0], test_id(1), test_id(21), carried, length)) { ret failed; }
+    request.data   = ?initial[0];
+    request.length = 1200;
+    val result: Result = preflight(listener, request);
+    if (result.action == ACTION_ACCEPT
+        && cancel(listener, result.acceptance).action != ACTION_ACCEPT) { ret failed; }
+    ret result;
+}
+
+test preflight__a_token_that_proves_nothing_counts_as_none {
+    var memory_state: limited.Limited;
+    if (!limited.make(?memory_state, 1 << 22)) { ret 1; }
+    var admission_manager: admission.Manager;
+    if (!admission.initialize(?admission_manager, test_admission_config(531,
+        2, 2), limited.allocator_of(?memory_state))) { ret 1; }
+    var key:           [32]^u8;
+    var token_manager: token.Manager;
+    if (!token.initialize(?token_manager, test_token_config(532),
+        limited.allocator_of(?memory_state), 1,
+        contracts.SecretBytes{data: ?key[0], len: 32})) { ret 1; }
+    var versions: [1]u32 = [1]u32{packet.VERSION_1};
+    var listener: Listener;
+    if (!initialize(?listener, Config{source: 533,
+        supported_versions:   ?versions[0], supported_version_count: 1,
+        minimum_initial_size: 1200, require_retry: false},
+        limited.allocator_of(?memory_state),
+        ?admission_manager, ?token_manager)) { ret 1; }
+    val peer:         ip.Endpoint         = ip.endpoint(198, 51, 100, 8, 55000);
+    val retry_source: packet.ConnectionId = test_id(41);
+    var response:     [256]u8;
+    var request:      Request             = Request{peer: peer, now: clock.instant(10),
+        retry_source: no_connection_id(), retry_nonce: 99,
+        output:       ?response[0], output_capacity: 256};
+    if (!set_retry_source(?request, ?retry_source.data[0], retry_source.len::usize)) { ret 1; }
+
+    # the request decides, for an Initial that proves nothing
+    val direct: Result = answer(?listener, ?request, nil, 0);
+    if (direct.action != ACTION_ACCEPT || direct.peer_validated) { ret 2; }
+    request.require_retry = true;
+    if (answer(?listener, ?request, nil, 0).action != ACTION_RETRY) { ret 3; }
+
+    # a token of another server is no reason to stay silent
+    var foreign: [40]u8;
+    memory.raw_fill(?foreign[0], 0x5a, 40);
+    if (answer(?listener, ?request, ?foreign[0], 40).action != ACTION_RETRY) { ret 4; }
+    request.require_retry = false;
+    val stranger: Result = answer(?listener, ?request, ?foreign[0], 40);
+    if (stranger.action != ACTION_ACCEPT || stranger.peer_validated) { ret 5; }
+
+    # an address token proves its address from any port, and no other address
+    var kept: [token.TOKEN_SIZE]u8;
+    if (issue_address_token(?listener, peer, clock.instant(10), 7, ?kept[0],
+        token.TOKEN_SIZE).status != token.STATUS_OK) { ret 6; }
+    request.require_retry = true;
+    request.peer.port     = 61000;
+    val returned: Result = answer(?listener, ?request, ?kept[0], token.TOKEN_SIZE);
+    if (returned.action != ACTION_ACCEPT || !returned.peer_validated) { ret 7; }
+    request.peer = ip.endpoint(203, 0, 113, 1, 55000);
+    if (answer(?listener, ?request, ?kept[0], token.TOKEN_SIZE).action != ACTION_RETRY) { ret 8; }
+
+    # a Retry's token is held to its port, and is dropped when it does not prove it
+    var answered: [token.TOKEN_SIZE]u8;
+    if (token.seal_scoped(?token_manager, 533, token.PURPOSE_RETRY, peer, test_id(1), test_id(1),
+        clock.instant(10), 8, ?answered[0], token.TOKEN_SIZE).status != token.STATUS_OK) { ret 9; }
+    request.peer = ip.endpoint(198, 51, 100, 8, 61000);
+    if (answer(?listener, ?request, ?answered[0], token.TOKEN_SIZE).action != ACTION_DROP) { ret 10; }
+    request.peer = peer;
+    val retried: Result = answer(?listener, ?request, ?answered[0], token.TOKEN_SIZE);
+    if (retried.action != ACTION_ACCEPT || !retried.peer_validated
+        || admission.snapshot(?admission_manager).reserved != 0) { ret 11; }
     ct.zeroize(?key[0], 32);
     ret 0;
 }
