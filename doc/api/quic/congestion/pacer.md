@@ -43,6 +43,9 @@ pub rec Config {
     maximum_burst:     u64;
     gain_numerator:    u32;
     gain_denominator:  u32;
+    # how long the pacing rate may be sent ahead of time. 0 holds every burst to
+    # maximum_burst
+    quantum_ns: u64;
 }
 ```
 
@@ -50,10 +53,13 @@ pub rec Config {
 
 ```mach
 pub rec State {
-    config:                 Config;
-    congestion_window:      u64;
-    smoothed_rtt_ns:        u64;
-    last_update_ns:         u64;
+    config:            Config;
+    congestion_window: u64;
+    smoothed_rtt_ns:   u64;
+    last_update_ns:    u64;
+    # bytes per nanosecond, and the most that leaves back to back
+    rate:                   f64;
+    burst:                  f64;
     budget:                 f64;
     generation:             u64;
     outstanding_generation: u64;

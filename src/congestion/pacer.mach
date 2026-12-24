@@ -17,18 +17,27 @@ pub val PUBLISH_ERROR: u8 = 4;
 val MAX_EXACT_VALUE: u64 = 9007199254740992;
 val MAX_UDP_PAYLOAD: u64 = 65527;
 
+# what quic stacks and linux tcp send per wake on a fast path
+val QUANTUM_NS: u64 = 1_000_000;
+
 pub rec Config {
     max_datagram_size: u64;
     maximum_burst:     u64;
     gain_numerator:    u32;
     gain_denominator:  u32;
+    # how long the pacing rate may be sent ahead of time. 0 holds every burst to
+    # maximum_burst
+    quantum_ns: u64;
 }
 
 pub rec State {
-    config:                 Config;
-    congestion_window:      u64;
-    smoothed_rtt_ns:        u64;
-    last_update_ns:         u64;
+    config:            Config;
+    congestion_window: u64;
+    smoothed_rtt_ns:   u64;
+    last_update_ns:    u64;
+    # bytes per nanosecond, and the most that leaves back to back
+    rate:                   f64;
+    burst:                  f64;
     budget:                 f64;
     generation:             u64;
     outstanding_generation: u64;
@@ -91,6 +100,7 @@ pub fun default_config(max_datagram_size: u64, initial_window: u64) Config {
     config.maximum_burst     = initial_window;
     config.gain_numerator    = 5;
     config.gain_denominator  = 4;
+    config.quantum_ns        = QUANTUM_NS;
     ret config;
 }
 
@@ -99,18 +109,27 @@ pub fun init(config: Config, congestion_window: u64, smoothed_rtt_ns: u64, now_n
     state.config = config;
     if (!valid_config(config) || congestion_window < config.max_datagram_size ||
         congestion_window > MAX_EXACT_VALUE || smoothed_rtt_ns == 0) { ret state; }
-    state.congestion_window = congestion_window;
-    state.smoothed_rtt_ns   = smoothed_rtt_ns;
-    state.last_update_ns    = now_ns;
-    state.budget            = minimum(config.maximum_burst, congestion_window)::f64;
-    state.generation        = 1;
-    state.valid             = true;
+    retune(?state, congestion_window, smoothed_rtt_ns);
+    state.last_update_ns = now_ns;
+    state.budget         = state.burst;
+    state.generation     = 1;
+    state.valid          = true;
     ret state;
 }
 
-fun rate(state: *State) f64 {
-    ret state.congestion_window::f64 * state.config.gain_numerator::f64 /
-        (state.smoothed_rtt_ns::f64 * state.config.gain_denominator::f64);
+# takes the window and the round trip the budget grows by from here on. the
+# burst is what the rate sends in a quantum, so a fast path is not held to one
+# initial window for every wake. it never falls below the configured burst nor
+# exceeds the window
+fun retune(state: *State, congestion_window: u64, smoothed_rtt_ns: u64) {
+    state.congestion_window = congestion_window;
+    state.smoothed_rtt_ns   = smoothed_rtt_ns;
+    state.rate              = congestion_window::f64 * state.config.gain_numerator::f64 /
+        (smoothed_rtt_ns::f64 * state.config.gain_denominator::f64);
+    state.burst = state.config.maximum_burst::f64;
+    val paced: f64 = state.rate * state.config.quantum_ns::f64;
+    if (paced > state.burst)                  { state.burst = paced; }
+    if (state.burst > congestion_window::f64) { state.burst = congestion_window::f64; }
 }
 
 fun advance(state: *State, now_ns: u64, congestion_window: u64, smoothed_rtt_ns: u64) u8 {
@@ -119,13 +138,13 @@ fun advance(state: *State, now_ns: u64, congestion_window: u64, smoothed_rtt_ns:
         smoothed_rtt_ns == 0) { ret ERROR_CONFIG; }
     val elapsed: u64 = now_ns - state.last_update_ns;
     if (elapsed > 0) {
-        state.budget = state.budget + elapsed::f64 * rate(state);
+        state.budget         = state.budget + elapsed::f64 * state.rate;
+        state.last_update_ns = now_ns;
     }
-    state.congestion_window = congestion_window;
-    state.smoothed_rtt_ns   = smoothed_rtt_ns;
-    state.last_update_ns    = now_ns;
-    val cap: f64 = minimum(state.config.maximum_burst, congestion_window)::f64;
-    if (state.budget > cap) { state.budget = cap; }
+    if (congestion_window != state.congestion_window || smoothed_rtt_ns != state.smoothed_rtt_ns) {
+        retune(state, congestion_window, smoothed_rtt_ns);
+    }
+    if (state.budget > state.burst) { state.budget = state.burst; }
     ret ERROR_NONE;
 }
 
@@ -173,8 +192,8 @@ pub fun reconfigure(state: *State, config: Config, now_ns: u64,
         ret result;
     }
     next.config = config;
-    val cap: f64 = minimum(config.maximum_burst, congestion_window)::f64;
-    if (next.budget > cap) { next.budget = cap; }
+    retune(?next, congestion_window, smoothed_rtt_ns);
+    if (next.budget > next.burst) { next.budget = next.burst; }
     next.generation   = next_generation(next.generation);
     state[0]          = next;
     result.ok         = true;
@@ -202,15 +221,14 @@ pub fun schedule(state: *State, now_ns: u64, congestion_window: u64, smoothed_rt
     result.ready_at_ns       = now_ns;
     # the budget never exceeds its cap, so a packet larger than the cap is
     # ready once the budget is full
-    val needed: f64 = minimum(packet_bytes,
-        minimum(next.config.maximum_burst, next.congestion_window))::f64;
+    var needed: f64 = packet_bytes::f64;
+    if (needed > next.burst) { needed = next.burst; }
     if (ack_only || next.budget >= needed) {
         result.ready = true;
     }
     or {
-        val pacing_rate: f64 = rate(?next);
-        if (pacing_rate <= 0.0) { ret schedule_error(ERROR_CONFIG); }
-        val delay: f64 = (needed - next.budget) / pacing_rate;
+        if (next.rate <= 0.0) { ret schedule_error(ERROR_CONFIG); }
+        val delay: f64 = (needed - next.budget) / next.rate;
         if (delay >= (0 - 1::u64)::f64) { ret schedule_error(ERROR_OVERFLOW); }
         var delay_ns: u64 = delay::u64;
         if (delay_ns::f64 < delay)            { delay_ns = delay_ns + 1; }
