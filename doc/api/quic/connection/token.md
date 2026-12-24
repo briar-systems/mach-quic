@@ -28,7 +28,9 @@ Uses types from [`quic.connection.ownership`](ownership.md), [`quic.packet.packe
 | :--- | :--- |
 | [`ranges`](#ranges) | writes the manager and every directory it owns |
 | [`initialize`](#initialize) | replay storage draws on `backing` for the manager's whole life and is released to it by finish_close |
-| [`lease_listener`](#lease_listener), [`release_listener`](#release_listener), [`rotate`](#rotate), [`rotate_scoped`](#rotate_scoped), [`seal`](#seal), [`seal_scoped`](#seal_scoped), [`open`](#open), [`open_scoped`](#open_scoped), [`commit`](#commit), [`commit_scoped`](#commit_scoped), [`cancel`](#cancel), [`cancel_scoped`](#cancel_scoped), [`begin_close`](#begin_close), [`finish_close`](#finish_close), [`snapshot`](#snapshot-1) | |
+| [`lease_listener`](#lease_listener), [`release_listener`](#release_listener), [`rotate`](#rotate), [`rotate_scoped`](#rotate_scoped) | |
+| [`retry_form`](#retry_form) | whether a token reads as a Retry's from this library, authentic or not |
+| [`seal`](#seal), [`seal_scoped`](#seal_scoped), [`open`](#open), [`open_scoped`](#open_scoped), [`commit`](#commit), [`commit_scoped`](#commit_scoped), [`cancel`](#cancel), [`cancel_scoped`](#cancel_scoped), [`begin_close`](#begin_close), [`finish_close`](#finish_close), [`snapshot`](#snapshot-1) | |
 
 ---
 
@@ -236,6 +238,20 @@ pub fun rotate(manager: *Manager, generation: u64, key: crypto.contracts.SecretB
 pub fun rotate_scoped(manager: *Manager, listener_source: u64, generation: u64,
     key: crypto.contracts.SecretBytes) bool
 ```
+
+### retry_form
+
+```mach
+pub fun retry_form(input: *u8, length: usize) bool
+```
+
+whether a token reads as a Retry's from this library, authentic or not
+
+| Parameter | |
+| :--- | :--- |
+| `input` | the token |
+| `length` | its length |
+| **returns** | whether it has the form of a Retry token |
 
 ### seal
 

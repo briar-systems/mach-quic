@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.32.2] - 2026-12-24
+
 ### Added
 
 - `listener.Request.require_retry` asks for a Retry for one Initial, beside the listener's own setting, and `listener.Result.peer_validated` tells whether a token proved the address of an accepted one (#338).
