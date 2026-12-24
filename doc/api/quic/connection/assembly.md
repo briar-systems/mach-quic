@@ -54,15 +54,17 @@ Uses types from [`quic.connection.cid`](cid.md), [`quic.connection.core`](core.m
 | `H3_CRITICAL_STREAMS_PER_PEER` | `usize` | `3` |  |
 | `H3_REQUEST_STREAMS` | `usize` | `8` |  |
 | `STREAM_CAPACITY` | `usize` | `16` |  |
-| `STREAM_STRIDE` | `usize` | `4096` |  |
-| `STREAM_WINDOW` | `usize` | `STREAM_CAPACITY * STREAM_STRIDE` |  |
-| `STREAM_ATTEMPT_CAPACITY` | `usize` | `STREAM_CAPACITY * 2` |  |
 | `DATAGRAM_CAPACITY` | `usize` | `4` |  |
 | `DATAGRAM_STRIDE` | `usize` | `1200` |  |
 | `CONNECTION_ID_CAPACITY` | `usize` | `binding_api.ROUTING_ID_CAPACITY` |  |
-| `OWNER_CAPACITY` | `usize` | `16` |  |
 | `TOKEN_CAPACITY` | `usize` | `512` |  |
 | `PARAMETER_CAPACITY` | `usize` | `512` |  |
+| `STREAM_SEND_FLOOR` | `usize` | `4096` | bytes every stream may hold written and unacknowledged however much the others hold |
+| `MAX_STREAM_DATA` | `usize` | `chunks_api.WINDOW` | the most a stream may buffer either way, and all of them together |
+| `MAX_DATA` | `usize` | `STREAM_CAPACITY * MAX_STREAM_DATA` |  |
+| `RECEIVE_STREAM_DATA` | `usize` | `256 * 1024` | what default_config allows |
+| `RECEIVE_DATA` | `usize` | `512 * 1024` |  |
+| `SEND_DATA` | `usize` | `1024 * 1024` |  |
 | `STAGE_OK` | `Stage` | `0` |  |
 | `STAGE_CONFIG` | `Stage` | `1` |  |
 | `STAGE_STREAMS` | `Stage` | `2` |  |
@@ -185,10 +187,14 @@ pub rec Config {
     drain_timeout:               std.chrono.duration.Duration;
     peer_bidirectional_streams:  u64;
     peer_unidirectional_streams: u64;
-    receive_max_data:            u64;
-    receive_stream_data:         u64;
-    active_connection_id_limit:  u64;
-    max_datagram_frame_size:     usize;
+    # the credit the peer gets, on all streams together and on each
+    receive_max_data:    u64;
+    receive_stream_data: u64;
+    # the most stream data kept written and unacknowledged. below it, what is
+    # kept follows the congestion window
+    send_max_data:              u64;
+    active_connection_id_limit: u64;
+    max_datagram_frame_size:    usize;
     # when the handshake must have finished, on the monotonic clock
     tls_deadline:                opt[std.chrono.time.Instant];
     entropy_context_size:        usize;

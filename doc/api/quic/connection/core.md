@@ -6,7 +6,7 @@ serialized QUIC connection engine with split public and secret state
 
 Source: [`src/connection/core.mach`](../../../../src/connection/core.mach)
 
-Uses types from [`quic.congestion.pacer`](../congestion/pacer.md), [`quic.connection.cid`](cid.md), [`quic.connection.handshake`](handshake.md), [`quic.connection.negotiation`](negotiation.md), [`quic.connection.ownership`](ownership.md), [`quic.crypto.protection`](../crypto/protection.md), [`quic.frame.frame`](../frame/frame.md), [`quic.packet.packet`](../packet/packet.md), [`quic.path.path`](../path/path.md), [`quic.recovery.ack`](../recovery/ack.md), [`quic.recovery.recovery`](../recovery/recovery.md), [`quic.storage.chunks`](../storage/chunks.md), [`quic.storage.ranges`](../storage/ranges.md), [`quic.storage.source`](../storage/source.md), [`quic.stream.datagram`](../stream/datagram.md), [`quic.stream.stream`](../stream/stream.md), [`quic.transport`](../transport.md), [`quic.transport_parameters`](../transport_parameters.md).
+Uses types from [`quic.connection.cid`](cid.md), [`quic.connection.handshake`](handshake.md), [`quic.connection.negotiation`](negotiation.md), [`quic.connection.ownership`](ownership.md), [`quic.crypto.protection`](../crypto/protection.md), [`quic.frame.frame`](../frame/frame.md), [`quic.packet.packet`](../packet/packet.md), [`quic.path.path`](../path/path.md), [`quic.recovery.ack`](../recovery/ack.md), [`quic.recovery.recovery`](../recovery/recovery.md), [`quic.storage.chunks`](../storage/chunks.md), [`quic.storage.flight`](../storage/flight.md), [`quic.storage.ranges`](../storage/ranges.md), [`quic.storage.source`](../storage/source.md), [`quic.stream.datagram`](../stream/datagram.md), [`quic.stream.stream`](../stream/stream.md), [`quic.transport`](../transport.md), [`quic.transport_parameters`](../transport_parameters.md).
 
 | Type | | |
 | :--- | :--- | :--- |
@@ -14,7 +14,7 @@ Uses types from [`quic.congestion.pacer`](../congestion/pacer.md), [`quic.connec
 | [`View`](#view) | `rec` |  |
 | [`Config`](#config) | `rec` |  |
 | [`OwnerToken`](#ownertoken) | `uni` |  |
-| [`Owner`](#owner) | `rec` |  |
+| [`Owner`](#owner) | `rec` | what a sent packet carries, kept until it is acknowledged or lost |
 | [`Storage`](#storage) | `rec` |  |
 | [`SecretStorage`](#secretstorage) | `rec` |  |
 | [`Secrets`](#secrets) | `rec` |  |
@@ -81,9 +81,6 @@ Uses types from [`quic.congestion.pacer`](../congestion/pacer.md), [`quic.connec
 | `OWNER_NEW_CID` | `OwnerKind` | `11` |  |
 | `OWNER_NEW_TOKEN` | `OwnerKind` | `12` |  |
 | `OWNER_MTU_PROBE` | `OwnerKind` | `13` |  |
-| `OWNER_FREE` | `u8` | `0` |  |
-| `OWNER_PREPARED` | `u8` | `1` |  |
-| `OWNER_SENT` | `u8` | `2` |  |
 | `INIT_OK` | `InitReason` | `0` |  |
 | `INIT_ARGUMENT` | `InitReason` | `1` |  |
 | `INIT_STORAGE_CAPACITY` | `InitReason` | `2` |  |
@@ -165,31 +162,20 @@ pub uni OwnerToken {
 
 ```mach
 pub rec Owner {
-    owner:          u64;
-    generation:     u64;
-    packet_number:  u64;
-    bytes:          usize;
-    space:          u8;
-    level:          quic.connection.handshake.Level;
-    kind:           OwnerKind;
-    state:          u8;
-    ack_generation: u64;
+    packet_number: u64;
+    bytes:         usize;
     # the token of the one frame this owner carries, read only under its kind
-    token:                 OwnerToken;
-    path:                  quic.path.path.Handle;
-    path_send:             quic.path.path.SendToken;
-    pacer:                 quic.congestion.pacer.Schedule;
-    ack_largest:           u64;
-    send_generation:       u64;
-    ack_update_generation: u64;
-    ack_eliciting:         bool;
-    in_flight:             bool;
-    growth_permitted:      bool;
-    pto_probe:             bool;
-    include_ping:          bool;
-    minimum_datagram_size: u16;
+    token: OwnerToken;
+    # of no source once the path manager gave the path up
+    path:        quic.path.path.Handle;
+    ack_largest: u64;
+    kind:        OwnerKind;
+    level:       quic.connection.handshake.Level;
+    space:       u8;
 }
 ```
+
+what a sent packet carries, kept until it is acknowledged or lost
 
 ### Storage
 
@@ -205,16 +191,9 @@ pub rec Storage {
     close_reason_capacity:         usize;
     frame_ack_ranges:              *quic.frame.frame.AckRange;
     frame_ack_capacity:            usize;
-    recovery_events:               *quic.recovery.recovery.Event;
-    recovery_event_capacity:       usize;
-    recovery_initial:              quic.recovery.recovery.HistoryStorage;
-    recovery_handshake:            quic.recovery.recovery.HistoryStorage;
-    recovery_application:          quic.recovery.recovery.HistoryStorage;
     ack_initial:                   quic.recovery.ack.SpaceStorage;
     ack_handshake:                 quic.recovery.ack.SpaceStorage;
     ack_application:               quic.recovery.ack.SpaceStorage;
-    owners:                        *Owner;
-    owner_capacity:                usize;
     peer_extensions:               *quic.transport_parameters.Parameter;
     peer_extension_capacity:       usize;
     peer_extension_bytes:          *u8;
@@ -228,8 +207,8 @@ pub rec Storage {
     # storage, all of which the core lets go once the handshake is confirmed.
     # nil when the caller lends that storage for the connection's lifetime
     handshake_block: *quic.storage.chunks.Block;
-    # where the core takes chunks for owners and packet histories that the
-    # caller leaves nil, holding them only while packets are in flight
+    # where the core takes chunks for owners and packet histories, holding them
+    # only while packets are in flight
     chunk_source: quic.storage.ranges.Source;
 }
 ```
@@ -324,9 +303,9 @@ pub rec InitResult {
 
 `reason_kind` and the two indices are only populated for the ownership
 reasons. an index is a position in the range list the named check built:
-INIT_STORAGE_* index the twenty-three owned storage ranges, INIT_COMPONENT_*
-and INIT_PROVIDER_RANGES index the sixty-three component ranges, whose first
-twenty-three entries are the storage ranges in the same order. for a
+INIT_STORAGE_* index the STORAGE_RANGES owned storage ranges, INIT_COMPONENT_*
+and INIT_PROVIDER_RANGES index the component ranges, whose first entries are
+the storage ranges in the same order. for a
 _BORROWED reason `reason_first` is instead the borrowed range's own index and
 `reason_second` is the owned range it collided with
 
@@ -341,13 +320,8 @@ pub rec Core {
     streams:     *quic.stream.stream.Manager;
     datagrams:   *quic.stream.datagram.Queue;
     negotiation: quic.connection.negotiation.Client;
-    # the live owner table: lent for the lifetime, or a chunk held while any
-    # owner is active, and nil with no capacity otherwise
-    owners:                     *Owner;
-    owner_capacity:             usize;
-    owners_active:              usize;
-    owner_block:                quic.storage.chunks.Block;
-    history_blocks:             [3]quic.storage.chunks.Block;
+    # the packets in flight, under numbers recovery reports them back by
+    owners:                     quic.storage.flight.Flight[Owner];
     recovery_state:             quic.recovery.recovery.Recovery;
     acknowledgements:           quic.recovery.ack.Tracker;
     peer_parameters:            quic.transport_parameters.Parameters;
@@ -364,7 +338,6 @@ pub rec Core {
     send_max_udp_payload:      usize;
     idle_timeout_ns:           u64;
     next_owner:                u64;
-    next_owner_slot:           usize;
     last_received_ns:          u64;
     last_activity_ns:          u64;
     last_now_ns:               u64;
@@ -406,9 +379,11 @@ pub rec Core {
     # the provider's last poll ended waiting for input, so without new crypto
     # or a wake its next poll hands over nothing
     handshake_quiet: bool;
-    # the pool refused a chunk a send needed and has not woken the account
-    # since, so sends that need one wait for storage_ready
+    # a chunk a send needed was refused, so sends that need one wait until the
+    # pool wakes the account or the connection holds less than `refused_held`,
+    # as only that makes room when its own budget is what ran out
     send_refused: bool;
+    refused_held: usize;
     # the handshake handed everything over and holds no memory
     handshake_settled: bool;
     # the last generate found nothing to send and nothing has changed since:

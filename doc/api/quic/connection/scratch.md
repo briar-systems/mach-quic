@@ -11,7 +11,7 @@ corrupt the first. the core leaves no secret byte behind when a call returns
 
 Source: [`src/connection/scratch.mach`](../../../../src/connection/scratch.mach)
 
-Uses types from [`quic.frame.frame`](../frame/frame.md), [`quic.recovery.recovery`](../recovery/recovery.md).
+Uses types from [`quic.frame.frame`](../frame/frame.md).
 
 | Type | | |
 | :--- | :--- | :--- |
@@ -32,7 +32,6 @@ Uses types from [`quic.frame.frame`](../frame/frame.md), [`quic.recovery.recover
 | :--- | :--- | :--- | :--- |
 | `PAYLOAD` | `usize` | `1500` | the largest UDP payload a connection handles |
 | `ACK_RANGES` | `usize` | `32` |  |
-| `EVENTS` | `usize` | `32` |  |
 
 ## Types
 
@@ -45,7 +44,6 @@ pub rec Scratch {
     receive_decoded:  [PAYLOAD]u8;
     send_plaintext:   [PAYLOAD]u8;
     frame_ack_ranges: [ACK_RANGES]quic.frame.frame.AckRange;
-    recovery_events:  [EVENTS]quic.recovery.recovery.Event;
 }
 ```
 

@@ -2,6 +2,21 @@
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking:** a connection sends as much as its congestion window allows (#321). The owner table, the packet histories and the stream attempts grow a chunk at a time while packets are in flight and hold nothing when none are. Before, they held 16 packets, so at most 16 went out in a round trip. The connection's account bounds them, and a refused chunk is backpressure. Finding the owner of a packet, a stream attempt or a free place for either no longer searches the table.
+- **Breaking:** a stream is no longer held to 4 KiB each way (#321). `default_config` grants the peer 256 KiB on a stream and 512 KiB on the connection. Written data is kept up to twice the congestion window, within the new `Config.send_max_data` (1 MiB by default), and every stream may keep 4 KiB whatever the others hold. `receive_stream_data` can be raised to `assembly.MAX_STREAM_DATA` and `receive_max_data` and `send_max_data` to `assembly.MAX_DATA`. The default budgets of an account grow with them, to 418 chunks to send and 185 to receive. What an idle connection holds does not.
+- **Breaking:** `assembly.STREAM_STRIDE`, `STREAM_WINDOW`, `STREAM_ATTEMPT_CAPACITY` and `OWNER_CAPACITY` are gone. So are the table and event fields of `core.Storage`, `stream.Storage.attempts` and `attempt_capacity`, `recovery.HistoryStorage`, `lend_history`, `reclaim_history` and `ERROR_EVENT_CAPACITY`. `stream.Storage` gains `send_window_limit`. `recovery.init` takes a chunk source, and what an acknowledgement or a timeout settles is read one event at a time with `recovery.next_event`.
+- The congestion window grows for a whole acknowledgement when it was what held sending back, or was half full in slow start (#321). Before, only the packet that filled the window counted.
+
+### Added
+
+- `quic.storage.flight`, a table of what is in flight that takes and gives back pool chunks as it grows and shrinks (#321).
+
+### Fixed
+
+- A probe timeout sends its probe whatever frame is next (#321). Before, a waiting control frame, connection ID or path MTU probe was held to a full congestion window and the probe behind it never went out.
+
 ## [0.31.0] - 2026-12-23
 
 ### Changed

@@ -5,6 +5,7 @@
 | Module | |
 | :--- | :--- |
 | [`chunks`](chunks.md) | the pool chunks holding one byte sequence, such as a stream direction or a crypto level, kept sorted by chunk number (offset >> SHIFT) |
+| [`flight`](flight.md) | records of what is in flight, each under a key of its own |
 | [`heap`](heap.md) | growable min-heap of slot indices ordered by a u64 key |
 | [`index`](index.md) | open-addressed hash index from a keyed hash to a slot index |
 | [`limited`](limited.md) | a strict test allocator with a live-byte budget and refusable releases |
