@@ -4338,7 +4338,7 @@ pub fun pending_output(core: *Core, secrets: *Secrets, now_ns: u64) bool {
 
 # the receive generation whose update this ack reports, or zero. rfc 9001 6.5:
 # a peer may update again only once we acknowledged its update from packets
-# protected with the keys it asked for
+# protected with the keys it asked for, or newer ones
 fun pending_update_generation(core: *Core, secrets: *Secrets, space: u8,
     largest: u64) u64 {
     val receive: *protection.ReceiveKeys = ?secrets.application_receive;
@@ -4354,7 +4354,7 @@ fun pending_update_generation(core: *Core, secrets: *Secrets, space: u8,
 fun confirm_update_response(secrets: *Secrets, sending: *Sending) bool {
     val receive: *protection.ReceiveKeys = ?secrets.application_receive;
     if (sending.ack_update_generation == 0 ||
-        sending.send_generation != sending.ack_update_generation ||
+        sending.send_generation < sending.ack_update_generation ||
         receive.state != protection.STATE_ACTIVE ||
         receive.generation != sending.ack_update_generation ||
         receive.update_response_confirmed) { ret true; }
