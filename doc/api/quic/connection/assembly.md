@@ -32,6 +32,8 @@ Uses types from [`quic.connection.cid`](cid.md), [`quic.connection.core`](core.m
 | :--- | :--- |
 | [`default_config`](#default_config) | |
 | [`apply_server_acceptance`](#apply_server_acceptance) | applies the listener's complete acceptance as one configuration transaction |
+| [`send_budget`](#send_budget) | the most bytes a connection made with `config` ever holds on its send lane: what is written and not yet acknowledged, the stream records, and the tables of what is in flight |
+| [`receive_budget`](#receive_budget) | the most bytes a connection made with `config` ever holds on its receive lane: what has arrived and is not yet read |
 | [`tls_lease`](#tls_lease) | the memory a tls engine for `c` must be initialized with, before init_client or init_server |
 | [`encode_parameters`](#encode_parameters) | the consumer needs these bytes before the connection exists, because its TLS engine carries them as the quic_transport_parameters extension |
 | [`routing_snapshot`](#routing_snapshot), [`route_at`](#route_at), [`route_valid`](#route_valid), [`connection_ids`](#connection_ids) | |
@@ -53,15 +55,16 @@ Uses types from [`quic.connection.cid`](cid.md), [`quic.connection.core`](core.m
 | `CRYPTO_PER_LEVEL` | `usize` | `4096` | crypto bytes a level may carry, each level holding at most one chunk |
 | `H3_CRITICAL_STREAMS_PER_PEER` | `usize` | `3` |  |
 | `H3_REQUEST_STREAMS` | `usize` | `8` |  |
-| `STREAM_CAPACITY` | `usize` | `16` |  |
+| `STREAM_CAPACITY` | `usize` | `16` | the streams default_config lets a connection hold open at once, and the most Config.stream_capacity may be |
+| `MAX_STREAM_CAPACITY` | `usize` | `stream_api.MAX_STREAMS` |  |
 | `DATAGRAM_CAPACITY` | `usize` | `4` |  |
 | `DATAGRAM_STRIDE` | `usize` | `1200` |  |
 | `CONNECTION_ID_CAPACITY` | `usize` | `binding_api.ROUTING_ID_CAPACITY` |  |
 | `TOKEN_CAPACITY` | `usize` | `512` |  |
 | `PARAMETER_CAPACITY` | `usize` | `512` |  |
 | `STREAM_SEND_FLOOR` | `usize` | `4096` | bytes every stream may hold written and unacknowledged however much the others hold |
-| `MAX_STREAM_DATA` | `usize` | `chunks_api.WINDOW` | the most a stream may buffer either way, and all of them together |
-| `MAX_DATA` | `usize` | `STREAM_CAPACITY * MAX_STREAM_DATA` |  |
+| `MAX_STREAM_DATA` | `usize` | `chunks_api.WINDOW` | the most a stream may buffer either way, and all of them together whatever the stream capacity |
+| `MAX_DATA` | `usize` | `16 * MAX_STREAM_DATA` |  |
 | `RECEIVE_STREAM_DATA` | `usize` | `256 * 1024` | what default_config allows |
 | `RECEIVE_DATA` | `usize` | `512 * 1024` |  |
 | `SEND_DATA` | `usize` | `1024 * 1024` |  |
@@ -184,7 +187,13 @@ pub rec Config {
     max_idle_timeout: std.chrono.duration.Duration;
     # the longest a closed connection is kept. it goes after three times the
     # pto when that is sooner
-    drain_timeout:               std.chrono.duration.Duration;
+    drain_timeout: std.chrono.duration.Duration;
+    # streams either side may have open at once, up to MAX_STREAM_CAPACITY. a
+    # record is held for each one open and none for the rest, but the budgets
+    # of the account grow with it, see send_budget and receive_budget
+    stream_capacity: usize;
+    # streams the peer may have open at once. with H3_CRITICAL_STREAMS_PER_PEER
+    # of this side's own they must fit the capacity
     peer_bidirectional_streams:  u64;
     peer_unidirectional_streams: u64;
     # the credit the peer gets, on all streams together and on each
@@ -314,6 +323,40 @@ pub fun apply_server_acceptance(config: *Config,
 
 applies the listener's complete acceptance as one configuration transaction.
 accepted must remain at a fixed address through parameter encoding and init
+
+### send_budget
+
+```mach
+pub fun send_budget(config: *Config) usize
+```
+
+the most bytes a connection made with `config` ever holds on its send lane:
+what is written and not yet acknowledged, the stream records, and the tables
+of what is in flight. every stream may keep STREAM_SEND_FLOOR beside
+send_max_data, so it grows by about 8 KiB for each stream of capacity
+
+send_budget, receive_budget, Config.tls_budget and the extra budgets are what
+the account is opened with, so together they are the most memory the
+connection can take from its source. it holds only what is in use, and past a
+budget a chunk is refused, which is backpressure
+
+| Parameter | |
+| :--- | :--- |
+| `config` | one that init accepts |
+
+### receive_budget
+
+```mach
+pub fun receive_budget(config: *Config) usize
+```
+
+the most bytes a connection made with `config` ever holds on its receive
+lane: what has arrived and is not yet read. it grows with receive_max_data
+and by 8 KiB for each stream of capacity. see send_budget
+
+| Parameter | |
+| :--- | :--- |
+| `config` | one that init accepts |
 
 ### tls_lease
 

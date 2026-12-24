@@ -51,19 +51,23 @@ pub val MAX_UDP_PAYLOAD: usize = scratch_api.PAYLOAD;
 pub val CRYPTO_PER_LEVEL:             usize = 4096;
 pub val H3_CRITICAL_STREAMS_PER_PEER: usize = 3;
 pub val H3_REQUEST_STREAMS:           usize = 8;
-pub val STREAM_CAPACITY:              usize = 16;
-pub val DATAGRAM_CAPACITY:            usize = 4;
-pub val DATAGRAM_STRIDE:              usize = 1200;
-pub val CONNECTION_ID_CAPACITY:       usize = binding_api.ROUTING_ID_CAPACITY;
-pub val TOKEN_CAPACITY:               usize = 512;
-pub val PARAMETER_CAPACITY:           usize = 512;
+# the streams default_config lets a connection hold open at once, and the most
+# Config.stream_capacity may be
+pub val STREAM_CAPACITY:        usize = 16;
+pub val MAX_STREAM_CAPACITY:    usize = stream_api.MAX_STREAMS;
+pub val DATAGRAM_CAPACITY:      usize = 4;
+pub val DATAGRAM_STRIDE:        usize = 1200;
+pub val CONNECTION_ID_CAPACITY: usize = binding_api.ROUTING_ID_CAPACITY;
+pub val TOKEN_CAPACITY:         usize = 512;
+pub val PARAMETER_CAPACITY:     usize = 512;
 
 # bytes every stream may hold written and unacknowledged however much the
 # others hold
 pub val STREAM_SEND_FLOOR: usize = 4096;
-# the most a stream may buffer either way, and all of them together
+# the most a stream may buffer either way, and all of them together whatever
+# the stream capacity
 pub val MAX_STREAM_DATA: usize = chunks_api.WINDOW;
-pub val MAX_DATA:        usize = STREAM_CAPACITY * MAX_STREAM_DATA;
+pub val MAX_DATA:        usize = 16 * MAX_STREAM_DATA;
 # what default_config allows. all of it is held only while data is
 pub val RECEIVE_STREAM_DATA: usize = 256 * 1024;
 pub val RECEIVE_DATA:        usize = 512 * 1024;
@@ -152,7 +156,13 @@ pub rec Config {
     max_idle_timeout: duration.Duration;
     # the longest a closed connection is kept. it goes after three times the
     # pto when that is sooner
-    drain_timeout:               duration.Duration;
+    drain_timeout: duration.Duration;
+    # streams either side may have open at once, up to MAX_STREAM_CAPACITY. a
+    # record is held for each one open and none for the rest, but the budgets
+    # of the account grow with it, see send_budget and receive_budget
+    stream_capacity: usize;
+    # streams the peer may have open at once. with H3_CRITICAL_STREAMS_PER_PEER
+    # of this side's own they must fit the capacity
     peer_bidirectional_streams:  u64;
     peer_unidirectional_streams: u64;
     # the credit the peer gets, on all streams together and on each
@@ -203,6 +213,7 @@ pub fun default_config(source: u64, local: ip.Endpoint,
     value.max_idle_timeout            = 30 * duration.SECOND;
     value.drain_timeout               = 3 * duration.SECOND;
     value.tls_deadline                = opt[time.Instant].none{};
+    value.stream_capacity             = STREAM_CAPACITY;
     value.peer_bidirectional_streams  = H3_REQUEST_STREAMS::u64;
     value.peer_unidirectional_streams = H3_CRITICAL_STREAMS_PER_PEER::u64;
     value.receive_max_data            = RECEIVE_DATA::u64;
@@ -354,6 +365,17 @@ fun parameter_role(role: transport_api.Role) u8 {
     ret transport_parameters.ROLE_SERVER;
 }
 
+# whether the capacity is one there may be, and holds the streams the peer is
+# offered beside this side's critical ones
+fun streams_fit(config: *Config) bool {
+    val capacity: u64 = config.stream_capacity::u64;
+    ret capacity <= MAX_STREAM_CAPACITY::u64 &&
+        config.peer_bidirectional_streams <= capacity &&
+        config.peer_unidirectional_streams <= capacity &&
+        config.peer_bidirectional_streams + config.peer_unidirectional_streams +
+        H3_CRITICAL_STREAMS_PER_PEER::u64 <= capacity;
+}
+
 fun config_valid(config: *Config, role: transport_api.Role) bool {
     if (config == nil || config.source == 0 || config.tls_budget == 0 ||
         config.account_handle == 0 ||
@@ -375,8 +397,7 @@ fun config_valid(config: *Config, role: transport_api.Role) bool {
         config.original_destination_length > packet.MAX_CONNECTION_ID ||
         config.active_connection_id_limit < 2 ||
         config.active_connection_id_limit > CONNECTION_ID_CAPACITY::u64 ||
-        config.peer_bidirectional_streams + config.peer_unidirectional_streams +
-        H3_CRITICAL_STREAMS_PER_PEER::u64 > STREAM_CAPACITY::u64 ||
+        !streams_fit(config) ||
         config.receive_stream_data == 0 ||
         config.receive_stream_data > MAX_STREAM_DATA::u64 ||
         config.receive_max_data == 0 ||
@@ -513,7 +534,7 @@ fun public_path_storage(storage: *Storage) path_api.Storage {
 
 fun public_stream_storage(c: *Connection, config: *Config) stream_api.Storage {
     ret stream_api.Storage{streams: nil,
-        stream_capacity:   STREAM_CAPACITY,
+        stream_capacity:   config.stream_capacity,
         chunks:            ?c.provider, account: ?c.account,
         send_buffer_limit: STREAM_SEND_FLOOR,
         send_window_limit: config.send_max_data::usize};
@@ -602,12 +623,10 @@ fun storage_ranges_valid(c: *Connection, config: *Config, storage: *Storage,
     ret true;
 }
 
-# chunks held against the send direction besides stream and crypto bytes and
-# the tables of what is in flight: the handshake block, the queued NEW_TOKEN,
-# the stream records and one secret chunk per handshake level's key contexts
-val CORE_BLOCKS: usize = 1 + TOKEN_CHUNKS +
-    (STREAM_CAPACITY + stream_api.RECORDS_PER_BLOCK - 1) / stream_api.RECORDS_PER_BLOCK +
-    core_api.LEVEL_CONTEXT_SLOTS;
+# chunks held against the send direction besides stream and crypto bytes, the
+# stream records and the tables of what is in flight: the handshake block, the
+# queued NEW_TOKEN and one secret chunk per handshake level's key contexts
+val CORE_BLOCKS: usize = 1 + TOKEN_CHUNKS + core_api.LEVEL_CONTEXT_SLOTS;
 
 # the packets a chunk of stream data takes, rounded up from full ones of the
 # smallest mtu
@@ -647,19 +666,57 @@ fun table_budget(config: *Config) usize {
         flight.chunks_for[stream_api.Attempt](packets) + 2;
 }
 
-# besides the data, each stream may hold its floor, one partly filled chunk,
-# and a spill each for its chunk list and its acknowledged and lost ranges
-fun send_budget(config: *Config) usize {
+# the streams that can hold more than two chunks of `bytes` of data at once,
+# and so need another for their chunk list. a shorter one needs a chunk only
+# when its data is in more than four pieces. past the budget that is refused,
+# and the bytes are sent again
+fun long_streams(config: *Config, bytes: u64) usize {
+    val chunks: usize = chunks_for(bytes);
+    if (chunks < config.stream_capacity) { ret chunks; }
+    ret config.stream_capacity;
+}
+
+# besides the data, each stream may hold its floor and one partly filled chunk,
+# and a long one a spill each for its chunk list and its acknowledged and lost
+# ranges
+fun send_chunks(config: *Config) usize {
     ret chunks_for(config.send_max_data) +
-        STREAM_CAPACITY * (chunks_for(STREAM_SEND_FLOOR::u64) + 1 + 3) +
+        config.stream_capacity * (chunks_for(STREAM_SEND_FLOOR::u64) + 1) +
+        long_streams(config, config.send_max_data) * 3 +
+        stream_api.record_chunks(config.stream_capacity) +
         table_budget(config) + CORE_BLOCKS + CRYPTO_BUDGET + datagram_budget(config);
 }
 
-# besides the data, each stream may hold one partly filled chunk, and a spill
-# each for its chunk list and its ranges
-fun receive_budget(config: *Config) usize {
-    ret chunks_for(config.receive_max_data) + STREAM_CAPACITY * (1 + 2) +
+# besides the data, each stream may hold a partly filled chunk at either end,
+# and a long one a spill each for its chunk list and its ranges
+fun receive_chunks(config: *Config) usize {
+    ret chunks_for(config.receive_max_data) + config.stream_capacity * 2 +
+        long_streams(config, config.receive_max_data) * 2 +
         CRYPTO_BUDGET + TOKEN_CHUNKS + datagram_budget(config);
+}
+
+# the most bytes a connection made with `config` ever holds on its send lane:
+# what is written and not yet acknowledged, the stream records, and the tables
+# of what is in flight. every stream may keep STREAM_SEND_FLOOR beside
+# send_max_data, so it grows by about 8 KiB for each stream of capacity
+#
+# send_budget, receive_budget, Config.tls_budget and the extra budgets are what
+# the account is opened with, so together they are the most memory the
+# connection can take from its source. it holds only what is in use, and past a
+# budget a chunk is refused, which is backpressure
+# ---
+# config: one that init accepts
+pub fun send_budget(config: *Config) usize {
+    ret send_chunks(config) * supply.BYTES;
+}
+
+# the most bytes a connection made with `config` ever holds on its receive
+# lane: what has arrived and is not yet read. it grows with receive_max_data
+# and by 8 KiB for each stream of capacity. see send_budget
+# ---
+# config: one that init accepts
+pub fun receive_budget(config: *Config) usize {
+    ret receive_chunks(config) * supply.BYTES;
 }
 
 # the default for Config.tls_budget, room for a handshake's records and
@@ -694,7 +751,7 @@ fun acquire_backing(c: *Connection, config: *Config, storage: *Storage,
     c.provider        = chunks;
     c.secret_provider = secret_chunks;
     if (!supply.open_connection(?c.provider, ?c.account, config.account_handle,
-        send_budget(config), receive_budget(config), config.tls_budget,
+        send_chunks(config), receive_chunks(config), config.tls_budget,
         config.chunk_reserve, config.extra_budgets, config.extra_lanes)) {
         var no_provider:        supply.Provider;
         var no_secret_provider: supply.SecretProvider;
@@ -1388,6 +1445,32 @@ test assembly__production_profile_encodes_bounded_h3_limits {
     config.send_max_data       = MAX_DATA::u64 + 1;
     if (encode_parameters(?config, transport_api.CLIENT,
         ?encoded[0], 512).ok) { ret 6; }
+    ret 0;
+}
+
+test assembly__the_stream_capacity_bounds_what_a_peer_is_offered_and_the_budgets {
+    var config: Config = default_config(994, ip.endpoint(192, 0, 2, 1, 4433),
+        ip.endpoint(192, 0, 2, 2, 4433));
+    # the budgets of a connection as default_config makes it
+    if (!streams_fit(?config) || send_budget(?config) != 434 * supply.BYTES ||
+        receive_budget(?config) != 201 * supply.BYTES) { ret 1; }
+    config.stream_capacity            = 106;
+    config.peer_bidirectional_streams = 100;
+    if (!streams_fit(?config)) { ret 2; }
+    config.peer_bidirectional_streams = 101;
+    if (streams_fit(?config)) { ret 3; }
+    # a sum that wraps does not fit
+    config.peer_bidirectional_streams = 0 - 1::u64;
+    if (streams_fit(?config)) { ret 4; }
+    config.peer_bidirectional_streams = 100;
+    config.stream_capacity            = MAX_STREAM_CAPACITY;
+    if (!streams_fit(?config)) { ret 5; }
+    # room for the floor of every stream, and not for a spill of each
+    val floors: usize = MAX_STREAM_CAPACITY * 2 * supply.BYTES;
+    if (send_budget(?config) < floors || send_budget(?config) > 2 * floors ||
+        receive_budget(?config) < floors || receive_budget(?config) > 2 * floors) { ret 6; }
+    config.stream_capacity = MAX_STREAM_CAPACITY + 1;
+    if (streams_fit(?config)) { ret 7; }
     ret 0;
 }
 

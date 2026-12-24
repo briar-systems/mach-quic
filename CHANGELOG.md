@@ -5,17 +5,25 @@
 ### Changed
 
 - **Breaking:** a connection sends as much as its congestion window allows (#321). The owner table, the packet histories and the stream attempts grow a chunk at a time while packets are in flight and hold nothing when none are. Before, they held 16 packets, so at most 16 went out in a round trip. The connection's account bounds them, and a refused chunk is backpressure. Finding the owner of a packet, a stream attempt or a free place for either no longer searches the table.
-- **Breaking:** a stream is no longer held to 4 KiB each way (#321). `default_config` grants the peer 256 KiB on a stream and 512 KiB on the connection. Written data is kept up to twice the congestion window, within the new `Config.send_max_data` (1 MiB by default), and every stream may keep 4 KiB whatever the others hold. `receive_stream_data` can be raised to `assembly.MAX_STREAM_DATA` and `receive_max_data` and `send_max_data` to `assembly.MAX_DATA`. The default budgets of an account grow with them, to 434 chunks to send and 185 to receive. What an idle connection holds does not.
+- **Breaking:** a stream is no longer held to 4 KiB each way (#321). `default_config` grants the peer 256 KiB on a stream and 512 KiB on the connection. Written data is kept up to twice the congestion window, within the new `Config.send_max_data` (1 MiB by default), and every stream may keep 4 KiB whatever the others hold. `receive_stream_data` can be raised to `assembly.MAX_STREAM_DATA` and `receive_max_data` and `send_max_data` to `assembly.MAX_DATA`. The default budgets of an account grow with them, to 434 chunks to send and 201 to receive. What an idle connection holds does not.
 - **Breaking:** `assembly.STREAM_STRIDE`, `STREAM_WINDOW`, `STREAM_ATTEMPT_CAPACITY` and `OWNER_CAPACITY` are gone. So are the table and event fields of `core.Storage`, `stream.Storage.attempts` and `attempt_capacity`, `recovery.HistoryStorage`, `lend_history`, `reclaim_history` and `ERROR_EVENT_CAPACITY`. `stream.Storage` gains `send_window_limit`. `recovery.init` takes a chunk source, and what an acknowledgement or a timeout settles is read one event at a time with `recovery.next_event`.
 - The congestion window grows for a whole acknowledgement when it was what held sending back, or was half full in slow start (#321). Before, only the packet that filled the window counted.
 - **Breaking:** a packet carries every frame that fits, up to sixteen (#322). An acknowledgement that is due goes out with the stream data that waits, one still held back joins a packet that goes anyway, and a long stream is sent in packets that are all full but the last. Before, each frame had a packet of its own and stream data stopped at every 4 KiB chunk edge.
 - **Breaking:** `core.Owner` describes a packet and no longer a frame. Its frames are `core.Carried` records that follow it in `Core.owners`, which holds `core.Record`, and an `OwnerToken` can hold the largest packet an acknowledgement reported (#322).
 - **Breaking:** `stream.prepare` and `prepare_control` count what they reserve as in flight at once, so several frames of one stream can be reserved together, and `cancel_prepared` puts one back as a loss would (#322). `Stream.has_prepared` and `Manager.control_prepared` are gone. `stream.Prepared` and `frame.Frame` gain `tail`, the bytes that lie in the next chunk.
+- **Breaking:** `Config.stream_capacity` sets how many streams a connection may have open at once, 16 by default and at most `assembly.MAX_STREAM_CAPACITY`, 1024 (#331). Before, 16 was the most there could be. A config that is not made by `default_config` must set it. An idle connection holds no more than before, and `assembly.Storage` is 208 bytes smaller.
+- The work for a received stream frame, a stream call, an accept, a flow control update and a packet to send no longer grows with the number of open streams (#331).
+- Streams with data to send take turns, a frame each (#331). Before, the stream with the lowest record sent all it had first, so a long response could hold back every other one.
+- A probe repeats the oldest stream frame in flight, where it repeated the stream with the lowest record (#331).
+- The receive budget counts a partly filled chunk at both ends of a stream's unread data, where it counted one (#331).
+- **Breaking:** `stream.Manager.records` and `queues` replace `record_blocks`, `record_live`, `accept_sequence` and the ready and blocked list fields (#331). `stream.RECORD_BLOCKS`, `RECORDS_PER_BLOCK`, `handle_at`, and `Stream.active`, `accept_sequence`, `max_stream_data_pending` and the list links are gone. `stream.Storage.stream_capacity` is at most `stream.MAX_STREAMS` for lent records too.
 
 ### Added
 
 - `quic.storage.flight`, a table of what is in flight that takes and gives back pool chunks as it grows and shrinks (#321).
 - `frame.data_length`, `ack.ack_waiting` and `flight.shares_block` (#322).
+- `assembly.send_budget` and `assembly.receive_budget`, the most bytes a connection made with a config can hold on each of quic's lanes (#331).
+- `quic.stream.table`, the open streams by record index and by stream ID, and `quic.stream.queue`, the queues they wait in (#331). `stream.first_to_send`, `next_to_send`, `first_to_probe` and `record_chunks`.
 
 ### Fixed
 

@@ -1,0 +1,518 @@
+# the streams a connection has open, each found by the index of its record and
+# by its stream ID
+#
+# records lie in runs. a run is one pool chunk, or a part of an array the
+# caller lent. it is taken only when every record in the runs held is in use,
+# and given back when the last one in it goes, so a table holds what is open
+# and not what it could hold. a record never moves while it is in use
+#
+# the directory says where each run is and which of its records are in use, and
+# it chains the records of a stream ID's bucket. it lies in the table itself up
+# to INLINE_RUNS runs, and in one pool chunk past them
+#
+# T is the record. the table reads its `id: u64` and keeps its `chain: Link`
+
+use quic.storage.ranges;
+use supply: quic.storage.source;
+
+use std.math.bits;
+use std.memory;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.size.usize;
+
+# the most records a table can be made for
+pub val MAX_RECORDS: usize = 1024;
+
+# no record
+pub val NONE: usize = 0xffffffffffffffff;
+
+# an index as records store it: 0 is no record, so a zeroed link is none
+pub def Link: u16;
+
+pub fun link_to(index: usize) Link {
+    if (index == NONE) { ret 0; }
+    ret (index + 1)::Link;
+}
+
+pub fun linked(link: Link) usize {
+    if (link == 0) { ret NONE; }
+    ret link::usize - 1;
+}
+
+# runs a directory names, and so the least records a run must hold is
+# MAX_RECORDS / RUNS, rounded up
+val RUNS:           usize = 192;
+val WORDS:          usize = RUNS / 64;
+val BUCKETS:        usize = 1024;
+val INLINE_RUNS:    usize = 4;
+val INLINE_BUCKETS: usize = 32;
+# a run's records in use are the bits of one u16, none in a run not held
+val RUN_RECORDS: usize = 16;
+
+rec Full {
+    runs:    [RUNS]*u8;
+    used:    [RUNS]u16;
+    buckets: [BUCKETS]Link;
+}
+
+rec Small {
+    runs:    [INLINE_RUNS]*u8;
+    used:    [INLINE_RUNS]u16;
+    buckets: [INLINE_BUCKETS]Link;
+}
+
+pub uni Directory {
+    small: Small;
+    spill: supply.Chunk;
+}
+
+# lent:     the caller's records, or nil to take runs from the pool
+# capacity: records there may be in use at once
+# count:    records in use
+# room:     records free in the runs held
+# spilled:  which of the two the directory is
+# held:     the runs held, a bit each
+# open:     those of them with a record free
+pub rec Table[T] {
+    lent:      *T;
+    capacity:  usize;
+    count:     usize;
+    room:      usize;
+    directory: Directory;
+    spilled:   bool;
+    held:      [WORDS]u64;
+    open:      [WORDS]u64;
+}
+
+# an empty table, which holds no chunk
+# ---
+# lent:     `capacity` records the table keeps to itself, or nil
+# capacity: at most MAX_RECORDS
+pub fun make[T](lent: *T, capacity: usize) Table[T] {
+    ret Table[T]{lent: lent, capacity: capacity};
+}
+
+# records one run holds. a pool chunk keeps its own identity behind them
+pub fun per_run[T]() usize {
+    val fits: usize = (supply.BYTES - $size_of(supply.Chunk)) / $size_of(T);
+    if (fits > RUN_RECORDS) { ret RUN_RECORDS; }
+    ret fits;
+}
+
+# the most chunks a table made for `capacity` records takes from the pool
+pub fun chunks_for[T](capacity: usize) usize {
+    val runs: usize = runs_for[T](capacity);
+    if (runs > INLINE_RUNS) { ret runs + 1; }
+    ret runs;
+}
+
+fun runs_for[T](capacity: usize) usize {
+    ret (capacity + per_run[T]() - 1) / per_run[T]();
+}
+
+fun full(spill: supply.Chunk) *Full {
+    ret spill.data::*Full;
+}
+
+fun runs[T](table: *Table[T]) **u8 {
+    if (table.spilled) { ret ?full(table.directory.spill).runs[0]; }
+    ret ?table.directory.small.runs[0];
+}
+
+fun used[T](table: *Table[T]) *u16 {
+    if (table.spilled) { ret ?full(table.directory.spill).used[0]; }
+    ret ?table.directory.small.used[0];
+}
+
+# the head of the chain `id` is in. streams of one kind have consecutive IDs,
+# so each kind starts at a quarter of its own and no two of them collide until
+# the kind wraps around. a peer that finishes every stream but the colliding
+# ones makes a chain as long as the table's count, at the cost of opening a
+# whole table of buckets for each
+fun bucket[T](table: *Table[T], id: u64) *Link {
+    var heads: *Link = ?table.directory.small.buckets[0];
+    var count: usize = INLINE_BUCKETS;
+    if (table.spilled) {
+        heads = ?full(table.directory.spill).buckets[0];
+        count = BUCKETS;
+    }
+    val home: usize = (id >> 2)::usize + (id & 3)::usize * (count / 4);
+    ret ?heads[home & (count - 1)];
+}
+
+fun has(words: *u64, bit: usize) bool {
+    ret ((words[bit / 64] >> (bit % 64)) & 1) != 0;
+}
+
+fun set(words: *u64, bit: usize) {
+    words[bit / 64] = words[bit / 64] | (1::u64 << (bit % 64));
+}
+
+fun unset(words: *u64, bit: usize) {
+    words[bit / 64] = words[bit / 64] & ~(1::u64 << (bit % 64));
+}
+
+# the first bit set at `from` or after it, or NONE
+fun next_set(words: *u64, from: usize) usize {
+    var word: usize = from / 64;
+    if (word >= WORDS) { ret NONE; }
+    var rest: u64 = (words[word] >> (from % 64)) << (from % 64);
+    for (rest == 0) {
+        word = word + 1;
+        if (word == WORDS) { ret NONE; }
+        rest = words[word];
+    }
+    ret word * 64 + bits.ctz(rest)::usize;
+}
+
+fun first_unset(words: *u64) usize {
+    var word: usize = 0;
+    for (word < WORDS) {
+        if (~words[word] != 0) { ret word * 64 + bits.ctz(~words[word])::usize; }
+        word = word + 1;
+    }
+    ret NONE;
+}
+
+# the records of `run` that lie past the capacity. they count as in use, and
+# only the last run has any
+fun absent[T](table: *Table[T], run: usize) u16 {
+    val per:   usize = per_run[T]();
+    val exist: usize = table.capacity - run * per;
+    if (exist >= per) { ret 0; }
+    ret (((1::u32 << per::u32) - 1) & ~((1::u32 << exist::u32) - 1))::u16;
+}
+
+fun full_mask[T]() u16 {
+    ret ((1::u32 << per_run[T]()::u32) - 1)::u16;
+}
+
+# where the record at `index` lies, in a run that is held
+fun place[T](table: *Table[T], index: usize) *T {
+    ret ?(runs[T](table)[index / per_run[T]()]::*T)[index % per_run[T]()];
+}
+
+# the record in use at `index`, or nil
+pub fun at[T](table: *Table[T], index: usize) *T {
+    if (index >= table.capacity) { ret nil; }
+    val run:  usize = index / per_run[T]();
+    val slot: usize = index - run * per_run[T]();
+    if (table.spilled) {
+        val large: *Full = full(table.directory.spill);
+        if (((large.used[run] >> slot::u16) & 1) == 0) { ret nil; }
+        ret ?(large.runs[run]::*T)[slot];
+    }
+    val small: *Small = ?table.directory.small;
+    if (run >= INLINE_RUNS || ((small.used[run] >> slot::u16) & 1) == 0) { ret nil; }
+    ret ?(small.runs[run]::*T)[slot];
+}
+
+# the index of the stream with `id`, or NONE
+pub fun find[T](table: *Table[T], id: u64) usize {
+    var index: usize = linked(@bucket[T](table, id));
+    for (index != NONE) {
+        val record: *T = place[T](table, index);
+        if (record.id == id) { ret index; }
+        index = linked(record.chain);
+    }
+    ret NONE;
+}
+
+# the first record in use at `index` or after it, or NONE
+pub fun next[T](table: *Table[T], index: usize) usize {
+    val per: usize = per_run[T]();
+    var run: usize = next_set(?table.held[0], index / per);
+    for (run != NONE) {
+        var skipped: usize = 0;
+        if (run == index / per) { skipped = index % per; }
+        val rest: u16 = (used[T](table)[run] & ~absent[T](table, run)) >> skipped::u16;
+        if (rest != 0) { ret run * per + skipped + bits.ctz(rest::u64)::usize; }
+        run = next_set(?table.held[0], run + 1);
+    }
+    ret NONE;
+}
+
+fun chain_in[T](table: *Table[T], index: usize) {
+    val record: *T    = place[T](table, index);
+    val head:   *Link = bucket[T](table, record.id);
+    record.chain = @head;
+    @head        = link_to(index);
+}
+
+fun chain_out[T](table: *Table[T], index: usize) {
+    val record: *T    = place[T](table, index);
+    var link:   *Link = bucket[T](table, record.id);
+    for (linked(@link) != index) { link = ?place[T](table, linked(@link)).chain; }
+    @link        = record.chain;
+    record.chain = 0;
+}
+
+# chains every record again, in the empty buckets of a directory just moved to
+fun chain_all[T](table: *Table[T]) {
+    var index: usize = next[T](table, 0);
+    for (index != NONE) {
+        chain_in[T](table, index);
+        index = next[T](table, index + 1);
+    }
+}
+
+# moves the directory to a chunk of its own
+fun spill[T](table: *Table[T], from: *ranges.Source) bool {
+    val got: supply.Taken = supply.take(from, supply.BYTES);
+    if (!got.ok) { ret false; }
+    val large: *Full = full(got.chunk);
+    val small: Small = table.directory.small;
+    memory.raw_zero(got.chunk.data, supply.BYTES);
+    memory.copy[*u8](?large.runs[0], ?small.runs[0], INLINE_RUNS);
+    memory.copy[u16](?large.used[0], ?small.used[0], INLINE_RUNS);
+    table.directory.spill = got.chunk;
+    table.spilled         = true;
+    chain_all[T](table);
+    ret true;
+}
+
+# moves the directory back into the table once no run past it is held
+fun shrink[T](table: *Table[T], from: *ranges.Source) {
+    if (!table.spilled || next_set(?table.held[0], INLINE_RUNS) != NONE) { ret; }
+    val chunk: supply.Chunk = table.directory.spill;
+    var small: Small;
+    memory.copy[*u8](?small.runs[0], ?full(chunk).runs[0], INLINE_RUNS);
+    memory.copy[u16](?small.used[0], ?full(chunk).used[0], INLINE_RUNS);
+    if (!supply.give(from, chunk)) { ret; }
+    table.directory.small = small;
+    table.spilled         = false;
+    chain_all[T](table);
+}
+
+# where a run taken from the pool keeps the chunk it is
+fun identity(data: *u8) *supply.Chunk {
+    ret (?data[supply.BYTES - $size_of(supply.Chunk)])::*supply.Chunk;
+}
+
+# takes the lowest run not held. false when there is none or the pool refuses,
+# with nothing changed but where the directory lies
+fun take_run[T](table: *Table[T], from: *ranges.Source) bool {
+    val run: usize = first_unset(?table.held[0]);
+    if (run >= runs_for[T](table.capacity))                             { ret false; }
+    if (run >= INLINE_RUNS && !table.spilled && !spill[T](table, from)) { ret false; }
+    var data: *u8 = nil;
+    if (table.lent != nil) { data = (?table.lent[run * per_run[T]()])::*u8; }
+    or {
+        val got: supply.Taken = supply.take(from, supply.BYTES);
+        if (!got.ok) { ret false; }
+        data            = got.chunk.data;
+        @identity(data) = got.chunk;
+    }
+    runs[T](table)[run] = data;
+    used[T](table)[run] = absent[T](table, run);
+    table.room          = table.room + minimum(per_run[T](),
+        table.capacity - run * per_run[T]());
+    set(?table.held[0], run);
+    set(?table.open[0], run);
+    ret true;
+}
+
+# gives back a run with no record in use
+fun give_run[T](table: *Table[T], from: *ranges.Source, run: usize) {
+    if (table.lent == nil &&
+        !supply.give(from, @identity(runs[T](table)[run]))) { ret; }
+    table.room          = table.room - minimum(per_run[T](), table.capacity - run * per_run[T]());
+    used[T](table)[run] = 0;
+    unset(?table.held[0], run);
+    unset(?table.open[0], run);
+}
+
+fun minimum(a: usize, b: usize) usize {
+    if (a < b) { ret a; }
+    ret b;
+}
+
+# holds the runs for `count` more records, each of which is then claimed. false
+# when that is past the capacity or the pool refuses a chunk, with none taken
+pub fun reserve[T](table: *Table[T], from: *ranges.Source, count: usize) bool {
+    if (count > table.capacity - table.count) { ret false; }
+    val before: [WORDS]u64 = table.held;
+    for (table.room < count) {
+        if (!take_run[T](table, from)) {
+            var run: usize = next_set(?table.held[0], 0);
+            for (run != NONE) {
+                if (!has(?before[0], run)) { give_run[T](table, from, run); }
+                run = next_set(?table.held[0], run + 1);
+            }
+            shrink[T](table, from);
+            ret false;
+        }
+    }
+    ret true;
+}
+
+# puts a record at the lowest index free and answers it. the caller has
+# reserved it
+pub fun claim[T](table: *Table[T], record: T) usize {
+    val run:  usize = next_set(?table.open[0], 0);
+    val mask: *u16  = ?used[T](table)[run];
+    val slot: usize = bits.ctz((~@mask)::u64)::usize;
+    @mask = @mask | (1::u16 << slot::u16);
+    if (@mask == full_mask[T]()) { unset(?table.open[0], run); }
+    table.room  = table.room - 1;
+    table.count = table.count + 1;
+    val index: usize = run * per_run[T]() + slot;
+    @place[T](table, index) = record;
+    chain_in[T](table, index);
+    ret index;
+}
+
+# frees the record in use at `index`, and gives its run back once that is empty
+pub fun drop[T](table: *Table[T], from: *ranges.Source, index: usize) {
+    val run:  usize = index / per_run[T]();
+    val mask: *u16  = ?used[T](table)[run];
+    chain_out[T](table, index);
+    @mask = @mask & ~(1::u16 << (index % per_run[T]())::u16);
+    set(?table.open[0], run);
+    table.room  = table.room + 1;
+    table.count = table.count - 1;
+    if (@mask == absent[T](table, run)) {
+        give_run[T](table, from, run);
+        shrink[T](table, from);
+    }
+}
+
+#[testing]
+rec Probe {
+    id:    u64;
+    chain: Link;
+    pad:   [600]u8;
+}
+
+#[testing]
+rec Fixture {
+    pool:    supply.TestPool;
+    account: supply.Account;
+}
+
+#[testing]
+fun open(fixture: *Fixture, budget: usize) bool {
+    ret supply.make_test(?fixture.pool, 256) &&
+        supply.open(?fixture.pool.provider, ?fixture.account, 1, budget, 0, 0);
+}
+
+#[testing]
+fun source(fixture: *Fixture) ranges.Source {
+    ret ranges.Source{provider: ?fixture.pool.provider, account: ?fixture.account,
+        lane: supply.SEND};
+}
+
+#[testing]
+fun put(table: *Table[Probe], from: *ranges.Source, id: u64) usize {
+    if (!reserve[Probe](table, from, 1)) { ret NONE; }
+    ret claim[Probe](table, Probe{id: id});
+}
+
+# whether exactly the IDs below `count` for which `kept` divides them are found
+#[testing]
+fun finds(table: *Table[Probe], count: u64, kept: u64) bool {
+    var id: u64 = 0;
+    for (id < count) {
+        val index: usize = find[Probe](table, id);
+        if ((index != NONE) != (id % kept == 0))               { ret false; }
+        if (index != NONE && at[Probe](table, index).id != id) { ret false; }
+        id = id + 1;
+    }
+    ret true;
+}
+
+test table__every_record_is_found_as_the_table_fills_empties_and_fills_again {
+    var fixture: Fixture;
+    if (!open(?fixture, 256)) { ret 1; }
+    var from:  ranges.Source = source(?fixture);
+    var table: Table[Probe]  = make[Probe](nil, MAX_RECORDS);
+    var id:    u64           = 0;
+    if (find[Probe](?table, 0) != NONE || at[Probe](?table, 0) != nil ||
+        next[Probe](?table, 0) != NONE) { ret 2; }
+    for (id < MAX_RECORDS::u64) {
+        # indices are handed out lowest first
+        if (put(?table, ?from, id)::u64 != id) { ret 3; }
+        id = id + 1;
+    }
+    if (put(?table, ?from, id) != NONE || table.count != MAX_RECORDS || table.room != 0 ||
+        supply.held(?fixture.account, supply.SEND) != chunks_for[Probe](MAX_RECORDS) ||
+        !finds(?table, MAX_RECORDS::u64, 1)) { ret 4; }
+    id = 0;
+    for (id < MAX_RECORDS::u64) {
+        if (id % 7 != 0) { drop[Probe](?table, ?from, find[Probe](?table, id)); }
+        id = id + 1;
+    }
+    if (!finds(?table, MAX_RECORDS::u64, 7)) { ret 5; }
+    # a walk visits what is left, in order
+    var index: usize = next[Probe](?table, 0);
+    id = 0;
+    for (index != NONE) {
+        if (at[Probe](?table, index).id != id) { ret 6; }
+        id    = id + 7;
+        index = next[Probe](?table, index + 1);
+    }
+    if (id < MAX_RECORDS::u64) { ret 7; }
+    # the places given up are taken again before another chunk is
+    val held: usize = supply.held(?fixture.account, supply.SEND);
+    val room: usize = table.room;
+    id = 0;
+    for (id < room::u64) {
+        if (put(?table, ?from, 8192 + id) == NONE) { ret 8; }
+        id = id + 1;
+    }
+    if (supply.held(?fixture.account, supply.SEND) != held ||
+        !finds(?table, MAX_RECORDS::u64, 7) || find[Probe](?table, 8192 + room::u64 - 1) == NONE) {
+        ret 9;
+    }
+    index = next[Probe](?table, 0);
+    for (index != NONE) {
+        drop[Probe](?table, ?from, index);
+        index = next[Probe](?table, index);
+    }
+    if (table.count != 0 || table.room != 0 || table.spilled ||
+        supply.held(?fixture.account, supply.SEND) != 0) { ret 10; }
+    ret 0;
+}
+
+test table__a_refusal_midway_takes_nothing {
+    var fixture: Fixture;
+    # six chunks hold five runs and the directory past the fourth
+    if (!open(?fixture, 6)) { ret 1; }
+    var from:  ranges.Source = source(?fixture);
+    var table: Table[Probe]  = make[Probe](nil, MAX_RECORDS);
+    val per:   usize         = per_run[Probe]();
+    if (put(?table, ?from, 0) != 0) { ret 2; }
+    if (reserve[Probe](?table, ?from, 5 * per) || table.spilled || table.room != per - 1 ||
+        supply.held(?fixture.account, supply.SEND) != 1 || !finds(?table, 8, 8)) { ret 3; }
+    if (!reserve[Probe](?table, ?from, 5 * per - 1) || !table.spilled ||
+        supply.held(?fixture.account, supply.SEND) != 6 || !finds(?table, 8, 8)) { ret 4; }
+    ret 0;
+}
+
+test table__a_lent_array_is_used_to_its_last_record_and_takes_no_run {
+    var fixture: Fixture;
+    if (!open(?fixture, 1)) { ret 1; }
+    var from:    ranges.Source = source(?fixture);
+    var records: [40]Probe;
+    var table:   Table[Probe]  = make[Probe](?records[0], 40);
+    var id:      u64           = 0;
+    for (id < 40) {
+        if (put(?table, ?from, id)::u64 != id || records[id::usize].id != id) { ret 2; }
+        id = id + 1;
+    }
+    # past the inline directory it takes the chunk of a larger one
+    if (put(?table, ?from, 40) != NONE || supply.held(?fixture.account, supply.SEND) != 1 ||
+        at[Probe](?table, 40) != nil || !finds(?table, 40, 1)) { ret 3; }
+    drop[Probe](?table, ?from, 39);
+    if (find[Probe](?table, 39) != NONE || next[Probe](?table, 39) != NONE ||
+        put(?table, ?from, 77) != 39) { ret 4; }
+    ret 0;
+}
+
+# the directory must fit its chunk, and name a run for every record there may be
+test table__the_directory_fits_one_chunk {
+    if ($size_of(Full) > supply.BYTES || RUNS % 64 != 0) { ret 1; }
+    ret 0;
+}

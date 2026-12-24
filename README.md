@@ -613,7 +613,7 @@ handshake has handed everything over, the adapter moves tls's established
 core out of the engine and the engine holds no memory.
 
 Memory per connection is measured two ways, and tests pin the chunks it holds.
-The fixed records are `assembly.Storage` at 8,536 bytes and `Connection` at 12,272,
+The fixed records are `assembly.Storage` at 8,328 bytes and `Connection` at 12,272,
 which includes tls's established core and the expanded 1-RTT key contexts
 (2,288 bytes to send, 4,784 to receive). On a live connection that has gone
 idle, an established connection with no streams holds no chunks at all, and
@@ -666,10 +666,31 @@ from the same `Config` rather than accepting a copy.
 A refusal reports the stage that rejected, and a refusal from the core carries
 the core's own `InitReason` and the offending ownership range indices.
 
-The default assembly profile admits sixteen streams (`STREAM_CAPACITY`). Its
-named HTTP/3 contract admits three local critical unidirectional streams, three
-peer critical unidirectional streams, and eight concurrent request streams. The
-data limits of one `Config` size the account's budgets and are the limits
+`Config.stream_capacity` is how many streams either side may have open at once,
+sixteen by default (`STREAM_CAPACITY`) and at most 1,024
+(`MAX_STREAM_CAPACITY`). The streams the peer is offered and three critical
+streams of this side's own must fit in it. The default profile's named HTTP/3
+contract is three local critical unidirectional streams, three peer critical
+unidirectional streams, and eight concurrent request streams. A server that
+offers 100 requests sets `peer_bidirectional_streams` to 100 and
+`stream_capacity` to 106. A stream past the offer ends the connection with
+`STREAM_LIMIT_ERROR`, and a peer stream that is released is offered again.
+
+A connection holds records for the streams it has open, six to a 4,096-byte
+chunk, and one more chunk to find them by once more than 24 are open. Finding a
+stream by its ID, accepting one and finding the next one with something to send
+do not depend on how many are open. Streams with something to send take turns,
+a frame each.
+
+`assembly.send_budget` and `assembly.receive_budget` give the most bytes a
+connection made with a `Config` can hold on quic's two lanes. With
+`Config.tls_budget` and the host's `extra_budgets` that is all the memory it can
+take from its source. By default they are 1,777,664 and 823,296 bytes. With a
+`stream_capacity` of 106 they are 3,686,400 and 2,297,856, and with 1,024 they
+are 13,676,544 and 9,998,336, as every stream may keep 4 KiB written and has a
+partly filled chunk at its ends. What is not in use is not held.
+
+The data limits of one `Config` size the account's budgets and are the limits
 `encode_parameters` accepts and encodes.
 
 A server passes the complete result from `connection.listener.commit` through

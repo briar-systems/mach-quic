@@ -4,7 +4,7 @@
 
 Source: [`src/stream/stream.mach`](../../../../src/stream/stream.mach)
 
-Uses types from [`quic.connection.ownership`](../connection/ownership.md), [`quic.packet.packet`](../packet/packet.md), [`quic.storage.chunks`](../storage/chunks.md), [`quic.storage.flight`](../storage/flight.md), [`quic.storage.ranges`](../storage/ranges.md), [`quic.storage.source`](../storage/source.md).
+Uses types from [`quic.connection.ownership`](../connection/ownership.md), [`quic.packet.packet`](../packet/packet.md), [`quic.storage.chunks`](../storage/chunks.md), [`quic.storage.flight`](../storage/flight.md), [`quic.storage.ranges`](../storage/ranges.md), [`quic.storage.source`](../storage/source.md), [`quic.stream.queue`](queue.md), [`quic.stream.table`](table.md).
 
 | Type | | |
 | :--- | :--- | :--- |
@@ -13,7 +13,7 @@ Uses types from [`quic.connection.ownership`](../connection/ownership.md), [`qui
 | [`Ready`](#ready) | `rec` |  |
 | [`Buffer`](#buffer) | `rec` |  |
 | [`Attempt`](#attempt) | `rec` |  |
-| [`Storage`](#storage) | `rec` | streams:           lent for the manager's lifetime, or nil to take them from                    the pool while they are in use chunks:            where every stream's bytes come from account:           whose budget they count against send_buffer_limit: bytes every stream may hold written and unacknowledged,                    whatever the others hold send_window_limit: the most set_send_window lets all streams hold together |
+| [`Storage`](#storage) | `rec` | streams:           lent for the manager's lifetime, or nil to take them from                    the pool while they are in use stream_capacity:   streams open at once, at most MAX_STREAMS chunks:            where every stream's bytes come from account:           whose budget they count against send_buffer_limit: bytes every stream may hold written and unacknowledged,                    whatever the others hold send_window_limit: the most set_send_window lets all streams hold together |
 | [`Manager`](#manager) | `rec` |  |
 | [`Handle`](#handle) | `rec` |  |
 | [`AttemptToken`](#attempttoken) | `rec` |  |
@@ -28,10 +28,13 @@ Uses types from [`quic.connection.ownership`](../connection/ownership.md), [`qui
 | Functions | |
 | :--- | :--- |
 | [`initiated_by_server`](#initiated_by_server), [`unidirectional`](#unidirectional) | |
+| [`record_chunks`](#record_chunks) | the most chunks the records of `capacity` streams take on the send lane |
 | [`lent_records`](#lent_records) | the caller-lent record array, empty when records come from the pool |
 | [`initialize`](#initialize), [`lease_core`](#lease_core), [`release_core`](#release_core) | |
 | [`attempts_drained`](#attempts_drained) | whether no attempt is reserved or in flight |
-| [`handle_at`](#handle_at) | the handle of the live stream at `index`, with source 0 when there is none |
+| [`first_to_send`](#first_to_send) | the stream whose turn it is to send a frame that is not a repeat, with source 0 when there is none |
+| [`next_to_send`](#next_to_send) | the stream whose turn comes after that of `value`, which first_to_send or next_to_send answered with nothing sent since |
+| [`first_to_probe`](#first_to_probe) | the stream of the oldest frame in flight that a probe can repeat, with source 0 when there is none |
 | [`next_ready`](#next_ready) | hands the owner the oldest stream with news, O(1) |
 | [`pending_news`](#pending_news) | whether next_ready or accept has anything to hand the owner, O(1): a stream with news it has not taken, or a peer stream it has not accepted |
 | [`storage_released`](#storage_released) | the pool gave chunks back, so every stream a refused chunk stopped may write |
@@ -86,9 +89,9 @@ Uses types from [`quic.connection.ownership`](../connection/ownership.md), [`qui
 | `ERROR_OVERFLOW` | `u8` | `9` |  |
 | `ERROR_CANCELLED` | `u8` | `10` |  |
 | `ERROR_STORAGE` | `u8` | `11` | a receive the connection cannot store right now: the caller refuses the packet unacknowledged and the peer retransmits it |
-| `RECORDS_PER_BLOCK` | `usize` | `supply.BYTES / $size_of(Stream)` | records left unlent are taken from the pool a chunk at a time |
-| `RECORDS_PACKED` | `usize` | `6` | the six h3 control streams an idle connection keeps open fit in one block |
-| `RECORD_BLOCKS` | `usize` | `8` |  |
+| `MAX_STREAMS` | `usize` | `table.MAX_RECORDS` | the most streams one connection may hold at once |
+| `RECORDS_PACKED` | `usize` | `6` | the six h3 control streams an idle connection keeps open share one chunk |
+| `QUEUES` | `usize` | `6` |  |
 | `READY_READABLE` | `u8` | `1` | news an owner can act on for one stream |
 | `READY_WRITABLE` | `u8` | `2` |  |
 | `READY_RESET` | `u8` | `4` |  |
@@ -120,47 +123,49 @@ pub rec Config {
 
 ```mach
 pub rec Stream {
-    id:                      u64;
-    generation:              u64;
-    accept_sequence:         u64;
-    send_base:               u64;
-    send_write:              u64;
-    send_limit:              u64;
-    receive_read:            u64;
-    receive_highest:         u64;
-    receive_limit:           u64;
-    receive_uncredited:      u64;
-    final_size:              u64;
-    active_attempts:         usize;
-    send_error:              u64;
-    receive_error:           u64;
-    active:                  bool;
-    local:                   bool;
-    unidirectional:          bool;
-    accepted:                bool;
-    can_send:                bool;
-    can_receive:             bool;
-    send_finished:           bool;
-    send_closed:             bool;
-    send_cancelled:          bool;
-    fin_pending:             bool;
-    fin_acked:               bool;
-    fin_inflight:            u8;
-    reset_pending:           bool;
-    reset_acked:             bool;
-    reset_inflight:          u8;
-    receive_closed:          bool;
-    receive_cancelled:       bool;
-    final_known:             bool;
-    reset_received:          bool;
-    stop_pending:            bool;
-    stop_acked:              bool;
-    stop_inflight:           u8;
-    stop_received:           bool;
-    max_stream_data_pending: bool;
+    id:                 u64;
+    generation:         u64;
+    send_base:          u64;
+    send_write:         u64;
+    send_limit:         u64;
+    receive_read:       u64;
+    receive_highest:    u64;
+    receive_limit:      u64;
+    receive_uncredited: u64;
+    final_size:         u64;
+    active_attempts:    usize;
+    send_error:         u64;
+    receive_error:      u64;
+    local:              bool;
+    unidirectional:     bool;
+    accepted:           bool;
+    can_send:           bool;
+    can_receive:        bool;
+    send_finished:      bool;
+    send_closed:        bool;
+    send_cancelled:     bool;
+    fin_pending:        bool;
+    fin_acked:          bool;
+    fin_inflight:       u8;
+    reset_pending:      bool;
+    reset_acked:        bool;
+    reset_inflight:     u8;
+    receive_closed:     bool;
+    receive_cancelled:  bool;
+    final_known:        bool;
+    reset_received:     bool;
+    stop_pending:       bool;
+    stop_acked:         bool;
+    stop_inflight:      u8;
+    stop_received:      bool;
     # news not yet handed to the owner, and the causes of the last short write
-    ready_bits:         u8;
-    blocked:            u8;
+    ready_bits: u8;
+    blocked:    u8;
+    # the queues the stream is in, its places there, and the next record with
+    # an ID in the same bucket
+    queued:             u8;
+    chain:              quic.stream.table.Link;
+    links:              [QUEUES]quic.stream.queue.Links;
     receive_advertised: u64;
     # the first offset never sent, and below it what has to be sent again.
     # everything else from send_base to send_next is acknowledged or in flight
@@ -171,12 +176,6 @@ pub rec Stream {
     # the intervals present above receive_read
     send:    Buffer;
     receive: Buffer;
-    # the ready queue, oldest stream first, and the list of streams waiting on
-    # connection credit or storage, which a single event can release together
-    ready_prev:   usize;
-    ready_next:   usize;
-    blocked_prev: usize;
-    blocked_next: usize;
 }
 ```
 
@@ -237,6 +236,7 @@ pub rec Storage {
 
 streams:           lent for the manager's lifetime, or nil to take them from
                    the pool while they are in use
+stream_capacity:   streams open at once, at most MAX_STREAMS
 chunks:            where every stream's bytes come from
 account:           whose budget they count against
 send_buffer_limit: bytes every stream may hold written and unacknowledged,
@@ -258,7 +258,6 @@ pub rec Manager {
     send_max_data:               u64;
     receive_max_data:            u64;
     receive_advertised:          u64;
-    accept_sequence:             u64;
     active_streams:              usize;
     # peer streams accept has not returned yet
     unaccepted_streams:       usize;
@@ -276,17 +275,13 @@ pub rec Manager {
     # there may be before a stream is held to its own send_buffer_limit
     send_buffered: u64;
     send_window:   u64;
-    ready_head:    usize;
-    ready_tail:    usize;
-    blocked_head:  usize;
-    blocked_tail:  usize;
     # acknowledgements that could not be recorded, so their bytes go again
     ack_record_refusals: u64;
     # received frames refused for storage before their packet was acknowledged
     receive_storage_refusals: u64;
-    # records taken from the pool, and how many are in use
-    record_blocks: [RECORD_BLOCKS]quic.storage.chunks.Block;
-    record_live:   [RECORD_BLOCKS]usize;
+    # the streams open, and what they queue for
+    records: quic.stream.table.Table[Stream];
+    queues:  [QUEUES]quic.stream.queue.Queue;
     # frames reserved or in flight, under numbers never used twice
     attempts:     quic.storage.flight.Flight[Attempt];
     next_attempt: u64;
@@ -444,6 +439,14 @@ pub fun initiated_by_server(id: u64) bool
 pub fun unidirectional(id: u64) bool
 ```
 
+### record_chunks
+
+```mach
+pub fun record_chunks(capacity: usize) usize
+```
+
+the most chunks the records of `capacity` streams take on the send lane
+
 ### lent_records
 
 ```mach
@@ -478,13 +481,32 @@ pub fun attempts_drained(manager: *Manager) bool
 
 whether no attempt is reserved or in flight
 
-### handle_at
+### first_to_send
 
 ```mach
-pub fun handle_at(manager: *Manager, index: usize) Handle
+pub fun first_to_send(manager: *Manager) Handle
 ```
 
-the handle of the live stream at `index`, with source 0 when there is none
+the stream whose turn it is to send a frame that is not a repeat, with
+source 0 when there is none
+
+### next_to_send
+
+```mach
+pub fun next_to_send(manager: *Manager, value: Handle) Handle
+```
+
+the stream whose turn comes after that of `value`, which first_to_send or
+next_to_send answered with nothing sent since
+
+### first_to_probe
+
+```mach
+pub fun first_to_probe(manager: *Manager) Handle
+```
+
+the stream of the oldest frame in flight that a probe can repeat, with source
+0 when there is none. a probe timeout is what asks
 
 ### next_ready
 

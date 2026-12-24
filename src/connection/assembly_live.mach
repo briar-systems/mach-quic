@@ -21,6 +21,7 @@ use quic.storage.limited;
 use supply:       quic.storage.source;
 use datagram_api: quic.stream.datagram;
 use stream_api:   quic.stream.stream;
+use quic.stream.table;
 use quic.transport;
 use quic.transport.binding;
 
@@ -510,6 +511,10 @@ var listener_unvalidated: bool;
 #[testing]
 var wide: bool;
 
+# when not zero, the request streams both ends hold beside the critical ones
+#[testing]
+var request_streams: usize;
+
 #[testing]
 fun connection_config(role: transport.Role) assembly.Config {
     var value: assembly.Config;
@@ -552,6 +557,10 @@ fun connection_config(role: transport.Role) assembly.Config {
         assembly.H3_CRITICAL_STREAMS_PER_PEER * 2)::u64;
     value.peer_unidirectional_streams =
         assembly.H3_CRITICAL_STREAMS_PER_PEER::u64;
+    if (request_streams != 0) {
+        value.stream_capacity            = request_streams + assembly.H3_CRITICAL_STREAMS_PER_PEER * 2;
+        value.peer_bidirectional_streams = request_streams::u64;
+    }
     if (!wide) {
         value.receive_max_data    = 65536;
         value.receive_stream_data = 4096;
@@ -3035,12 +3044,10 @@ fun link_transfer(count: usize, total: usize, lossy: *Lossy, clock: *u64,
         if (dialer.storage.core.recovery_state.spaces[2].len > reached.packets) {
             reached.packets = dialer.storage.core.recovery_state.spaces[2].len;
         }
-        val block: *u8 = dialer.storage.streams.record_blocks[0].data;
-        if (block != nil) {
-            val first: *stream_api.Stream = block::*stream_api.Stream;
-            if (first.active && first.send_next - first.send_base > reached.stream) {
-                reached.stream = first.send_next - first.send_base;
-            }
+        val first: *stream_api.Stream = table.at[stream_api.Stream](
+            ?dialer.storage.streams.records, 0);
+        if (first != nil && first.send_next - first.send_base > reached.stream) {
+            reached.stream = first.send_next - first.send_base;
         }
         var next: u64 = next_deadline(clock[0]);
         if (link_head < link_tail) {
@@ -3319,7 +3326,7 @@ test assembly__a_long_stream_goes_out_in_full_packets {
     var scratch: [1500]u8;
     var packets: usize = 0;
     var last:    usize = full;
-    for (dialer.storage.streams.record_live[0] != 0) {
+    for (dialer.storage.streams.active_streams != 0) {
         val sent: transport.Generated = checked_generate(?dialer, ?dialer_scope,
             ?scratch[0], 1500, instants.instant(clock));
         if (sent.status == transport.STATUS_EMPTY) { brk; }
@@ -3588,7 +3595,7 @@ fun lossy_transfer(loss: u64, seed: u64) i32 {
         if (!fire_due(?dialer, clock) || !fire_due(?listener, clock)) { ret 27; }
         rounds = rounds + 1;
     }
-    val records: usize = (10 + stream_api.RECORDS_PER_BLOCK - 1) / stream_api.RECORDS_PER_BLOCK;
+    val records: usize = stream_api.record_chunks(10);
     if (supply.held(?dialer.account, supply.SEND) != records || supply.held(?dialer.account, supply.RECEIVE) != 0 ||
         supply.held(?listener.account, supply.SEND) != records || supply.held(?listener.account, supply.RECEIVE) != 0 ||
         dialer.storage.core.owners.live != 0 || listener.storage.streams.attempts.live != 0) {
@@ -4281,5 +4288,106 @@ test assembly__a_probe_answered_after_200_ms_on_a_slower_path_validates {
     }
     if (!probe.address_validated || probe.state != path_api.PATH_VALIDATED ||
         dialer.storage.core.close_error != 0 || listener.storage.core.close_error != 0) { ret report_paths(87); }
+    ret 0;
+}
+
+#[testing]
+var many_requests: [100]transport.Stream;
+#[testing]
+var many_answers:  [100]transport.Stream;
+
+# writes one byte and the end on each stream, or answers false
+#[testing]
+fun send_each(c: *assembly.Connection, streams: *transport.Stream, base: usize) bool {
+    var i: usize = 0;
+    for (i < 100) {
+        var byte: [1]u8 = [1]u8{(base + i)::u8};
+        if (transport.write_stream[binding.Binding](?c.driver, streams[i], ?byte[0], 1).count != 1 ||
+            transport.finish_stream[binding.Binding](?c.driver, streams[i]).status !=
+            transport.STATUS_OK) { ret false; }
+        i = i + 1;
+    }
+    ret true;
+}
+
+#[testing]
+fun read_each(c: *assembly.Connection, streams: *transport.Stream, base: usize) bool {
+    var i: usize = 0;
+    for (i < 100) {
+        var sink: [4]u8;
+        val read: transport.ReadResult = transport.read_stream[binding.Binding](?c.driver,
+            streams[i], ?sink[0], 4);
+        if (read.count != 1 || !read.fin || sink[0] != (base + i)::u8) { ret false; }
+        i = i + 1;
+    }
+    ret true;
+}
+
+#[testing]
+fun release_each(c: *assembly.Connection, streams: *transport.Stream) bool {
+    var i: usize = 0;
+    for (i < 100) {
+        if (transport.release_stream[binding.Binding](?c.driver, streams[i]).status !=
+            transport.STATUS_OK) { ret false; }
+        i = i + 1;
+    }
+    ret true;
+}
+
+test assembly__a_hundred_requests_run_at_once_twice_over_and_one_more_ends_the_connection {
+    var clock: u64   = 1000;
+    var moved: usize = 0;
+    request_streams = 100;
+    val established: i32 = establish_direct(1500, 1500, 8, ?clock, ?moved);
+    if (established != 0) { ret established; }
+    var turn: usize = 0;
+    for (turn < 2) {
+        var i: usize = 0;
+        for (i < 100) {
+            val opened: transport.OpenResult = transport.open_stream[binding.Binding](
+                ?dialer.driver, transport.BIDIRECTIONAL);
+            if (opened.status != transport.STATUS_OK) { ret 20; }
+            many_requests[i] = opened.stream;
+            i                = i + 1;
+        }
+        # the peer's offer is used up
+        if (transport.open_stream[binding.Binding](?dialer.driver,
+            transport.BIDIRECTIONAL).status != transport.STATUS_BLOCKED) { ret 21; }
+        if (!send_each(?dialer, ?many_requests[0], turn) || settle(?clock, ?moved) != 0) { ret 22; }
+        i = 0;
+        for (i < 100) {
+            val accepted: transport.OpenResult = transport.accept_stream[binding.Binding](
+                ?listener.driver);
+            if (accepted.status != transport.STATUS_OK ||
+                accepted.stream.id != many_requests[i].id) { ret 23; }
+            many_answers[i] = accepted.stream;
+            i               = i + 1;
+        }
+        if (!read_each(?listener, ?many_answers[0], turn) ||
+            !send_each(?listener, ?many_answers[0], turn + 100) || settle(?clock, ?moved) != 0 ||
+            !read_each(?dialer, ?many_requests[0], turn + 100)) { ret 24; }
+        if (!holds(?dialer, stream_api.record_chunks(100), 0) ||
+            !holds(?listener, stream_api.record_chunks(100), 0)) { ret 25; }
+        # releasing them offers as many again, and leaves nothing held
+        if (!release_each(?dialer, ?many_requests[0]) ||
+            !release_each(?listener, ?many_answers[0]) || settle(?clock, ?moved) != 0 ||
+            !holds(?dialer, 0, 0) || !holds(?listener, 0, 0)) { ret 26; }
+        turn = turn + 1;
+    }
+    # a dialer that ignores the offer
+    dialer.storage.streams.config.local_bidirectional_limit =
+        dialer.storage.streams.config.local_bidirectional_limit + 1;
+    var i: usize = 0;
+    for (i < 101) {
+        val opened: transport.OpenResult = transport.open_stream[binding.Binding](
+            ?dialer.driver, transport.BIDIRECTIONAL);
+        var byte: [1]u8;
+        if (opened.status != transport.STATUS_OK || transport.write_stream[binding.Binding](
+            ?dialer.driver, opened.stream, ?byte[0], 1).count != 1) { ret 27; }
+        i = i + 1;
+    }
+    pump(?clock, ?moved, 4);
+    if (listener.storage.core.state == transport.ACTIVE ||
+        listener.storage.core.close_error != core.STREAM_LIMIT_ERROR) { ret 28; }
     ret 0;
 }
