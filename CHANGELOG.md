@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.32.0] - 2026-12-24
+
 ### Changed
 
 - **Breaking:** a connection sends as much as its congestion window allows (#321). The owner table, the packet histories and the stream attempts grow a chunk at a time while packets are in flight and hold nothing when none are. Before, they held 16 packets, so at most 16 went out in a round trip. The connection's account bounds them, and a refused chunk is backpressure. Finding the owner of a packet, a stream attempt or a free place for either no longer searches the table.
