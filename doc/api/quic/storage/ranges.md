@@ -26,7 +26,8 @@ Uses types from [`quic.storage.source`](source.md).
 | [`Interval`](#interval) | `rec` |  |
 | [`Status`](#status) | `def` |  |
 | [`Source`](#source) | `def` | where a set's spill chunk comes from and whose budget it counts against |
-| [`RangeSet`](#rangeset) | `rec` |  |
+| [`Intervals`](#intervals) | `uni` |  |
+| [`RangeSet`](#rangeset) | `rec` | `spilled` says which of the two `intervals` holds |
 
 | Functions | |
 | :--- | :--- |
@@ -38,6 +39,7 @@ Uses types from [`quic.storage.source`](source.md).
 | [`insert`](#insert) | adds [start, end) |
 | [`remove`](#remove) | removes [start, end) |
 | [`drop_prefix`](#drop_prefix) | removes every offset below `offset` |
+| [`drop_suffix`](#drop_suffix) | removes every offset from `offset` on |
 | [`contains`](#contains) | |
 | [`gap_start`](#gap_start) | the first offset in [from, limit) the set does not hold, or `limit` |
 | [`gap_end`](#gap_end) | where the gap that starts at `from` ends: the next held offset, or `limit` |
@@ -82,16 +84,27 @@ pub def Source: quic.storage.source.Source
 
 where a set's spill chunk comes from and whose budget it counts against
 
+### Intervals
+
+```mach
+pub uni Intervals {
+    inline: [INLINE]Interval;
+    spill:  quic.storage.source.Chunk;
+}
+```
+
 ### RangeSet
 
 ```mach
 pub rec RangeSet {
-    inline: [INLINE]Interval;
-    spill:  quic.storage.source.Chunk;
-    count:  usize;
-    cap:    usize;
+    intervals: Intervals;
+    count:     usize;
+    cap:       usize;
+    spilled:   bool;
 }
 ```
+
+`spilled` says which of the two `intervals` holds
 
 ## Functions
 
@@ -168,6 +181,14 @@ pub fun drop_prefix(set: *RangeSet, offset: u64, source: *Source)
 ```
 
 removes every offset below `offset`
+
+### drop_suffix
+
+```mach
+pub fun drop_suffix(set: *RangeSet, offset: u64, source: *Source)
+```
+
+removes every offset from `offset` on
 
 ### contains
 

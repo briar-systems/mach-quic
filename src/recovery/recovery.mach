@@ -1,5 +1,8 @@
 use quic.frame.frame;
 use quic.packet.packet;
+use quic.storage.flight;
+use quic.storage.ranges;
+use supply: quic.storage.source;
 
 use std.types.bool.bool;
 use std.types.bool.false;
@@ -22,16 +25,16 @@ pub val TIMEOUT_STALE: u8 = 3;
 pub val TIMEOUT_EARLY: u8 = 4;
 pub val TIMEOUT_ERROR: u8 = 5;
 
-pub val ERROR_NONE:           u8 = 0;
-pub val ERROR_STATE:          u8 = 1;
-pub val ERROR_SPACE:          u8 = 2;
-pub val ERROR_HISTORY_FULL:   u8 = 3;
-pub val ERROR_PACKET_NUMBER:  u8 = 4;
-pub val ERROR_TIME:           u8 = 5;
-pub val ERROR_OVERFLOW:       u8 = 6;
-pub val ERROR_ACK:            u8 = 7;
-pub val ERROR_EVENT_CAPACITY: u8 = 8;
-pub val ERROR_ECN:            u8 = 9;
+pub val ERROR_NONE:  u8 = 0;
+pub val ERROR_STATE: u8 = 1;
+pub val ERROR_SPACE: u8 = 2;
+# the pool refused a block the packet's record needs
+pub val ERROR_STORAGE:       u8 = 3;
+pub val ERROR_PACKET_NUMBER: u8 = 4;
+pub val ERROR_TIME:          u8 = 5;
+pub val ERROR_OVERFLOW:      u8 = 6;
+pub val ERROR_ACK:           u8 = 7;
+pub val ERROR_ECN:           u8 = 8;
 
 pub rec Config {
     initial_rtt_ns:                  u64;
@@ -63,16 +66,14 @@ pub rec SentPacket {
     ack_eliciting:         bool;
     in_flight:             bool;
     sent_after_rtt_sample: bool;
+    # the event that settled it, 0 while it is tracked
+    settled: u8;
 }
 
-pub rec HistoryStorage {
-    packets:  *SentPacket;
-    capacity: usize;
-}
-
+# the packets a space tracks, under their packet numbers. `len` counts the
+# tracked ones, not those settled and waiting for next_event
 pub rec History {
-    packets:                  *SentPacket;
-    capacity:                 usize;
+    packets:                  flight.Flight[SentPacket];
     len:                      usize;
     largest_sent:             u64;
     largest_acked:            u64;
@@ -108,8 +109,20 @@ pub rec Event {
     sent_after_rtt_sample: bool;
 }
 
+# packets that recovery has settled and next_event has not handed over yet,
+# counted by event kind, and how far the walk over them has come
+pub rec Settled {
+    counts: [5]usize;
+    total:  usize;
+    kind:   u8;
+    space:  usize;
+    number: u64;
+}
+
 pub rec Recovery {
     spaces:                   [3]History;
+    settled:                  Settled;
+    storage:                  ranges.Source;
     rtt:                      Rtt;
     config:                   Config;
     timer:                    Timer;
@@ -175,6 +188,21 @@ pub fun default_config() Config {
     ret config;
 }
 
+#[testing]
+pub rec TestStorage {
+    pool:    supply.TestPool;
+    account: supply.Account;
+}
+
+# storage for a recovery under test, with a budget of `blocks`
+#[testing]
+pub fun test_storage(storage: *TestStorage, blocks: usize) ranges.Source {
+    supply.make_test(?storage.pool, 32);
+    supply.open(?storage.pool.provider, ?storage.account, 1, blocks, 0, 0);
+    ret ranges.Source{provider: ?storage.pool.provider, account: ?storage.account,
+        lane: supply.SEND};
+}
+
 fun index(space: u8) usize {
     if (space < packet.SPACE_INITIAL || space > packet.SPACE_APPLICATION) { ret 3; }
     ret (space - packet.SPACE_INITIAL)::usize;
@@ -224,69 +252,59 @@ fun valid_config(config: Config) bool {
         config.max_pto_backoff <= 62;
 }
 
-pub fun init(initial: HistoryStorage, handshake: HistoryStorage, application: HistoryStorage, config: Config) Recovery {
+# the histories take their blocks from `storage`, only while packets are tracked
+pub fun init(storage: ranges.Source, config: Config) Recovery {
     var recovery: Recovery;
     recovery.config          = config;
+    recovery.storage         = storage;
     recovery.rtt.minimum_ns  = 0 - 1::u64;
     recovery.rtt.smoothed_ns = config.initial_rtt_ns;
     recovery.rtt.variance_ns = config.initial_rtt_ns / 2;
-    if (!valid_config(config) || !storage_shaped(initial) ||
-        !storage_shaped(handshake) || !storage_shaped(application)) {
+    if (!valid_config(config) || storage.provider == nil || storage.account == nil) {
         ret recovery;
     }
-    recovery.spaces[0].packets  = initial.packets;
-    recovery.spaces[0].capacity = initial.capacity;
-    recovery.spaces[0].active   = true;
-    recovery.spaces[1].packets  = handshake.packets;
-    recovery.spaces[1].capacity = handshake.capacity;
-    recovery.spaces[1].active   = true;
-    recovery.spaces[2].packets  = application.packets;
-    recovery.spaces[2].capacity = application.capacity;
-    recovery.spaces[2].active   = true;
-    recovery.valid              = true;
+    var i: usize = 0;
+    for (i < 3) {
+        recovery.spaces[i].active = true;
+        i                         = i + 1;
+    }
+    recovery.valid = true;
     ret recovery;
 }
 
-# a space starts with lent storage or with none, to be lent when it sends
-fun storage_shaped(storage: HistoryStorage) bool {
-    ret (storage.packets == nil) == (storage.capacity == 0);
-}
-
-# lends an empty space storage for its history. a space that already has
-# storage, or that was discarded, takes none
-pub fun lend_history(recovery: *Recovery, pn_space: u8, storage: HistoryStorage) bool {
+# whether packet `number` can be recorded as sent without taking a chunk
+pub fun has_room(recovery: *Recovery, pn_space: u8, number: u64) bool {
     val i: usize = index(pn_space);
-    if (recovery == nil || !recovery.valid || i >= 3 || storage.packets == nil ||
-        storage.capacity == 0 || !recovery.spaces[i].active ||
-        recovery.spaces[i].packets != nil || recovery.spaces[i].len != 0) { ret false; }
-    recovery.spaces[i].packets  = storage.packets;
-    recovery.spaces[i].capacity = storage.capacity;
-    ret true;
+    ret recovery != nil && i < 3 &&
+        flight.has_room[SentPacket](?recovery.spaces[i].packets, number);
 }
 
-# takes back the storage of a space that tracks no packets, leaving it with
-# none. a space still tracking packets keeps its storage and gives back none
-pub fun reclaim_history(recovery: *Recovery, pn_space: u8) HistoryStorage {
-    var storage: HistoryStorage;
-    val i:       usize = index(pn_space);
-    if (recovery == nil || !recovery.valid || i >= 3 ||
-        recovery.spaces[i].len != 0 || recovery.spaces[i].packets == nil) { ret storage; }
-    storage.packets             = recovery.spaces[i].packets;
-    storage.capacity            = recovery.spaces[i].capacity;
-    recovery.spaces[i].packets  = nil;
-    recovery.spaces[i].capacity = 0;
-    ret storage;
-}
-
-pub fun has_history(recovery: *Recovery, pn_space: u8) bool {
+# makes sure packet `number` can be recorded as sent. false when the pool
+# refuses. room that is then not used goes back through drop_room
+pub fun make_room(recovery: *Recovery, pn_space: u8, number: u64) bool {
     val i: usize = index(pn_space);
-    ret recovery != nil && i < 3 && recovery.spaces[i].packets != nil;
+    ret recovery != nil && recovery.valid && i < 3 && recovery.spaces[i].active &&
+        flight.make_room[SentPacket](?recovery.spaces[i].packets, ?recovery.storage, number);
 }
 
-pub fun tracked(recovery: *Recovery, pn_space: u8) usize {
+pub fun drop_room(recovery: *Recovery, pn_space: u8, number: u64) {
     val i: usize = index(pn_space);
-    if (recovery == nil || i >= 3) { ret 0; }
-    ret recovery.spaces[i].len;
+    if (recovery == nil || i >= 3) { ret; }
+    flight.drop_room[SentPacket](?recovery.spaces[i].packets, ?recovery.storage, number);
+}
+
+# gives every block back and forgets what was tracked
+pub fun release(recovery: *Recovery) {
+    if (recovery == nil) { ret; }
+    var none: Settled;
+    recovery.settled = none;
+    var i: usize = 0;
+    for (i < 3) {
+        flight.clear[SentPacket](?recovery.spaces[i].packets, ?recovery.storage);
+        recovery.spaces[i].len    = 0;
+        recovery.spaces[i].active = false;
+        i                         = i + 1;
+    }
 }
 
 pub fun update_rtt(recovery: *Recovery, latest_ns: u64, ack_delay_ns: u64, sample_at_ns: u64) bool {
@@ -565,18 +583,19 @@ pub fun on_packet_sent(recovery: *Recovery, pn_space: u8, sent: SentPacket) Oper
     if (sent.ecn > 3)                           { ret operation_error(ERROR_ECN, recovery.timer); }
     val history: *History = ?recovery.spaces[i];
     if (history.has_largest_sent && sent.number <= history.largest_sent)      { ret operation_error(ERROR_PACKET_NUMBER, recovery.timer); }
-    if (history.len >= history.capacity)                                      { ret operation_error(ERROR_HISTORY_FULL, recovery.timer); }
     if (recovery.has_last_sent && sent.sent_at_ns < recovery.last_sent_at_ns) { ret operation_error(ERROR_TIME, recovery.timer); }
     if (sent.in_flight && sent.bytes > (0 - 1::usize) - recovery.bytes_in_flight) {
         ret operation_error(ERROR_OVERFLOW, recovery.timer);
     }
 
+    if (!make_room(recovery, pn_space, sent.number)) { ret operation_error(ERROR_STORAGE, recovery.timer); }
     var stored: SentPacket = sent;
     stored.sent_after_rtt_sample = recovery.rtt.has_sample;
-    history.packets[history.len] = stored;
-    history.len                  = history.len + 1;
-    history.largest_sent         = sent.number;
-    history.has_largest_sent     = true;
+    stored.settled               = 0;
+    flight.put[SentPacket](?history.packets, sent.number, stored);
+    history.len              = history.len + 1;
+    history.largest_sent     = sent.number;
+    history.has_largest_sent = true;
     if (sent.in_flight) { recovery.bytes_in_flight = recovery.bytes_in_flight + sent.bytes; }
     if (sent.ack_eliciting && sent.in_flight) {
         history.last_ack_eliciting_at_ns = sent.sent_at_ns;
@@ -608,38 +627,101 @@ fun valid_ack(ack: *frame.Frame) bool {
     ret true;
 }
 
-fun ack_contains(ack: *frame.Frame, number: u64) bool {
-    var largest:  u64 = ack.largest_acknowledged;
-    var smallest: u64 = largest - ack.first_ack_range;
-    if (number >= smallest && number <= largest) { ret true; }
+# the ranges of a valid ACK frame from the lowest up, the reverse of how they
+# are encoded. each is reached from the one below it
+rec Acked {
+    ack:      *frame.Frame;
+    left:     usize;
+    smallest: u64;
+    largest:  u64;
+}
+
+fun lowest_range(ack: *frame.Frame) Acked {
+    var acked: Acked;
+    acked.ack      = ack;
+    acked.left     = ack.ack_range_count;
+    acked.smallest = ack.largest_acknowledged - ack.first_ack_range;
+    acked.largest  = ack.largest_acknowledged;
     var i: usize = 0;
     for (i < ack.ack_range_count) {
-        largest  = smallest - ack.ack_ranges[i].gap - 2;
-        smallest = largest - ack.ack_ranges[i].range;
-        if (number >= smallest && number <= largest) { ret true; }
-        i = i + 1;
+        acked.largest  = acked.smallest - ack.ack_ranges[i].gap - 2;
+        acked.smallest = acked.largest - ack.ack_ranges[i].range;
+        i              = i + 1;
+    }
+    ret acked;
+}
+
+# whether the frame acknowledges `number`, asked in ascending order
+fun acknowledges(acked: *Acked, number: u64) bool {
+    for (number > acked.largest && acked.left > 0) {
+        acked.left = acked.left - 1;
+        val above: frame.AckRange = acked.ack.ack_ranges[acked.left];
+        acked.smallest = acked.largest + above.gap + 2;
+        acked.largest  = acked.ack.largest_acknowledged;
+        if (acked.left > 0) {
+            acked.largest = acked.smallest + acked.ack.ack_ranges[acked.left - 1].range;
+        }
+    }
+    ret number >= acked.smallest && number <= acked.largest;
+}
+
+# hands over the next packet recovery settled and forgets it: acknowledged
+# ones first, then lost ones, each from the oldest. false once none is left.
+# nothing else can be settled before then
+pub fun next_event(recovery: *Recovery, event: *Event) bool {
+    if (recovery == nil || recovery.settled.total == 0) { ret false; }
+    val walk: *Settled = ?recovery.settled;
+    for (walk.counts[walk.kind] == 0) {
+        walk.kind   = walk.kind + 1;
+        walk.space  = 0;
+        walk.number = 0;
+    }
+    for {
+        val history: *History = ?recovery.spaces[walk.space];
+        val number:  u64      = flight.next[SentPacket](?history.packets, walk.number);
+        if (number == flight.NONE) {
+            walk.space  = walk.space + 1;
+            walk.number = 0;
+            cnt;
+        }
+        walk.number = number + 1;
+        val sent: *SentPacket = flight.find[SentPacket](?history.packets, number);
+        if (sent.settled != walk.kind) { cnt; }
+        @event = event_of(sent, (walk.space + 1)::u8);
+        flight.remove[SentPacket](?history.packets, ?recovery.storage, number);
+        walk.counts[walk.kind] = walk.counts[walk.kind] - 1;
+        walk.total             = walk.total - 1;
+        if (walk.total == 0) {
+            var done: Settled;
+            @walk = done;
+        }
+        ret true;
     }
     ret false;
 }
 
-fun append_event(events: *Event, count: *usize, kind: u8, space: u8, sent: SentPacket) {
-    events[@count].kind                  = kind;
-    events[@count].space                 = space;
-    events[@count].number                = sent.number;
-    events[@count].sent_at_ns            = sent.sent_at_ns;
-    events[@count].bytes                 = sent.bytes;
-    events[@count].owner                 = sent.owner;
-    events[@count].path_source           = sent.path_source;
-    events[@count].path_index            = sent.path_index;
-    events[@count].path_generation       = sent.path_generation;
-    events[@count].ecn                   = sent.ecn;
-    events[@count].ack_eliciting         = sent.ack_eliciting;
-    events[@count].in_flight             = sent.in_flight;
-    events[@count].sent_after_rtt_sample = sent.sent_after_rtt_sample;
-    @count                               = @count + 1;
+fun event_of(sent: *SentPacket, space: u8) Event {
+    ret Event{
+        kind:                  sent.settled, space: space,
+        number:                sent.number, sent_at_ns: sent.sent_at_ns,
+        bytes:                 sent.bytes, owner: sent.owner,
+        path_source:           sent.path_source, path_index: sent.path_index,
+        path_generation:       sent.path_generation, ecn: sent.ecn,
+        ack_eliciting:         sent.ack_eliciting, in_flight: sent.in_flight,
+        sent_after_rtt_sample: sent.sent_after_rtt_sample
+    };
 }
 
-fun remove_in_flight(recovery: *Recovery, history: *History, sent: SentPacket) {
+# settles a tracked packet, which next_event then hands over
+fun settle(recovery: *Recovery, history: *History, sent: *SentPacket, kind: u8) {
+    sent.settled                  = kind;
+    recovery.settled.counts[kind] = recovery.settled.counts[kind] + 1;
+    recovery.settled.total        = recovery.settled.total + 1;
+    history.len                   = history.len - 1;
+    remove_in_flight(recovery, history, sent);
+}
+
+fun remove_in_flight(recovery: *Recovery, history: *History, sent: *SentPacket) {
     if (sent.in_flight) {
         recovery.bytes_in_flight = recovery.bytes_in_flight - sent.bytes;
         if (sent.ack_eliciting) { history.ack_eliciting_in_flight = history.ack_eliciting_in_flight - 1; }
@@ -650,44 +732,51 @@ fun loss_delay(recovery: *Recovery) u64 {
     ret maximum(time_threshold(maximum(recovery.rtt.latest_ns, recovery.rtt.smoothed_ns)), recovery.config.granularity_ns);
 }
 
-fun detect_lost(recovery: *Recovery, pn_space: u8, now_ns: u64, events: *Event, count: *usize) usize {
-    val i:       usize    = index(pn_space);
-    val history: *History = ?recovery.spaces[i];
+# what a walk over the packets up to the largest acknowledged one settled
+rec Walked {
+    acked:      usize;
+    lost:       usize;
+    persistent: bool;
+}
+
+# settles, from the oldest packet up to the largest acknowledged one, those
+# `acked` covers and those now lost, and arms the loss time of the first that
+# is neither. packets are sent in number order, so the walk is in time order
+# and stops where nothing can have changed. a nil `acked` finds losses alone
+fun settle_through(recovery: *Recovery, pn_space: u8, acked: *Acked, now_ns: u64,
+    path_source: u64, path_index: usize, path_generation: u64) Walked {
+    var walked:  Walked;
+    val history: *History = ?recovery.spaces[index(pn_space)];
     history.loss_time_ns = 0;
-    if (!history.has_largest_acked) { ret 0; }
+    if (!history.has_largest_acked) { ret walked; }
     val delay:          u64  = loss_delay(recovery);
     val time_ready:     bool = now_ns >= delay;
     var lost_send_time: u64  = 0;
     if (time_ready) { lost_send_time = now_ns - delay; }
-    var lost_count: usize = 0;
-    var read:       usize = 0;
-    var write:      usize = 0;
-    for (read < history.len) {
-        val sent: SentPacket = history.packets[read];
-        var lost: bool       = false;
-        if (sent.number <= history.largest_acked) {
-            if (history.largest_acked - sent.number >= recovery.config.packet_threshold) { lost = true; }
-            if (time_ready && sent.sent_at_ns <= lost_send_time)                         { lost = true; }
+    val duration: u64 = persistent_duration(recovery);
+    var number:   u64 = flight.next[SentPacket](?history.packets, 0);
+    for (number != flight.NONE && number <= history.largest_acked) {
+        val sent: *SentPacket = flight.find[SentPacket](?history.packets, number);
+        var kind: u8          = 0;
+        if (acked != nil && acknowledges(acked, number)) { kind = EVENT_ACKED; }
+        or (history.largest_acked - number >= recovery.config.packet_threshold ||
+            (time_ready && sent.sent_at_ns <= lost_send_time)) {
+            kind = EVENT_LOST;
         }
-        if (lost) {
-            append_event(events, count, EVENT_LOST, pn_space, sent);
-            remove_in_flight(recovery, history, sent);
-            lost_count = lost_count + 1;
+        or (history.loss_time_ns == 0) {
+            history.loss_time_ns = saturated_add(sent.sent_at_ns, delay);
         }
-        or {
-            history.packets[write] = sent;
-            write                  = write + 1;
-            if (sent.number <= history.largest_acked) {
-                val candidate: u64 = saturated_add(sent.sent_at_ns, delay);
-                if (history.loss_time_ns == 0 || candidate < history.loss_time_ns) {
-                    history.loss_time_ns = candidate;
-                }
-            }
+        if (kind != 0) {
+            settle(recovery, history, sent, kind);
+            if (kind == EVENT_ACKED) { walked.acked = walked.acked + 1; }
+            or                       { walked.lost = walked.lost + 1; }
+            if (sent.path_source == path_source && sent.path_index == path_index &&
+                sent.path_generation == path_generation &&
+                note_persistent(recovery, sent, duration)) { walked.persistent = true; }
         }
-        read = read + 1;
+        number = flight.next[SentPacket](?history.packets, number + 1);
     }
-    history.len = write;
-    ret lost_count;
+    ret walked;
 }
 
 fun ack_delay_ns(ack: *frame.Frame, exponent: u8) u64 {
@@ -700,69 +789,37 @@ fun persistent_duration(recovery: *Recovery) u64 {
     ret saturated_multiply(base, recovery.config.persistent_congestion_threshold::u64);
 }
 
-fun same_path(event: *Event, source: u64, path_index: usize,
-    generation: u64) bool {
-    ret event.path_source == source && event.path_index == path_index &&
-        event.path_generation == generation;
-}
-
-fun update_persistent(recovery: *Recovery, events: *Event, count: usize,
-    path_source: u64, path_index: usize,
-    path_generation: u64) bool {
-    var declared:       bool  = false;
-    var previous_time:  u64   = 0;
-    var previous_index: usize = 0;
-    var have_previous:  bool  = false;
-    var step:           usize = 0;
-    for (step < count) {
-        var chosen: usize = count;
-        var i:      usize = 0;
-        for (i < count) {
-            val after: bool = !have_previous || events[i].sent_at_ns > previous_time ||
-                (events[i].sent_at_ns == previous_time && i > previous_index);
-            if (after && (chosen == count || events[i].sent_at_ns < events[chosen].sent_at_ns ||
-                (events[i].sent_at_ns == events[chosen].sent_at_ns && i < chosen))) {
-                chosen = i;
-            }
-            i = i + 1;
+# follows the run of losses no acknowledgement interrupts, one settled packet
+# of the path at a time in the order they were sent. true when the run is long
+# enough to be persistent congestion (rfc 9002 7.6)
+fun note_persistent(recovery: *Recovery, sent: *SentPacket, duration: u64) bool {
+    if (sent.settled == EVENT_ACKED) {
+        if (!recovery.has_latest_acked_sent || sent.sent_at_ns > recovery.latest_acked_sent_at_ns) {
+            recovery.latest_acked_sent_at_ns = sent.sent_at_ns;
+            recovery.has_latest_acked_sent   = true;
         }
-        if (chosen == count) { brk; }
-        val event: Event = events[chosen];
-        previous_time  = event.sent_at_ns;
-        previous_index = chosen;
-        have_previous  = true;
-        if (same_path(?event, path_source, path_index, path_generation)) {
-            if (event.kind == EVENT_ACKED) {
-                if (!recovery.has_latest_acked_sent || event.sent_at_ns > recovery.latest_acked_sent_at_ns) {
-                    recovery.latest_acked_sent_at_ns = event.sent_at_ns;
-                    recovery.has_latest_acked_sent   = true;
-                }
-                if (recovery.persistent_active && event.sent_at_ns >= recovery.persistent_start_ns) {
-                    recovery.persistent_active = false;
-                }
-            }
-            or (event.kind == EVENT_LOST && event.ack_eliciting && event.sent_after_rtt_sample) {
-                if (!recovery.has_latest_acked_sent || event.sent_at_ns > recovery.latest_acked_sent_at_ns) {
-                    if (!recovery.persistent_active) {
-                        recovery.persistent_start_ns = event.sent_at_ns;
-                        recovery.persistent_end_ns   = event.sent_at_ns;
-                        recovery.persistent_active   = true;
-                    }
-                    or {
-                        if (event.sent_at_ns < recovery.persistent_start_ns) { recovery.persistent_start_ns = event.sent_at_ns; }
-                        if (event.sent_at_ns > recovery.persistent_end_ns)   { recovery.persistent_end_ns = event.sent_at_ns; }
-                    }
-                    if (recovery.persistent_end_ns - recovery.persistent_start_ns > persistent_duration(recovery)) {
-                        declared                   = true;
-                        recovery.persistent_active = false;
-                        if (recovery.rtt.latest_ns > 0) { recovery.rtt.minimum_ns = recovery.rtt.latest_ns; }
-                    }
-                }
-            }
+        if (recovery.persistent_active && sent.sent_at_ns >= recovery.persistent_start_ns) {
+            recovery.persistent_active = false;
         }
-        step = step + 1;
+        ret false;
     }
-    ret declared;
+    if (!sent.ack_eliciting || !sent.sent_after_rtt_sample ||
+        (recovery.has_latest_acked_sent && sent.sent_at_ns <= recovery.latest_acked_sent_at_ns)) {
+        ret false;
+    }
+    if (!recovery.persistent_active) {
+        recovery.persistent_start_ns = sent.sent_at_ns;
+        recovery.persistent_end_ns   = sent.sent_at_ns;
+        recovery.persistent_active   = true;
+    }
+    or {
+        if (sent.sent_at_ns < recovery.persistent_start_ns) { recovery.persistent_start_ns = sent.sent_at_ns; }
+        if (sent.sent_at_ns > recovery.persistent_end_ns)   { recovery.persistent_end_ns = sent.sent_at_ns; }
+    }
+    if (recovery.persistent_end_ns - recovery.persistent_start_ns <= duration) { ret false; }
+    recovery.persistent_active = false;
+    if (recovery.rtt.latest_ns > 0) { recovery.rtt.minimum_ns = recovery.rtt.latest_ns; }
+    ret true;
 }
 
 fun ack_error(code: u8, current: Timer) AckResult {
@@ -772,16 +829,34 @@ fun ack_error(code: u8, current: Timer) AckResult {
     ret result;
 }
 
+# whether any packet the frame acknowledges is tracked, and whether one of
+# those elicited the acknowledgement
+fun newly_acked(history: *History, ack: *frame.Frame, eliciting: *bool) bool {
+    var acked:  Acked = lowest_range(ack);
+    var number: u64   = flight.next[SentPacket](?history.packets, acked.smallest);
+    var found:  bool  = false;
+    for (number <= ack.largest_acknowledged && !@eliciting) {
+        if (acknowledges(?acked, number)) {
+            found      = true;
+            @eliciting = flight.find[SentPacket](?history.packets, number).ack_eliciting;
+        }
+        number = flight.next[SentPacket](?history.packets, number + 1);
+    }
+    ret found;
+}
+
+# applies an ACK frame. the packets it settles come from next_event, and until
+# they are all taken nothing more is settled
 pub fun on_ack_path(recovery: *Recovery, pn_space: u8, ack: *frame.Frame,
     received_at_ns: u64, ack_delay_exponent: u8,
     path_source: u64, path_index: usize,
-    path_generation: u64, events: *Event,
-    capacity: usize) AckResult {
+    path_generation: u64) AckResult {
     val i: usize = index(pn_space);
     if (recovery == nil || !recovery.valid) {
         var empty: Timer;
         ret ack_error(ERROR_STATE, empty);
     }
+    if (recovery.settled.total != 0)                                         { ret ack_error(ERROR_STATE, recovery.timer); }
     if (i >= 3 || !recovery.spaces[i].active)                                { ret ack_error(ERROR_SPACE, recovery.timer); }
     if (recovery.has_last_sent && received_at_ns < recovery.last_sent_at_ns) { ret ack_error(ERROR_TIME, recovery.timer); }
     if (!valid_ack(ack) || ack_delay_exponent > 20)                          { ret ack_error(ERROR_ACK, recovery.timer); }
@@ -789,83 +864,47 @@ pub fun on_ack_path(recovery: *Recovery, pn_space: u8, ack: *frame.Frame,
     if (!history.has_largest_sent || ack.largest_acknowledged > history.largest_sent) {
         ret ack_error(ERROR_ACK, recovery.timer);
     }
-    if (history.len > capacity || (history.len > 0 && events == nil)) {
-        ret ack_error(ERROR_EVENT_CAPACITY, recovery.timer);
-    }
-    var read: usize = 0;
-    for (read < history.len) {
-        if (ack_contains(ack, history.packets[read].number) && history.packets[read].sent_at_ns > received_at_ns) {
-            ret ack_error(ERROR_TIME, recovery.timer);
-        }
-        read = read + 1;
-    }
-
     if (!history.has_largest_acked || ack.largest_acknowledged > history.largest_acked) {
         history.largest_acked     = ack.largest_acknowledged;
         history.has_largest_acked = true;
     }
-    var event_count:            usize = 0;
-    var acked_count:            usize = 0;
-    var write:                  usize = 0;
-    var largest_newly_acked:    SentPacket;
-    var largest_was_new:        bool  = false;
-    var includes_ack_eliciting: bool  = false;
-    read = 0;
-    for (read < history.len) {
-        val sent: SentPacket = history.packets[read];
-        if (ack_contains(ack, sent.number)) {
-            append_event(events, ?event_count, EVENT_ACKED, pn_space, sent);
-            remove_in_flight(recovery, history, sent);
-            acked_count = acked_count + 1;
-            if (sent.ack_eliciting) { includes_ack_eliciting = true; }
-            if (sent.number == ack.largest_acknowledged) {
-                largest_newly_acked = sent;
-                largest_was_new     = true;
-            }
-        }
-        or {
-            history.packets[write] = sent;
-            write                  = write + 1;
-        }
-        read = read + 1;
-    }
-    history.len = write;
-
-    if (acked_count == 0) {
+    var includes_ack_eliciting: bool = false;
+    if (!newly_acked(history, ack, ?includes_ack_eliciting)) {
         var duplicate: AckResult;
         duplicate.ok    = true;
         duplicate.timer = recovery.timer;
         ret duplicate;
     }
-    if (largest_was_new && includes_ack_eliciting &&
-        largest_newly_acked.path_source == path_source &&
-        largest_newly_acked.path_index == path_index &&
-        largest_newly_acked.path_generation == path_generation) {
-        val latest: u64 = received_at_ns - largest_newly_acked.sent_at_ns;
+    val largest: *SentPacket = flight.find[SentPacket](?history.packets,
+        ack.largest_acknowledged);
+    if (largest != nil && includes_ack_eliciting &&
+        largest.path_source == path_source &&
+        largest.path_index == path_index &&
+        largest.path_generation == path_generation) {
+        val latest: u64 = received_at_ns - largest.sent_at_ns;
         var delay:  u64 = 0;
         if (pn_space == packet.SPACE_APPLICATION) { delay = ack_delay_ns(ack, ack_delay_exponent); }
         update_rtt(recovery, latest, delay, received_at_ns);
     }
 
-    val lost_count: usize = detect_lost(recovery, pn_space, received_at_ns, events, ?event_count);
-    val persistent: bool  = update_persistent(recovery, events, event_count,
+    var acked:  Acked  = lowest_range(ack);
+    val walked: Walked = settle_through(recovery, pn_space, ?acked, received_at_ns,
         path_source, path_index, path_generation);
     if (recovery.peer_address_validated) { recovery.pto_count = 0; }
     var result: AckResult;
     result.ok                    = true;
-    result.event_count           = event_count;
-    result.acked_count           = acked_count;
-    result.lost_count            = lost_count;
-    result.persistent_congestion = persistent;
+    result.event_count           = recovery.settled.total;
+    result.acked_count           = walked.acked;
+    result.lost_count            = walked.lost;
+    result.persistent_congestion = walked.persistent;
     result.timer                 = recompute_timer(recovery, received_at_ns);
     ret result;
 }
 
 pub fun on_ack(recovery: *Recovery, pn_space: u8, ack: *frame.Frame,
-    received_at_ns: u64, ack_delay_exponent: u8,
-    events: *Event, capacity: usize) AckResult {
+    received_at_ns: u64, ack_delay_exponent: u8) AckResult {
     ret on_ack_path(recovery, pn_space, ack, received_at_ns,
-        ack_delay_exponent, 0, 0, 0, events, capacity);
+        ack_delay_exponent, 0, 0, 0);
 }
 
 fun timeout_error(status: u8, error: u8, current: Timer) TimeoutResult {
@@ -876,32 +915,26 @@ fun timeout_error(status: u8, error: u8, current: Timer) TimeoutResult {
     ret result;
 }
 
-fun oldest_probe_owner(history: *History) u64 {
-    var i: usize = 0;
-    for (i < history.len) {
-        if (history.packets[i].ack_eliciting && history.packets[i].in_flight) { ret history.packets[i].owner; }
-        i = i + 1;
+# the oldest packet a probe can stand for, or nil
+fun oldest_probed(history: *History) *SentPacket {
+    var number: u64 = flight.next[SentPacket](?history.packets, 0);
+    for (number != flight.NONE) {
+        val sent: *SentPacket = flight.find[SentPacket](?history.packets, number);
+        if (sent.ack_eliciting && sent.in_flight) { ret sent; }
+        number = flight.next[SentPacket](?history.packets, number + 1);
     }
-    ret 0;
+    ret nil;
 }
 
-fun has_probe_owner(history: *History) bool {
-    var i: usize = 0;
-    for (i < history.len) {
-        if (history.packets[i].ack_eliciting && history.packets[i].in_flight) { ret true; }
-        i = i + 1;
-    }
-    ret false;
-}
-
+# as on_ack_path, the packets a loss timeout settles come from next_event
 pub fun on_timeout_path(recovery: *Recovery, now_ns: u64, generation: u64,
     path_source: u64, path_index: usize,
-    path_generation: u64, events: *Event,
-    capacity: usize) TimeoutResult {
+    path_generation: u64) TimeoutResult {
     if (recovery == nil || !recovery.valid) {
         var empty: Timer;
         ret timeout_error(TIMEOUT_ERROR, ERROR_STATE, empty);
     }
+    if (recovery.settled.total != 0) { ret timeout_error(TIMEOUT_ERROR, ERROR_STATE, recovery.timer); }
     if (recovery.has_last_sent && now_ns < recovery.last_sent_at_ns) {
         ret timeout_error(TIMEOUT_ERROR, ERROR_TIME, recovery.timer);
     }
@@ -916,19 +949,13 @@ pub fun on_timeout_path(recovery: *Recovery, now_ns: u64, generation: u64,
     if (i >= 3 || !recovery.spaces[i].active) { ret timeout_error(TIMEOUT_ERROR, ERROR_SPACE, recovery.timer); }
 
     if (recovery.timer.kind == TIMER_LOSS) {
-        val history: *History = ?recovery.spaces[i];
-        if (history.len > capacity || (history.len > 0 && events == nil)) {
-            ret timeout_error(TIMEOUT_ERROR, ERROR_EVENT_CAPACITY, recovery.timer);
-        }
-        var event_count: usize = 0;
-        val lost_count:  usize = detect_lost(recovery, pn_space, now_ns, events, ?event_count);
-        if (lost_count == 0) { ret timeout_error(TIMEOUT_ERROR, ERROR_STATE, recovery.timer); }
-        val persistent: bool = update_persistent(recovery, events, event_count,
-            path_source, path_index, path_generation);
+        val walked: Walked = settle_through(recovery, pn_space, nil, now_ns, path_source,
+            path_index, path_generation);
+        if (walked.lost == 0) { ret timeout_error(TIMEOUT_ERROR, ERROR_STATE, recovery.timer); }
         var result: TimeoutResult;
         result.status                = TIMEOUT_LOSS;
-        result.event_count           = event_count;
-        result.persistent_congestion = persistent;
+        result.event_count           = walked.lost;
+        result.persistent_congestion = walked.persistent;
         result.timer                 = recompute_timer(recovery, now_ns);
         ret result;
     }
@@ -939,17 +966,18 @@ pub fun on_timeout_path(recovery: *Recovery, now_ns: u64, generation: u64,
     result.probe_space = pn_space;
     result.probe_count = 2;
     if (!any_ack_eliciting(recovery)) { result.probe_count = 1; }
-    result.probe_owner     = oldest_probe_owner(?recovery.spaces[i]);
-    result.has_probe_owner = has_probe_owner(?recovery.spaces[i]);
+    val probed: *SentPacket = oldest_probed(?recovery.spaces[i]);
+    if (probed != nil) {
+        result.probe_owner     = probed.owner;
+        result.has_probe_owner = true;
+    }
     if (recovery.pto_count < 0 - 1::u32) { recovery.pto_count = recovery.pto_count + 1; }
     result.timer = recompute_timer(recovery, now_ns);
     ret result;
 }
 
-pub fun on_timeout(recovery: *Recovery, now_ns: u64, generation: u64,
-    events: *Event, capacity: usize) TimeoutResult {
-    ret on_timeout_path(recovery, now_ns, generation, 0, 0, 0, events,
-        capacity);
+pub fun on_timeout(recovery: *Recovery, now_ns: u64, generation: u64) TimeoutResult {
+    ret on_timeout_path(recovery, now_ns, generation, 0, 0, 0);
 }
 
 fun discard_error(code: u8, current: Timer) DiscardResult {
@@ -959,81 +987,66 @@ fun discard_error(code: u8, current: Timer) DiscardResult {
     ret result;
 }
 
-fun clear_space(recovery: *Recovery, pn_space: u8, event_kind: u8, deactivate: bool, now_ns: u64, events: *Event, capacity: usize) DiscardResult {
-    val i: usize = index(pn_space);
-    if (recovery == nil || !recovery.valid) {
-        var empty: Timer;
-        ret discard_error(ERROR_STATE, empty);
+# settles every packet a space tracks as `kind`, and answers how many
+fun settle_space(recovery: *Recovery, history: *History, kind: u8) usize {
+    var count:  usize = 0;
+    var number: u64   = flight.next[SentPacket](?history.packets, 0);
+    for (number != flight.NONE) {
+        settle(recovery, history, flight.find[SentPacket](?history.packets, number), kind);
+        count  = count + 1;
+        number = flight.next[SentPacket](?history.packets, number + 1);
     }
-    if (i >= 2 || !recovery.spaces[i].active)                        { ret discard_error(ERROR_SPACE, recovery.timer); }
-    if (recovery.has_last_sent && now_ns < recovery.last_sent_at_ns) { ret discard_error(ERROR_TIME, recovery.timer); }
-    val history: *History = ?recovery.spaces[i];
-    if (history.len > capacity || (history.len > 0 && events == nil)) {
-        ret discard_error(ERROR_EVENT_CAPACITY, recovery.timer);
-    }
-    var count:    usize = 0;
-    var position: usize = 0;
-    for (position < history.len) {
-        val sent: SentPacket = history.packets[position];
-        append_event(events, ?count, event_kind, pn_space, sent);
-        remove_in_flight(recovery, history, sent);
-        position = position + 1;
-    }
-    history.len                      = 0;
     history.loss_time_ns             = 0;
     history.last_ack_eliciting_at_ns = 0;
     history.ack_eliciting_in_flight  = 0;
-    history.has_largest_sent         = false;
-    history.has_largest_acked        = false;
-    history.active                   = !deactivate;
-    recovery.pto_count               = 0;
+    ret count;
+}
+
+fun discard_refused(recovery: *Recovery, now_ns: u64) DiscardResult {
     var result: DiscardResult;
-    result.ok          = true;
-    result.event_count = count;
-    result.timer       = recompute_timer(recovery, now_ns);
+    if (recovery == nil || !recovery.valid) {
+        result.error = ERROR_STATE;
+        ret result;
+    }
+    if (recovery.settled.total != 0)                                 { ret discard_error(ERROR_STATE, recovery.timer); }
+    if (recovery.has_last_sent && now_ns < recovery.last_sent_at_ns) { ret discard_error(ERROR_TIME, recovery.timer); }
+    result.ok = true;
     ret result;
 }
 
-pub fun discard_space(recovery: *Recovery, pn_space: u8, now_ns: u64, events: *Event, capacity: usize) DiscardResult {
-    ret clear_space(recovery, pn_space, EVENT_DISCARDED, true, now_ns, events, capacity);
+# drops the Initial or Handshake space with its keys. the packets it tracked
+# come from next_event
+pub fun discard_space(recovery: *Recovery, pn_space: u8, now_ns: u64) DiscardResult {
+    val allowed: DiscardResult = discard_refused(recovery, now_ns);
+    if (!allowed.ok) { ret allowed; }
+    val i: usize = index(pn_space);
+    if (i >= 2 || !recovery.spaces[i].active) { ret discard_error(ERROR_SPACE, recovery.timer); }
+    val history: *History = ?recovery.spaces[i];
+    var result:  DiscardResult;
+    result.event_count        = settle_space(recovery, history, EVENT_DISCARDED);
+    history.has_largest_sent  = false;
+    history.has_largest_acked = false;
+    history.active            = false;
+    recovery.pto_count        = 0;
+    result.ok                 = true;
+    result.timer              = recompute_timer(recovery, now_ns);
+    ret result;
 }
 
-pub fun on_retry(recovery: *Recovery, now_ns: u64, events: *Event, capacity: usize) DiscardResult {
-    if (recovery == nil || !recovery.valid) {
-        var empty: Timer;
-        ret discard_error(ERROR_STATE, empty);
-    }
-    if (recovery.has_last_sent && now_ns < recovery.last_sent_at_ns) { ret discard_error(ERROR_TIME, recovery.timer); }
-    var needed: usize = 0;
-    var i:      usize = 0;
-    for (i < 3) {
-        if (recovery.spaces[i].len > capacity - needed) {
-            ret discard_error(ERROR_EVENT_CAPACITY, recovery.timer);
-        }
-        needed = needed + recovery.spaces[i].len;
-        i      = i + 1;
-    }
-    if (needed > 0 && events == nil) { ret discard_error(ERROR_EVENT_CAPACITY, recovery.timer); }
-
+# starts over after a Retry, keeping only the packet numbers used. every
+# tracked packet comes from next_event
+pub fun on_retry(recovery: *Recovery, now_ns: u64) DiscardResult {
+    val allowed: DiscardResult = discard_refused(recovery, now_ns);
+    if (!allowed.ok) { ret allowed; }
     var count: usize = 0;
-    i = 0;
+    var i:     usize = 0;
     for (i < 3) {
-        val history:          *History = ?recovery.spaces[i];
-        val largest_sent:     u64      = history.largest_sent;
-        val has_largest_sent: bool     = history.has_largest_sent;
-        var position:         usize    = 0;
-        for (position < history.len) {
-            append_event(events, ?count, EVENT_RETRY, (i + 1)::u8, history.packets[position]);
-            position = position + 1;
-        }
-        var reset: History;
-        reset.packets          = history.packets;
-        reset.capacity         = history.capacity;
-        reset.active           = true;
-        reset.largest_sent     = largest_sent;
-        reset.has_largest_sent = has_largest_sent;
-        @history               = reset;
-        i                      = i + 1;
+        val history: *History = ?recovery.spaces[i];
+        count                     = count + settle_space(recovery, history, EVENT_RETRY);
+        history.largest_acked     = 0;
+        history.has_largest_acked = false;
+        history.active            = true;
+        i                         = i + 1;
     }
 
     var rtt: Rtt;
@@ -1062,68 +1075,45 @@ pub fun on_retry(recovery: *Recovery, now_ns: u64, events: *Event, capacity: usi
     ret result;
 }
 
+# starts over after a version change, as on_retry does, but with every packet
+# number free again: the connection in the new version counts from zero
+pub fun on_version_change(recovery: *Recovery, now_ns: u64) DiscardResult {
+    val result: DiscardResult = on_retry(recovery, now_ns);
+    if (!result.ok) { ret result; }
+    var i: usize = 0;
+    for (i < 3) {
+        recovery.spaces[i].largest_sent     = 0;
+        recovery.spaces[i].has_largest_sent = false;
+        i                                   = i + 1;
+    }
+    ret result;
+}
+
 # drains every packet-number space during terminal connection teardown
-pub fun discard_all(recovery: *Recovery, now_ns: u64, events: *Event,
-    capacity: usize) DiscardResult {
-    if (recovery == nil || !recovery.valid) {
-        var empty: Timer;
-        ret discard_error(ERROR_STATE, empty);
-    }
-    if (recovery.has_last_sent && now_ns < recovery.last_sent_at_ns) {
-        ret discard_error(ERROR_TIME, recovery.timer);
-    }
-    var required: usize = 0;
-    var i:        usize = 0;
+pub fun discard_all(recovery: *Recovery, now_ns: u64) DiscardResult {
+    val allowed: DiscardResult = discard_refused(recovery, now_ns);
+    if (!allowed.ok) { ret allowed; }
+    var result: DiscardResult;
+    var i:      usize = 0;
     for (i < 3) {
-        if (recovery.spaces[i].len > capacity - required) {
-            ret discard_error(ERROR_EVENT_CAPACITY, recovery.timer);
-        }
-        required = required + recovery.spaces[i].len;
-        i        = i + 1;
-    }
-    if (required > 0 && events == nil) {
-        ret discard_error(ERROR_EVENT_CAPACITY, recovery.timer);
-    }
-    var count: usize = 0;
-    i = 0;
-    for (i < 3) {
-        val history:  *History = ?recovery.spaces[i];
-        var position: usize    = 0;
-        for (position < history.len) {
-            val sent: SentPacket = history.packets[position];
-            append_event(events, ?count, EVENT_DISCARDED,
-                packet.SPACE_INITIAL + i::u8, sent);
-            remove_in_flight(recovery, history, sent);
-            position = position + 1;
-        }
-        history.len                      = 0;
-        history.loss_time_ns             = 0;
-        history.last_ack_eliciting_at_ns = 0;
-        history.ack_eliciting_in_flight  = 0;
-        history.active                   = false;
-        i                                = i + 1;
+        result.event_count = result.event_count +
+            settle_space(recovery, ?recovery.spaces[i], EVENT_DISCARDED);
+        recovery.spaces[i].active = false;
+        i                         = i + 1;
     }
     recovery.pto_count         = 0;
     recovery.timer.armed       = false;
     recovery.timer.kind        = TIMER_NONE;
     recovery.timer.deadline_ns = 0;
     next_generation(?recovery.timer);
-    var result: DiscardResult;
-    result.ok          = true;
-    result.event_count = count;
-    result.timer       = recovery.timer;
+    result.ok    = true;
+    result.timer = recovery.timer;
     ret result;
 }
 
 test recovery__rfc_rtt_estimator_and_pto_arithmetic {
-    var initial:     [4]SentPacket;
-    var handshake:   [4]SentPacket;
-    var application: [4]SentPacket;
-    var recovery:    Recovery = init(
-        HistoryStorage{packets: ?initial[0], capacity: 4},
-        HistoryStorage{packets: ?handshake[0], capacity: 4},
-        HistoryStorage{packets: ?application[0], capacity: 4},
-        default_config());
+    var storage:  TestStorage;
+    var recovery: Recovery = init(test_storage(?storage, 8), default_config());
     if (!recovery.valid || recovery.rtt.minimum_ns != 0 - 1::u64)                      { ret 1; }
     if (!update_rtt(?recovery, 100000000, 0, 100000000))                               { ret 1; }
     if (recovery.rtt.smoothed_ns != 100000000 || recovery.rtt.variance_ns != 50000000) { ret 1; }
@@ -1134,26 +1124,25 @@ test recovery__rfc_rtt_estimator_and_pto_arithmetic {
     ret 0;
 }
 
-test recovery__bounded_histories_reject_overflow_transactionally {
-    var initial:     [1]SentPacket;
-    var handshake:   [1]SentPacket;
-    var application: [1]SentPacket;
-    var recovery:    Recovery = init(
-        HistoryStorage{packets: ?initial[0], capacity: 1},
-        HistoryStorage{packets: ?handshake[0], capacity: 1},
-        HistoryStorage{packets: ?application[0], capacity: 1},
-        default_config());
-    var sent: SentPacket;
-    sent.number        = 0;
+test recovery__a_refused_history_block_leaves_recovery_unchanged {
+    var storage:  TestStorage;
+    var recovery: Recovery = init(test_storage(?storage, 1), default_config());
+    val fits:     usize    = flight.per_block[SentPacket]();
+    var sent:     SentPacket;
     sent.sent_at_ns    = 1;
     sent.bytes         = 1200;
     sent.owner         = 7;
     sent.ack_eliciting = true;
     sent.in_flight     = true;
-    if (!on_packet_sent(?recovery, packet.SPACE_APPLICATION, sent).ok) { ret 1; }
-    sent.number     = 1;
-    sent.sent_at_ns = 2;
+    for (sent.number < fits::u64) {
+        if (!on_packet_sent(?recovery, packet.SPACE_APPLICATION, sent).ok) { ret 1; }
+        sent.number = sent.number + 1;
+    }
     val rejected: OperationResult = on_packet_sent(?recovery, packet.SPACE_APPLICATION, sent);
-    if (rejected.error != ERROR_HISTORY_FULL || recovery.spaces[2].len != 1 || recovery.bytes_in_flight != 1200) { ret 1; }
+    if (rejected.error != ERROR_STORAGE || recovery.spaces[2].len != fits ||
+        recovery.bytes_in_flight != 1200 * fits ||
+        recovery.spaces[2].largest_sent != fits::u64 - 1) { ret 2; }
+    release(?recovery);
+    if (supply.held(?storage.account, supply.SEND) != 0) { ret 3; }
     ret 0;
 }

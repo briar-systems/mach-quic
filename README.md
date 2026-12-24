@@ -165,7 +165,9 @@ also supplies `growth_permitted` for each recovery batch after determining
 whether the sender was using the available congestion window. Admission keeps
 the encoded packet size used for congestion accounting separate from the stream
 payload bytes used for flow control. A PTO probe can exceed the congestion window
-through the explicit probe input. It still passes through the pacer.
+through the explicit probe input. It still passes through the pacer. Any
+ack-eliciting packet sent in the space a timeout probes is that probe, whatever
+frame it carries, except a path MTU probe, which waits.
 
 `congestion.pacer` uses a token bucket capped at the standard initial congestion
 window and a default rate of 1.25 times congestion window divided by smoothed RTT.
@@ -600,18 +602,34 @@ handshake has handed everything over, the adapter moves tls's established
 core out of the engine and the engine holds no memory.
 
 Memory per connection is measured two ways, and tests pin the chunks it holds.
-The fixed records are `assembly.Storage` at 9,256 bytes and `Connection` at 12,744,
+The fixed records are `assembly.Storage` at 8,544 bytes and `Connection` at 12,272,
 which includes tls's established core and the expanded 1-RTT key contexts
 (2,288 bytes to send, 4,784 to receive). On a live connection that has gone
 idle, an established connection with no streams holds no chunks at all, and
 tls holds nothing on its lane. The one exception is a connection whose 0-RTT
 keys were accepted, which keeps them and their secret chunk until teardown. With the six H3 control streams open and drained, it
-holds one 4,096-byte chunk of stream records. While 64 KiB crosses one stream, the sending end
-holds at most five chunks and the receiving end five (four on the send lane,
-one on the receive lane), however large the transfer: a record block, the
-owner table, one packet history and the attempt block while packets are in
-flight, plus one data chunk, since a stream buffers at most one chunk of
-unacknowledged bytes. A NEW_TOKEN holds a chunk only while it waits, on the server until it is
+holds one 4,096-byte chunk of stream records.
+
+What a connection holds past that follows what it has in flight. The owner
+table, the packet histories and the stream attempts are `storage.flight` tables:
+they take one chunk for each run of forty to sixty-four records, give it back
+when the last record in it settles, and find a record by its number without a
+search. A stream takes chunks for the bytes written and not yet acknowledged,
+and for received bytes not yet read. How much the streams may keep written
+together follows twice the congestion window, up to `Config.send_max_data`
+(1 MiB by default), and each may always keep 4 KiB whatever the others hold. The
+peer's credit is `Config.receive_max_data` (512 KiB) for the connection and
+`Config.receive_stream_data` (256 KiB) for each stream. The most any of them can
+be raised to is `assembly.MAX_STREAM_DATA` for one stream, about 408 KiB, and
+`assembly.MAX_DATA` for the connection. The connection's account is budgeted for
+what those three allow, with the tables' share apart from the data's, and a
+chunk the account or the source refuses is backpressure: nothing is sent or
+written until chunks come back.
+
+With the peer granting a stream 4 KiB, the sending end holds at most six chunks
+while 64 KiB crosses it and the receiving end five (four on the send lane, one
+on the receive lane): a record block, the owner table, one packet history and
+the attempt block while packets are in flight, plus the data. A NEW_TOKEN holds a chunk only while it waits, on the server until it is
 acknowledged and on the client until the owner takes it. The scratch pair is paid once per
 pump, not per connection. During the handshake the dialer holds at most six
 send-lane chunks and 8,704 tls bytes after any call, and the listener seven and
@@ -637,12 +655,11 @@ from the same `Config` rather than accepting a copy.
 A refusal reports the stage that rejected, and a refusal from the core carries
 the core's own `InitReason` and the offending ownership range indices.
 
-The default assembly profile reserves sixteen stream records and thirty-two
-partial-work attempts. Its named HTTP/3 contract admits three local critical
-unidirectional streams, three peer critical unidirectional streams, and eight
-concurrent request streams. The same `STREAM_CAPACITY`, `STREAM_STRIDE`, and
-`STREAM_WINDOW` values size both manager storage and the limits accepted by
-`encode_parameters`.
+The default assembly profile admits sixteen streams (`STREAM_CAPACITY`). Its
+named HTTP/3 contract admits three local critical unidirectional streams, three
+peer critical unidirectional streams, and eight concurrent request streams. The
+data limits of one `Config` size the account's budgets and are the limits
+`encode_parameters` accepts and encodes.
 
 A server passes the complete result from `connection.listener.commit` through
 `apply_server_acceptance` before encoding parameters or calling `init_server`.

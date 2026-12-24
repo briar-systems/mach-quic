@@ -4,7 +4,7 @@
 
 Source: [`src/stream/stream.mach`](../../../../src/stream/stream.mach)
 
-Uses types from [`quic.connection.ownership`](../connection/ownership.md), [`quic.packet.packet`](../packet/packet.md), [`quic.storage.chunks`](../storage/chunks.md), [`quic.storage.ranges`](../storage/ranges.md), [`quic.storage.source`](../storage/source.md).
+Uses types from [`quic.connection.ownership`](../connection/ownership.md), [`quic.packet.packet`](../packet/packet.md), [`quic.storage.chunks`](../storage/chunks.md), [`quic.storage.flight`](../storage/flight.md), [`quic.storage.ranges`](../storage/ranges.md), [`quic.storage.source`](../storage/source.md).
 
 | Type | | |
 | :--- | :--- | :--- |
@@ -13,7 +13,7 @@ Uses types from [`quic.connection.ownership`](../connection/ownership.md), [`qui
 | [`Ready`](#ready) | `rec` |  |
 | [`Buffer`](#buffer) | `rec` |  |
 | [`Attempt`](#attempt) | `rec` |  |
-| [`Storage`](#storage) | `rec` | streams, attempts: lent for the manager's lifetime, or nil to take them from                    the pool while they are in use chunks:            where every stream's bytes come from account:           whose budget they count against send_buffer_limit: bytes a stream may hold written and unacknowledged |
+| [`Storage`](#storage) | `rec` | streams:           lent for the manager's lifetime, or nil to take them from                    the pool while they are in use chunks:            where every stream's bytes come from account:           whose budget they count against send_buffer_limit: bytes every stream may hold written and unacknowledged,                    whatever the others hold send_window_limit: the most set_send_window lets all streams hold together |
 | [`Manager`](#manager) | `rec` |  |
 | [`Handle`](#handle) | `rec` |  |
 | [`AttemptToken`](#attempttoken) | `rec` |  |
@@ -29,19 +29,19 @@ Uses types from [`quic.connection.ownership`](../connection/ownership.md), [`qui
 | :--- | :--- |
 | [`initiated_by_server`](#initiated_by_server), [`unidirectional`](#unidirectional) | |
 | [`lent_records`](#lent_records) | the caller-lent record array, empty when records come from the pool |
-| [`lent_attempts`](#lent_attempts) | the caller-lent attempt array, empty when attempts come from the pool |
 | [`initialize`](#initialize), [`lease_core`](#lease_core), [`release_core`](#release_core) | |
 | [`attempts_drained`](#attempts_drained) | whether no attempt is reserved or in flight |
 | [`handle_at`](#handle_at) | the handle of the live stream at `index`, with source 0 when there is none |
 | [`next_ready`](#next_ready) | hands the owner the oldest stream with news, O(1) |
 | [`pending_news`](#pending_news) | whether next_ready or accept has anything to hand the owner, O(1): a stream with news it has not taken, or a peer stream it has not accepted |
 | [`storage_released`](#storage_released) | the pool gave chunks back, so every stream a refused chunk stopped may write |
+| [`set_send_window`](#set_send_window) | lets all streams together hold up to `bytes` written and unacknowledged, within the storage's limit |
 | [`open`](#open), [`accept`](#accept), [`update_max_data`](#update_max_data) | |
 | [`apply_peer_limits`](#apply_peer_limits) | binds the peer's authenticated initial transport limits exactly once |
 | [`update_max_stream_data`](#update_max_stream_data), [`receive_max_stream_data`](#receive_max_stream_data), [`update_max_streams`](#update_max_streams), [`write`](#write), [`finish`](#finish), [`cancel_send`](#cancel_send), [`cancel_receive`](#cancel_receive), [`prepare_control`](#prepare_control), [`prepare`](#prepare), [`cancel_prepared`](#cancel_prepared), [`publish`](#publish), [`on_terminal`](#on_terminal), [`receive_stream_data_blocked`](#receive_stream_data_blocked), [`receive_data_blocked`](#receive_data_blocked), [`receive_streams_blocked`](#receive_streams_blocked), [`receive_stream`](#receive_stream), [`receive_reset`](#receive_reset), [`acknowledge_reset`](#acknowledge_reset), [`receive_stop`](#receive_stop), [`read`](#read), [`credit`](#credit), [`snapshot`](#snapshot-1), [`release`](#release), [`begin_close`](#begin_close), [`finish_close`](#finish_close), [`apply_peer_limits_scoped`](#apply_peer_limits_scoped), [`update_max_data_scoped`](#update_max_data_scoped), [`receive_max_stream_data_scoped`](#receive_max_stream_data_scoped), [`update_max_streams_scoped`](#update_max_streams_scoped), [`prepare_control_scoped`](#prepare_control_scoped), [`prepare_scoped`](#prepare_scoped) | |
 | [`peek_control_scoped`](#peek_control_scoped) | what prepare_control_scoped would answer, with no token and nothing changed |
 | [`peek_scoped`](#peek_scoped) | what prepare_scoped would answer on `value`, with no token and nothing changed |
-| [`attempts_held`](#attempts_held) | whether a prepare can claim an attempt without taking a chunk from the pool |
+| [`attempt_ready`](#attempt_ready) | whether a prepare can record its attempt without taking a chunk |
 | [`cancel_prepared_scoped`](#cancel_prepared_scoped), [`publish_scoped`](#publish_scoped), [`on_terminal_scoped`](#on_terminal_scoped), [`receive_stream_data_blocked_scoped`](#receive_stream_data_blocked_scoped), [`receive_data_blocked_scoped`](#receive_data_blocked_scoped), [`receive_streams_blocked_scoped`](#receive_streams_blocked_scoped), [`receive_stream_scoped`](#receive_stream_scoped), [`receive_reset_scoped`](#receive_reset_scoped), [`receive_stop_scoped`](#receive_stop_scoped), [`begin_close_scoped`](#begin_close_scoped), [`finish_close_scoped`](#finish_close_scoped) | |
 
 ---
@@ -83,10 +83,9 @@ Uses types from [`quic.connection.ownership`](../connection/ownership.md), [`qui
 | `ERROR_OVERFLOW` | `u8` | `9` |  |
 | `ERROR_CANCELLED` | `u8` | `10` |  |
 | `ERROR_STORAGE` | `u8` | `11` | a receive the connection cannot store right now: the caller refuses the packet unacknowledged and the peer retransmits it |
-| `RECORDS_PER_BLOCK` | `usize` | `supply.BYTES / $size_of(Stream)` | records and attempts left unlent are taken from the pool a chunk at a time |
+| `RECORDS_PER_BLOCK` | `usize` | `supply.BYTES / $size_of(Stream)` | records left unlent are taken from the pool a chunk at a time |
 | `RECORDS_PACKED` | `usize` | `6` | the six h3 control streams an idle connection keeps open fit in one block |
 | `RECORD_BLOCKS` | `usize` | `8` |  |
-| `ATTEMPTS_PER_BLOCK` | `usize` | `supply.BYTES / $size_of(Attempt)` |  |
 | `READY_READABLE` | `u8` | `1` | news an owner can act on for one stream |
 | `READY_WRITABLE` | `u8` | `2` |  |
 | `READY_RESET` | `u8` | `4` |  |
@@ -161,6 +160,10 @@ pub rec Stream {
     ready_bits:         u8;
     blocked:            u8;
     receive_advertised: u64;
+    # the first offset never sent, and below it what has to be sent again.
+    # everything else from send_base to send_next is acknowledged or in flight
+    send_next: u64;
+    lost:      quic.storage.ranges.RangeSet;
     # send: the chunks written and not yet acknowledged, and the acknowledged
     # intervals above send_base. receive: the chunks holding unread bytes, and
     # the intervals present above receive_read
@@ -203,7 +206,6 @@ pub rec Buffer {
 
 ```mach
 pub rec Attempt {
-    generation:        u64;
     stream_index:      usize;
     stream_generation: u64;
     offset:            u64;
@@ -222,19 +224,20 @@ pub rec Attempt {
 pub rec Storage {
     streams:           *Stream;
     stream_capacity:   usize;
-    attempts:          *Attempt;
-    attempt_capacity:  usize;
     chunks:            *quic.storage.source.Provider;
     account:           *quic.storage.source.Account;
     send_buffer_limit: usize;
+    send_window_limit: usize;
 }
 ```
 
-streams, attempts: lent for the manager's lifetime, or nil to take them from
+streams:           lent for the manager's lifetime, or nil to take them from
                    the pool while they are in use
 chunks:            where every stream's bytes come from
 account:           whose budget they count against
-send_buffer_limit: bytes a stream may hold written and unacknowledged
+send_buffer_limit: bytes every stream may hold written and unacknowledged,
+                   whatever the others hold
+send_window_limit: the most set_send_window lets all streams hold together
 
 ### Manager
 
@@ -266,6 +269,10 @@ pub rec Manager {
     # bumped whenever send work may have appeared outside a core call, so an
     # idle core notices without scanning
     send_revision: u64;
+    # bytes written and unacknowledged on every stream together, and how many
+    # there may be before a stream is held to its own send_buffer_limit
+    send_buffered: u64;
+    send_window:   u64;
     ready_head:    usize;
     ready_tail:    usize;
     blocked_head:  usize;
@@ -274,20 +281,20 @@ pub rec Manager {
     ack_record_refusals: u64;
     # received frames refused for storage before their packet was acknowledged
     receive_storage_refusals: u64;
-    # records and attempts taken from the pool, and how many are in use
+    # records taken from the pool, and how many are in use
     record_blocks: [RECORD_BLOCKS]quic.storage.chunks.Block;
     record_live:   [RECORD_BLOCKS]usize;
-    attempt_block: quic.storage.chunks.Block;
-    attempts_live: usize;
-    # generations are the manager's, so a record or attempt taken again from a
-    # fresh chunk never matches a token issued before
-    stream_generation:  u64;
-    attempt_generation: u64;
-    core_lease:         u64;
-    valid:              bool;
-    closing:            bool;
-    # the lent record and attempt ranges, fixed from initialize on
-    owned: [2]quic.connection.ownership.Range;
+    # frames reserved or in flight, under numbers never used twice
+    attempts:     quic.storage.flight.Flight[Attempt];
+    next_attempt: u64;
+    # the manager's, so a record taken again from a fresh chunk never matches a
+    # handle issued before
+    stream_generation: u64;
+    core_lease:        u64;
+    valid:             bool;
+    closing:           bool;
+    # the lent record range, fixed from initialize on
+    owned: quic.connection.ownership.Range;
 }
 ```
 
@@ -306,9 +313,8 @@ pub rec Handle {
 
 ```mach
 pub rec AttemptToken {
-    source:     u64;
-    index:      usize;
-    generation: u64;
+    source: u64;
+    number: u64;
 }
 ```
 
@@ -441,14 +447,6 @@ pub fun lent_records(storage: Storage) quic.connection.ownership.Range
 
 the caller-lent record array, empty when records come from the pool
 
-### lent_attempts
-
-```mach
-pub fun lent_attempts(storage: Storage) quic.connection.ownership.Range
-```
-
-the caller-lent attempt array, empty when attempts come from the pool
-
 ### initialize
 
 ```mach
@@ -508,6 +506,16 @@ pub fun storage_released(manager: *Manager)
 ```
 
 the pool gave chunks back, so every stream a refused chunk stopped may write
+
+### set_send_window
+
+```mach
+pub fun set_send_window(manager: *Manager, bytes: u64)
+```
+
+lets all streams together hold up to `bytes` written and unacknowledged,
+within the storage's limit. a stream then keeps what the path can carry
+queued instead of waiting for each acknowledgement
 
 ### open
 
@@ -741,7 +749,7 @@ pub fun peek_control_scoped(manager: *Manager, source: u64) Prepared
 ```
 
 what prepare_control_scoped would answer, with no token and nothing
-changed. it assumes the attempt's chunk is granted, see attempts_held
+changed. it assumes the attempt's chunk is granted, see attempt_ready
 
 ### peek_scoped
 
@@ -751,15 +759,15 @@ pub fun peek_scoped(manager: *Manager, source: u64, value: Handle,
 ```
 
 what prepare_scoped would answer on `value`, with no token and nothing
-changed. it assumes the attempt's chunk is granted, see attempts_held
+changed. it assumes the attempt's chunk is granted, see attempt_ready
 
-### attempts_held
+### attempt_ready
 
 ```mach
-pub fun attempts_held(manager: *Manager) bool
+pub fun attempt_ready(manager: *Manager) bool
 ```
 
-whether a prepare can claim an attempt without taking a chunk from the pool
+whether a prepare can record its attempt without taking a chunk
 
 ### cancel_prepared_scoped
 

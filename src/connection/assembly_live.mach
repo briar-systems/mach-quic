@@ -16,6 +16,7 @@ use quic.crypto.protection;
 use packet_api: quic.packet.packet;
 use path_api:   quic.path.path;
 use ack_api:    quic.recovery.ack;
+use quic.storage.flight;
 use quic.storage.limited;
 use supply:       quic.storage.source;
 use datagram_api: quic.stream.datagram;
@@ -504,6 +505,11 @@ var datagram_frame_size: usize;
 #[testing]
 var listener_unvalidated: bool;
 
+# when set, both ends advertise the default windows instead of one chunk a
+# stream
+#[testing]
+var wide: bool;
+
 #[testing]
 fun connection_config(role: transport.Role) assembly.Config {
     var value: assembly.Config;
@@ -546,8 +552,10 @@ fun connection_config(role: transport.Role) assembly.Config {
         assembly.H3_CRITICAL_STREAMS_PER_PEER * 2)::u64;
     value.peer_unidirectional_streams =
         assembly.H3_CRITICAL_STREAMS_PER_PEER::u64;
-    value.receive_max_data        = assembly.STREAM_WINDOW::u64;
-    value.receive_stream_data     = assembly.STREAM_STRIDE::u64;
+    if (!wide) {
+        value.receive_max_data    = 65536;
+        value.receive_stream_data = 4096;
+    }
     value.peer_validated          = true;
     value.max_datagram_frame_size = datagram_frame_size;
     if (handshake_deadline_ns != 0) {
@@ -1345,7 +1353,7 @@ test assembly__production_h3_capacity_routing_and_close_share_one_binding {
     }
 
     var rollback_probe: RollbackProbe;
-    rollback_probe.attempt_state = (?dialer_storage.streams.active_attempts)::*u8;
+    rollback_probe.attempt_state = (?dialer_storage.streams.attempts.live)::*u8;
     rollback_probe.armed         = true;
     var rollback_entropy_source: secret.Entropy = secret.Entropy{
         context: (?rollback_probe)::ptr, secret_context: nil,
@@ -1373,7 +1381,7 @@ test assembly__production_h3_capacity_routing_and_close_share_one_binding {
         dialer.storage != ?dialer_storage || dialer.scratch != ?pump_scratch ||
         !dialer_storage.leased || !scratch.idle(?pump_scratch, ?pump_secret) ||
         dialer_storage.source != rollback_config.source ||
-        dialer.storage.streams.active_attempts != 1 ||
+        dialer.storage.streams.attempts.live != 1 ||
         dialer.storage.handshake_block.data == nil) { ret 240; }
     val repeated: assembly.InitResult = assembly.init_client(?dialer,
         ?rollback_config, ?dialer_storage, ?pump_scratch, ?pump_secret, test_chunks(),
@@ -1395,7 +1403,7 @@ test assembly__production_h3_capacity_routing_and_close_share_one_binding {
         dialer_storage.generation != retained_storage_generation) {
         ret 241;
     }
-    dialer.storage.streams.active_attempts = 0;
+    dialer.storage.streams.attempts.live = 0;
     # a connection torn down before its handshake gives the block back
     if (!assembly.release_closed(?dialer) || !assembly.reusable(?dialer) ||
         dialer_storage.handshake_block.data != nil || dialer.account.open ||
@@ -1848,7 +1856,7 @@ test assembly__one_instant_generates_a_batch_and_its_last_datagram_may_be_acknow
     val established: i32   = establish_direct(1500, 1500, 8, ?clock, ?moved);
     if (established != 0)             { ret established; }
     if (pump(?clock, ?moved, 4) != 0) { ret refusal(); }
-    # a stream buffers one chunk, so the data comes from several
+    # the peer grants a stream one chunk, so the data comes from several
     var i: usize = 0;
     for (i < 6) {
         val opened: transport.OpenResult = transport.open_stream[binding.Binding](
@@ -2610,12 +2618,13 @@ test assembly__a_port_whose_mtu_validation_fails_is_failed_and_the_listener_reve
 
 #[testing]
 fun sent_owner(value: *assembly.Connection, number: u64) *core.Owner {
-    var i: usize = 0;
-    for (i < value.storage.core.owner_capacity) {
-        val owner: *core.Owner = ?value.storage.core.owners[i];
-        if (owner.state == core.OWNER_SENT && owner.space == packet_api.SPACE_APPLICATION &&
+    val owners: *flight.Flight[core.Owner] = ?value.storage.core.owners;
+    var next:   u64                        = flight.next[core.Owner](owners, 0);
+    for (next != flight.NONE) {
+        val owner: *core.Owner = flight.find[core.Owner](owners, next);
+        if (owner.space == packet_api.SPACE_APPLICATION &&
             owner.packet_number == number) { ret owner; }
-        i = i + 1;
+        next = flight.next[core.Owner](owners, next + 1);
     }
     ret nil;
 }
@@ -2896,6 +2905,323 @@ fun next_deadline(clock: u64) u64 {
     ret next;
 }
 
+# one datagram on its way over the simulated link
+#[testing]
+rec InTransit {
+    bytes:       [1500]u8;
+    length:      usize;
+    arrives_at:  u64;
+    to_listener: bool;
+}
+
+#[testing]
+val LINK_DELAY_NS: u64   = 25000000;
+#[testing]
+val LINK_CAPACITY: usize = 4096;
+#[testing]
+var link_queue:    [LINK_CAPACITY]InTransit;
+#[testing]
+var link_head:     usize;
+#[testing]
+var link_tail:     usize;
+
+# puts everything `source` can send now on the link, less what the loss takes
+#[testing]
+fun link_send(source: *assembly.Connection, scope: *cancel.Scope, to_listener: bool,
+    clock: u64, lossy: *Lossy) bool {
+    for (link_tail - link_head < LINK_CAPACITY) {
+        val slot:      *InTransit          = ?link_queue[link_tail % LINK_CAPACITY];
+        val generated: transport.Generated = checked_generate(source, scope,
+            ?slot.bytes[0], 1500, instants.instant(clock));
+        if (generated.status == transport.STATUS_EMPTY ||
+            generated.status == transport.STATUS_BLOCKED) { ret true; }
+        if (generated.status != transport.STATUS_OK) { ret false; }
+        if (lossy_roll(lossy) < lossy.loss) {
+            lossy.dropped = lossy.dropped + 1;
+            cnt;
+        }
+        slot.length      = generated.count;
+        slot.arrives_at  = clock + LINK_DELAY_NS;
+        slot.to_listener = to_listener;
+        link_tail        = link_tail + 1;
+    }
+    ret false;
+}
+
+# what a transfer over the link reached at its most
+#[testing]
+rec Reached {
+    packets: usize;
+    stream:  u64;
+}
+
+# moves `total` bytes on each of `count` streams from the dialer over a link
+# with a 50 ms round trip, checking every byte
+#[testing]
+fun link_transfer(count: usize, total: usize, lossy: *Lossy, clock: *u64,
+    reached: *Reached) i32 {
+    var outgoing: [4]transport.Stream;
+    var incoming: [4]transport.Stream;
+    var sent:     [4]usize;
+    var received: [4]usize;
+    var ended:    [4]bool;
+    var accepted: usize = 0;
+    var finished: usize = 0;
+    var i:        usize = 0;
+    link_head = 0;
+    link_tail = 0;
+    # a period that shares no factor with a chunk, so misplaced bytes show
+    for (i < 4096) {
+        lossy_payload[i] = (i % 251)::u8;
+        i                = i + 1;
+    }
+    i = 0;
+    for (i < count) {
+        val opened: transport.OpenResult = transport.open_stream[binding.Binding](
+            ?dialer.driver, transport.BIDIRECTIONAL);
+        if (opened.status != transport.STATUS_OK) { ret 40; }
+        outgoing[i] = opened.stream;
+        i           = i + 1;
+    }
+    var rounds: usize = 0;
+    for (finished < count && rounds < 200000) {
+        i = 0;
+        for (i < count) {
+            for (sent[i] < total) {
+                val start: usize = sent[i] % 251;
+                var span:  usize = 251 * 15;
+                if (span > total - sent[i]) { span = total - sent[i]; }
+                val wrote: transport.WriteResult = transport.write_stream[binding.Binding](
+                    ?dialer.driver, outgoing[i], ?lossy_payload[start], span);
+                sent[i] = sent[i] + wrote.count;
+                if (sent[i] == total && transport.finish_stream[binding.Binding](
+                    ?dialer.driver, outgoing[i]).status != transport.STATUS_OK) { ret 41; }
+                if (wrote.count < span) { brk; }
+            }
+            i = i + 1;
+        }
+        if (!link_send(?dialer, ?dialer_scope, true, clock[0], lossy) ||
+            !link_send(?listener, ?listener_scope, false, clock[0], lossy)) { ret 42; }
+        if (dialer.storage.core.recovery_state.spaces[2].len > reached.packets) {
+            reached.packets = dialer.storage.core.recovery_state.spaces[2].len;
+        }
+        val block: *u8 = dialer.storage.streams.record_blocks[0].data;
+        if (block != nil) {
+            val first: *stream_api.Stream = block::*stream_api.Stream;
+            if (first.active && first.send_next - first.send_base > reached.stream) {
+                reached.stream = first.send_next - first.send_base;
+            }
+        }
+        var next: u64 = next_deadline(clock[0]);
+        if (link_head < link_tail) {
+            val arrival: u64 = link_queue[link_head % LINK_CAPACITY].arrives_at;
+            if (arrival < next) { next = arrival; }
+        }
+        clock[0] = next;
+        for (link_head < link_tail &&
+            link_queue[link_head % LINK_CAPACITY].arrives_at <= clock[0]) {
+            val slot: *InTransit = ?link_queue[link_head % LINK_CAPACITY];
+            var ok:   bool       = false;
+            if (slot.to_listener) {
+                ok = deliver(?listener, listener_endpoint(), dialer_endpoint(),
+                    ?slot.bytes[0], slot.length, clock[0]);
+            }
+            or {
+                ok = deliver(?dialer, dialer_endpoint(), listener_endpoint(),
+                    ?slot.bytes[0], slot.length, clock[0]);
+            }
+            if (!ok) { ret 43; }
+            link_head = link_head + 1;
+        }
+        if (!fire_due(?dialer, clock[0]) || !fire_due(?listener, clock[0])) { ret 44; }
+        for (accepted < count) {
+            val peer: transport.OpenResult = transport.accept_stream[binding.Binding](
+                ?listener.driver);
+            if (peer.status != transport.STATUS_OK) { brk; }
+            incoming[accepted] = peer.stream;
+            accepted           = accepted + 1;
+        }
+        i = 0;
+        for (i < accepted) {
+            for (!ended[i]) {
+                val got: usize = drain_stream(?listener.driver, incoming[i], ?lossy_sink[0],
+                    4096, ?ended[i]);
+                var k: usize = 0;
+                for (k < got) {
+                    if (lossy_sink[k] != ((received[i] + k) % 251)::u8) { ret 45; }
+                    k = k + 1;
+                }
+                received[i] = received[i] + got;
+                if (ended[i]) { finished = finished + 1; }
+                if (got > 0 && transport.credit_stream[binding.Binding](?listener.driver,
+                    incoming[i], got::u64).status != transport.STATUS_OK) { ret 46; }
+                if (got < 4096) { brk; }
+            }
+            i = i + 1;
+        }
+        rounds = rounds + 1;
+    }
+    i = 0;
+    for (i < count) {
+        if (received[i] != total) { ret 47; }
+        i = i + 1;
+    }
+    ret 0;
+}
+
+# lets the last acknowledgements land, with nothing left on the link
+#[testing]
+fun link_settle(lossy: *Lossy, clock: *u64) i32 {
+    lossy.loss = 0;
+    var i: usize = 0;
+    for (i < 64) {
+        for (link_head < link_tail) {
+            val slot: *InTransit = ?link_queue[link_head % LINK_CAPACITY];
+            if (slot.arrives_at > clock[0]) { clock[0] = slot.arrives_at; }
+            if (slot.to_listener) {
+                if (!deliver(?listener, listener_endpoint(), dialer_endpoint(),
+                    ?slot.bytes[0], slot.length, clock[0])) { ret 50; }
+            }
+            or (!deliver(?dialer, dialer_endpoint(), listener_endpoint(),
+                ?slot.bytes[0], slot.length, clock[0])) { ret 51; }
+            link_head = link_head + 1;
+        }
+        clock[0] = next_deadline(clock[0]);
+        if (!fire_due(?dialer, clock[0]) || !fire_due(?listener, clock[0]) ||
+            !link_send(?dialer, ?dialer_scope, true, clock[0], lossy) ||
+            !link_send(?listener, ?listener_scope, false, clock[0], lossy)) { ret 52; }
+        i = i + 1;
+    }
+    ret 0;
+}
+
+#[testing]
+fun establish_wide(clock: *u64) i32 {
+    var moved: usize = 0;
+    wide = true;
+    val established: i32 = establish_direct(1500, 1500, 8, clock, ?moved);
+    wide = false;
+    if (established != 0) { ret established; }
+    ret settle(clock, ?moved);
+}
+
+# the window opens to hundreds of packets, all of them in flight within one
+# round trip, most of them one stream's. what held them goes back after
+test assembly__hundreds_of_packets_go_out_in_one_round_trip {
+    var clock:       u64 = 1000;
+    val established: i32 = establish_wide(?clock);
+    if (established != 0) { ret established; }
+    var lossy:   Lossy;
+    var reached: Reached;
+    val moved:   i32 = link_transfer(2, 3 * 1024 * 1024, ?lossy, ?clock, ?reached);
+    if (moved != 0) { ret moved; }
+    if (reached.packets < 300 || reached.stream < 128 * 1024) {
+        print.eprintlnf("at most {} packets and {} bytes of one stream were in flight",
+            reached.packets, reached.stream);
+        ret 60;
+    }
+    val settled: i32 = link_settle(?lossy, ?clock);
+    if (settled != 0) { ret settled; }
+    if (!holds(?dialer, 1, 0) || !holds(?listener, 1, 0) ||
+        dialer.storage.streams.send_buffered != 0) { ret 61; }
+    ret 0;
+}
+
+# losses leave holes in every table and range set at once, and still every
+# byte arrives in its place
+test assembly__a_wide_window_recovers_from_loss {
+    var clock:       u64 = 1000;
+    val established: i32 = establish_wide(?clock);
+    if (established != 0) { ret established; }
+    var lossy:   Lossy;
+    var reached: Reached;
+    lossy.seed = 17;
+    lossy.loss = 20;
+    val moved: i32 = link_transfer(4, 512 * 1024, ?lossy, ?clock, ?reached);
+    if (moved != 0)         { ret moved; }
+    if (lossy.dropped < 16) { ret 60; }
+    val settled: i32 = link_settle(?lossy, ?clock);
+    if (settled != 0)                                     { ret settled; }
+    if (!holds(?dialer, 1, 0) || !holds(?listener, 1, 0)) { ret 61; }
+    ret 0;
+}
+
+# a whole flight is lost with more of it out than the window now allows, and a
+# control frame waits. the timeout's probe goes out all the same
+test assembly__a_probe_goes_out_over_a_full_window_whatever_it_carries {
+    var clock:       u64 = 1000;
+    val established: i32 = establish_wide(?clock);
+    if (established != 0) { ret established; }
+    val opened: transport.OpenResult = transport.open_stream[binding.Binding](
+        ?dialer.driver, transport.UNIDIRECTIONAL);
+    if (opened.status != transport.STATUS_OK ||
+        transport.write_stream[binding.Binding](?dialer.driver, opened.stream,
+        ?lossy_payload[0], 4096).count != 4096) { ret 40; }
+    link_head = 0;
+    link_tail = 0;
+    var lossy: Lossy;
+    lossy.loss = 1000;
+    if (!link_send(?dialer, ?dialer_scope, true, clock, ?lossy) || lossy.dropped < 3) { ret 41; }
+    dialer.storage.path_values[0].congestion.congestion_window = 2400;
+    dialer.storage.streams.max_data_pending                    = true;
+    val lost: usize           = lossy.dropped;
+    val due:  transport.Timer = transport.timer[binding.Binding](?dialer.driver);
+    if (!due.armed) { ret 42; }
+    clock = instants.nanos(due.deadline);
+    if (!fire_due(?dialer, clock) || !link_send(?dialer, ?dialer_scope, true, clock, ?lossy) ||
+        lossy.dropped <= lost || dialer.storage.core.probes_remaining != 0) { ret 43; }
+    val settled: i32 = link_settle(?lossy, ?clock);
+    if (settled != 0) { ret settled; }
+    val accepted: transport.OpenResult = transport.accept_stream[binding.Binding](
+        ?listener.driver);
+    var fin: bool = false;
+    if (accepted.status != transport.STATUS_OK || drain_stream(?listener.driver,
+        accepted.stream, ?lossy_sink[0], 4096, ?fin) != 4096) { ret 44; }
+    ret 0;
+}
+
+# many small packets need more records than the account has room for. the
+# sender waits for the flight to land, and everything written still arrives
+test assembly__a_table_the_account_cannot_grow_is_backpressure {
+    var clock:       u64 = 1000;
+    val established: i32 = establish_wide(?clock);
+    if (established != 0) { ret established; }
+    val opened: transport.OpenResult = transport.open_stream[binding.Binding](
+        ?dialer.driver, transport.UNIDIRECTIONAL);
+    if (opened.status != transport.STATUS_OK) { ret 40; }
+    # the stream records, a data chunk, a block for each table and one to
+    # spare, which is short of a second block for each
+    dialer.account.budgets[supply.SEND::usize] = 6 * supply.BYTES;
+    link_head                                  = 0;
+    link_tail                                  = 0;
+    var lossy: Lossy;
+    var i:     usize = 0;
+    for (i < 300) {
+        var byte: u8 = (i % 251)::u8;
+        if (transport.write_stream[binding.Binding](?dialer.driver, opened.stream,
+            ?byte, 1).count != 1 ||
+            !link_send(?dialer, ?dialer_scope, true, clock, ?lossy)) { ret 41; }
+        clock = clock + 50000;
+        i     = i + 1;
+    }
+    if (!dialer.storage.core.send_refused || link_tail < 32 || link_tail > 128 ||
+        dialer.storage.core.state != transport.ACTIVE) { ret 42; }
+    val settled: i32 = link_settle(?lossy, ?clock);
+    if (settled != 0) { ret settled; }
+    val accepted: transport.OpenResult = transport.accept_stream[binding.Binding](
+        ?listener.driver);
+    var fin: bool = false;
+    if (accepted.status != transport.STATUS_OK || drain_stream(?listener.driver,
+        accepted.stream, ?lossy_sink[0], 4096, ?fin) != 300) { ret 43; }
+    i = 0;
+    for (i < 300) {
+        if (lossy_sink[i] != (i % 251)::u8) { ret 44; }
+        i = i + 1;
+    }
+    if (dialer.storage.core.send_refused || !holds(?dialer, 1, 0)) { ret 45; }
+    ret 0;
+}
+
 #[testing]
 var lossy_streams: [10]transport.Stream;
 #[testing]
@@ -2988,7 +3314,7 @@ fun lossy_transfer(loss: u64, seed: u64) i32 {
     val records: usize = (10 + stream_api.RECORDS_PER_BLOCK - 1) / stream_api.RECORDS_PER_BLOCK;
     if (supply.held(?dialer.account, supply.SEND) != records || supply.held(?dialer.account, supply.RECEIVE) != 0 ||
         supply.held(?listener.account, supply.SEND) != records || supply.held(?listener.account, supply.RECEIVE) != 0 ||
-        dialer.storage.core.owners != nil || listener.storage.streams.attempt_block.data != nil) {
+        dialer.storage.core.owners.live != 0 || listener.storage.streams.attempts.live != 0) {
         ret 28;
     }
     ret 0;
@@ -3202,10 +3528,11 @@ fun transfer_observed(total: usize, peak: *Peak, clock: *u64, moved: *usize) i32
 # ends hold the same four send-lane blocks while their own packets are in
 # flight: a record block, the owner table, the application packet history and
 # the attempt block (stream data for the sender, MAX_STREAM_DATA for the
-# receiver). on top of that the sender holds one data chunk on the send lane,
-# never more because of STREAM_STRIDE, and the receiver one on the receive lane
+# receiver). on top of that the sender holds two data chunks on the send lane,
+# as the 4 KiB the peer grants the stream straddles a chunk boundary, and the
+# receiver one on the receive lane
 #[testing]
-val GUARD_ACTIVE_DIALER_SEND:      usize = 5;
+val GUARD_ACTIVE_DIALER_SEND:      usize = 6;
 #[testing]
 val GUARD_ACTIVE_DIALER_RECEIVE:   usize = 0;
 #[testing]
@@ -3497,13 +3824,13 @@ test assembly__a_probe_from_a_port_whose_validation_failed_is_answered {
 # whether a packet `value` sent still charges its path
 #[testing]
 fun charged(value: *assembly.Connection, path: path_api.Handle) bool {
-    var i: usize = 0;
-    for (i < value.storage.core.owner_capacity) {
-        val owner: *core.Owner = ?value.storage.core.owners[i];
-        if (owner.state == core.OWNER_SENT && owner.path_send.source == path.source &&
-            owner.path_send.path_index == path.index &&
-            owner.path_send.path_generation == path.generation) { ret true; }
-        i = i + 1;
+    val owners: *flight.Flight[core.Owner] = ?value.storage.core.owners;
+    var next:   u64                        = flight.next[core.Owner](owners, 0);
+    for (next != flight.NONE) {
+        val owner: *core.Owner = flight.find[core.Owner](owners, next);
+        if (owner.path.source == path.source && owner.path.index == path.index &&
+            owner.path.generation == path.generation) { ret true; }
+        next = flight.next[core.Owner](owners, next + 1);
     }
     ret false;
 }

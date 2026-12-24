@@ -1,6 +1,7 @@
 use quic.connection.ownership;
 use quic.packet.packet;
 use quic.storage.chunks;
+use quic.storage.flight;
 use quic.storage.limited;
 use quic.storage.ranges;
 use supply: quic.storage.source;
@@ -54,7 +55,6 @@ pub val ERROR_CANCELLED:     u8 = 10;
 # packet unacknowledged and the peer retransmits it
 pub val ERROR_STORAGE: u8 = 11;
 
-val ATTEMPT_FREE:     u8  = 0;
 val ATTEMPT_RESERVED: u8  = 1;
 val ATTEMPT_ACTIVE:   u8  = 2;
 val MAX_STREAM_COUNT: u64 = 1 << 60;
@@ -68,13 +68,12 @@ val RANGE_FLOOR:          usize = 32;
 # no stream, for the intrusive lists below
 val NO_STREAM: usize = 0xffffffffffffffff;
 
-# records and attempts left unlent are taken from the pool a chunk at a time
+# records left unlent are taken from the pool a chunk at a time
 pub val RECORDS_PER_BLOCK: usize = supply.BYTES / $size_of(Stream);
 # the six h3 control streams an idle connection keeps open fit in one block.
 # Stream is laid out to hold this, and a test fails when it no longer does
-pub val RECORDS_PACKED:     usize = 6;
-pub val RECORD_BLOCKS:      usize = 8;
-pub val ATTEMPTS_PER_BLOCK: usize = supply.BYTES / $size_of(Attempt);
+pub val RECORDS_PACKED: usize = 6;
+pub val RECORD_BLOCKS:  usize = 8;
 
 # news an owner can act on for one stream
 pub val READY_READABLE: u8 = 1;
@@ -149,6 +148,10 @@ pub rec Stream {
     ready_bits:         u8;
     blocked:            u8;
     receive_advertised: u64;
+    # the first offset never sent, and below it what has to be sent again.
+    # everything else from send_base to send_next is acknowledged or in flight
+    send_next: u64;
+    lost:      ranges.RangeSet;
     # send: the chunks written and not yet acknowledged, and the acknowledged
     # intervals above send_base. receive: the chunks holding unread bytes, and
     # the intervals present above receive_read
@@ -176,7 +179,6 @@ pub rec Buffer {
 }
 
 pub rec Attempt {
-    generation:        u64;
     stream_index:      usize;
     stream_generation: u64;
     offset:            u64;
@@ -188,19 +190,20 @@ pub rec Attempt {
     fin:               bool;
 }
 
-# streams, attempts: lent for the manager's lifetime, or nil to take them from
+# streams:           lent for the manager's lifetime, or nil to take them from
 #                    the pool while they are in use
 # chunks:            where every stream's bytes come from
 # account:           whose budget they count against
-# send_buffer_limit: bytes a stream may hold written and unacknowledged
+# send_buffer_limit: bytes every stream may hold written and unacknowledged,
+#                    whatever the others hold
+# send_window_limit: the most set_send_window lets all streams hold together
 pub rec Storage {
     streams:           *Stream;
     stream_capacity:   usize;
-    attempts:          *Attempt;
-    attempt_capacity:  usize;
     chunks:            *supply.Provider;
     account:           *supply.Account;
     send_buffer_limit: usize;
+    send_window_limit: usize;
 }
 
 pub rec Manager {
@@ -230,6 +233,10 @@ pub rec Manager {
     # bumped whenever send work may have appeared outside a core call, so an
     # idle core notices without scanning
     send_revision: u64;
+    # bytes written and unacknowledged on every stream together, and how many
+    # there may be before a stream is held to its own send_buffer_limit
+    send_buffered: u64;
+    send_window:   u64;
     ready_head:    usize;
     ready_tail:    usize;
     blocked_head:  usize;
@@ -238,20 +245,20 @@ pub rec Manager {
     ack_record_refusals: u64;
     # received frames refused for storage before their packet was acknowledged
     receive_storage_refusals: u64;
-    # records and attempts taken from the pool, and how many are in use
+    # records taken from the pool, and how many are in use
     record_blocks: [RECORD_BLOCKS]chunks.Block;
     record_live:   [RECORD_BLOCKS]usize;
-    attempt_block: chunks.Block;
-    attempts_live: usize;
-    # generations are the manager's, so a record or attempt taken again from a
-    # fresh chunk never matches a token issued before
-    stream_generation:  u64;
-    attempt_generation: u64;
-    core_lease:         u64;
-    valid:              bool;
-    closing:            bool;
-    # the lent record and attempt ranges, fixed from initialize on
-    owned: [2]ownership.Range;
+    # frames reserved or in flight, under numbers never used twice
+    attempts:     flight.Flight[Attempt];
+    next_attempt: u64;
+    # the manager's, so a record taken again from a fresh chunk never matches a
+    # handle issued before
+    stream_generation: u64;
+    core_lease:        u64;
+    valid:             bool;
+    closing:           bool;
+    # the lent record range, fixed from initialize on
+    owned: ownership.Range;
 }
 
 pub rec Handle {
@@ -262,9 +269,8 @@ pub rec Handle {
 }
 
 pub rec AttemptToken {
-    source:     u64;
-    index:      usize;
-    generation: u64;
+    source: u64;
+    number: u64;
 }
 
 pub rec CreateResult {
@@ -395,18 +401,12 @@ fun valid_config(config: Config, storage: Storage) bool {
         config.send_local_bidirectional_limit > varint.MAX || config.send_peer_bidirectional_limit > varint.MAX ||
         config.send_unidirectional_limit > varint.MAX || config.receive_local_bidirectional_limit > varint.MAX ||
         config.receive_peer_bidirectional_limit > varint.MAX || config.receive_unidirectional_limit > varint.MAX) { ret false; }
-    if (storage.stream_capacity == 0 || storage.attempt_capacity == 0 ||
+    if (storage.stream_capacity == 0 ||
         storage.chunks == nil || storage.account == nil || !storage.account.open ||
         storage.send_buffer_limit == 0) { ret false; }
-    if ((storage.streams == nil &&
-        storage.stream_capacity > RECORDS_PER_BLOCK * RECORD_BLOCKS) ||
-        (storage.attempts == nil && storage.attempt_capacity > ATTEMPTS_PER_BLOCK)) {
-        ret false;
-    }
-    var ranges: [2]ownership.Range;
-    ranges[0] = lent_records(storage);
-    ranges[1] = lent_attempts(storage);
-    ret ownership.all_disjoint(?ranges[0], 2);
+    if (storage.streams == nil &&
+        storage.stream_capacity > RECORDS_PER_BLOCK * RECORD_BLOCKS) { ret false; }
+    ret lent_records(storage).valid;
 }
 
 # the caller-lent record array, empty when records come from the pool
@@ -418,15 +418,6 @@ pub fun lent_records(storage: Storage) ownership.Range {
         $size_of(Stream), ownership.ZERO_FORBIDDEN);
 }
 
-# the caller-lent attempt array, empty when attempts come from the pool
-pub fun lent_attempts(storage: Storage) ownership.Range {
-    if (storage.attempts == nil) {
-        ret ownership.array(nil::*u8, 0, $size_of(Attempt), ownership.ZERO_ALLOWED);
-    }
-    ret ownership.array(storage.attempts::*u8, storage.attempt_capacity,
-        $size_of(Attempt), ownership.ZERO_FORBIDDEN);
-}
-
 fun next_generation(value: u64) u64 {
     if (value == 0 - 1::u64) { ret 1; }
     ret value + 1;
@@ -434,29 +425,21 @@ fun next_generation(value: u64) u64 {
 
 pub fun initialize(manager: *Manager, config: Config, storage: Storage) bool {
     if (manager == nil) { ret false; }
-    var ranges: [3]ownership.Range;
-    ranges[0] = ownership.bytes((?manager.config)::*u8, $size_of(Manager),
-        ownership.ZERO_FORBIDDEN);
-    ranges[1] = lent_records(storage);
-    ranges[2] = lent_attempts(storage);
-    if (!ownership.all_disjoint(?ranges[0], 3) || manager.valid ||
+    val lent: ownership.Range = lent_records(storage);
+    if (!manager_record_valid(manager) || !lent.valid ||
+        !ownership.disjoint(lent, ownership.bytes((?manager.config)::*u8,
+        $size_of(Manager), ownership.ZERO_FORBIDDEN)) || manager.valid ||
         !valid_config(config, storage)) { ret false; }
     var candidate: Manager;
-    candidate.config   = config;
-    candidate.storage  = storage;
-    candidate.owned[0] = ranges[1];
-    candidate.owned[1] = ranges[2];
+    candidate.config       = config;
+    candidate.storage      = storage;
+    candidate.owned        = lent;
+    candidate.next_attempt = 1;
     var i: usize = 0;
     for (storage.streams != nil && i < storage.stream_capacity) {
         storage.streams[i].generation = 0;
         storage.streams[i].active     = false;
         i                             = i + 1;
-    }
-    i = 0;
-    for (storage.attempts != nil && i < storage.attempt_capacity) {
-        storage.attempts[i].generation = 0;
-        storage.attempts[i].state      = ATTEMPT_FREE;
-        i                              = i + 1;
     }
     candidate.send_max_data        = config.send_max_data;
     candidate.receive_max_data     = config.receive_max_data;
@@ -497,8 +480,7 @@ fun borrowed_disjoint(manager: *Manager, borrowed: ownership.Range) bool {
     if (!manager_record_valid(manager) || !borrowed.valid ||
         !ownership.disjoint(borrowed, ownership.bytes((?manager.config)::*u8,
         $size_of(Manager), ownership.ZERO_FORBIDDEN))) { ret false; }
-    ret ownership.disjoint(borrowed, manager.owned[0]) &&
-        ownership.disjoint(borrowed, manager.owned[1]);
+    ret ownership.disjoint(borrowed, manager.owned);
 }
 
 # the record at `index`, or nil when its chunk is not held
@@ -578,43 +560,15 @@ fun record_dropped(manager: *Manager, index: usize) {
     }
 }
 
-# the attempt at `index`, or nil when its chunk is not held
-fun attempt_at(manager: *Manager, index: usize) *Attempt {
-    if (index >= manager.storage.attempt_capacity) { ret nil; }
-    if (manager.storage.attempts != nil)           { ret ?manager.storage.attempts[index]; }
-    val block: *u8 = manager.attempt_block.data;
-    if (block == nil) { ret nil; }
-    ret ?(block::*Attempt)[index];
-}
-
-fun attempt_free(manager: *Manager, index: usize) bool {
-    val attempt: *Attempt = attempt_at(manager, index);
-    ret attempt == nil || attempt.state == ATTEMPT_FREE;
-}
-
-# the first free attempt index, or the capacity when none is
-fun free_attempt_index(manager: *Manager) usize {
-    var index: usize = 0;
-    for (index < manager.storage.attempt_capacity && !attempt_free(manager, index)) {
-        index = index + 1;
-    }
-    ret index;
-}
-
-# takes the free attempt at `index` under a new generation, or nil when its
-# chunk is refused
-fun occupy_attempt(manager: *Manager, index: usize) *Attempt {
-    if (manager.storage.attempts == nil && manager.attempt_block.data == nil) {
-        var from: ranges.Source = record_source(manager);
-        if (!chunks.take_block(?from, ?manager.attempt_block)) { ret nil; }
-    }
-    val attempt: *Attempt = attempt_at(manager, index);
-    var clean:   Attempt;
-    manager.attempt_generation = next_generation(manager.attempt_generation);
-    clean.generation           = manager.attempt_generation;
-    @attempt                   = clean;
-    manager.attempts_live      = manager.attempts_live + 1;
-    ret attempt;
+# records a frame as reserved under the next number, or nil when the pool
+# refuses the block it needs
+fun reserve_attempt(manager: *Manager, attempt: Attempt) *Attempt {
+    var from: ranges.Source = source(manager, supply.SEND);
+    if (!flight.make_room[Attempt](?manager.attempts, ?from, manager.next_attempt)) { ret nil; }
+    val placed: *Attempt = flight.put[Attempt](?manager.attempts, manager.next_attempt, attempt);
+    placed.state         = ATTEMPT_RESERVED;
+    manager.next_attempt = manager.next_attempt + 1;
+    ret placed;
 }
 
 fun handle(manager: *Manager, index: usize) Handle {
@@ -720,6 +674,7 @@ fun initialize_stream(manager: *Manager, index: usize, id: u64, local: bool, acc
     stream.blocked_prev       = NO_STREAM;
     stream.blocked_next       = NO_STREAM;
     stream.send.ranges        = ranges.make(ranges.SPILL_CAPACITY);
+    stream.lost               = ranges.make(ranges.SPILL_CAPACITY);
     stream.receive.ranges     = ranges.make(receive_cap(stream.receive_limit));
     @record(manager, index)   = stream;
     record_taken(manager, index);
@@ -736,13 +691,7 @@ fun create_error(code: u8) CreateResult {
 
 # whether no attempt is reserved or in flight
 pub fun attempts_drained(manager: *Manager) bool {
-    if (!manager_record_valid(manager) || manager.active_attempts != 0) { ret false; }
-    var i: usize = 0;
-    for (i < manager.storage.attempt_capacity) {
-        if (!attempt_free(manager, i)) { ret false; }
-        i = i + 1;
-    }
-    ret true;
+    ret manager_record_valid(manager) && manager.attempts.live == 0;
 }
 
 # the handle of the live stream at `index`, with source 0 when there is none
@@ -879,6 +828,40 @@ pub fun pending_news(manager: *Manager) bool {
 pub fun storage_released(manager: *Manager) {
     if (!manager_record_valid(manager) || !manager.valid) { ret; }
     release_blocked(manager, BLOCKED_STORAGE);
+}
+
+# lets all streams together hold up to `bytes` written and unacknowledged,
+# within the storage's limit. a stream then keeps what the path can carry
+# queued instead of waiting for each acknowledgement
+pub fun set_send_window(manager: *Manager, bytes: u64) {
+    if (!manager_record_valid(manager) || !manager.valid) { ret; }
+    val window: u64 = minimum(bytes, manager.storage.send_window_limit::u64);
+    if (window == manager.send_window) { ret; }
+    manager.send_window = window;
+    wake_window(manager);
+}
+
+# reports streams stopped for storage writable once a quarter of the window is
+# free, so they are not woken for each packet acknowledged
+fun wake_window(manager: *Manager) {
+    if (manager.send_window != 0 &&
+        manager.send_buffered <= manager.send_window - manager.send_window / 4) {
+        release_blocked(manager, BLOCKED_STORAGE);
+    }
+}
+
+# the bytes a stream may still buffer: its own share, or more while the window
+# all streams share has room, up to what one chunk list can span
+fun storage_room(manager: *Manager, stream: *Stream) usize {
+    val held:  u64 = stream.send_write - stream.send_base;
+    var limit: u64 = manager.storage.send_buffer_limit::u64;
+    if (manager.send_buffered < manager.send_window) {
+        val shared: u64 = held + manager.send_window - manager.send_buffered;
+        if (shared > limit) { limit = shared; }
+    }
+    limit = minimum(limit, chunks.WINDOW::u64);
+    if (held >= limit) { ret 0; }
+    ret (limit - held)::usize;
 }
 
 pub fun open(manager: *Manager, direction: u8) CreateResult {
@@ -1151,12 +1134,8 @@ pub fun write(manager: *Manager, value: Handle, data: *u8, length: usize) WriteR
         result.status = STATUS_FINISHED;
         ret result;
     }
-    val buffered:          u64   = stream.send_write - stream.send_base;
-    var storage_allowance: usize = 0;
-    if (buffered < manager.storage.send_buffer_limit::u64) {
-        storage_allowance = manager.storage.send_buffer_limit - buffered::usize;
-    }
-    var stream_allowance: u64 = 0;
+    val storage_allowance: usize = storage_room(manager, stream);
+    var stream_allowance:  u64   = 0;
     if (stream.send_write < stream.send_limit) { stream_allowance = stream.send_limit - stream.send_write; }
     var connection_allowance: u64 = 0;
     if (manager.send_committed < manager.send_max_data) { connection_allowance = manager.send_max_data - manager.send_committed; }
@@ -1193,6 +1172,7 @@ pub fun write(manager: *Manager, value: Handle, data: *u8, length: usize) WriteR
     }
     stream.send_write         = stream.send_write + count::u64;
     manager.send_committed    = manager.send_committed + count::u64;
+    manager.send_buffered     = manager.send_buffered + count::u64;
     result.count              = count;
     result.connection_blocked = count < length && connection_allowance <= count::u64;
     result.stream_blocked     = count < length && stream_allowance <= count::u64;
@@ -1290,30 +1270,22 @@ pub fun cancel_receive(manager: *Manager, value: Handle, error_code: u64) Operat
     ret result;
 }
 
-fun attempt_token(manager: *Manager, index: usize) AttemptToken {
-    var value: AttemptToken;
-    value.source     = manager.config.source;
-    value.index      = index;
-    value.generation = attempt_at(manager, index).generation;
-    ret value;
+fun attempt_token(manager: *Manager, number: u64) AttemptToken {
+    ret AttemptToken{source: manager.config.source, number: number};
 }
 
-fun valid_attempt(manager: *Manager, value: AttemptToken, state: u8) bool {
-    if (!manager_record_valid(manager) || !manager.valid || value.source != manager.config.source ||
-        value.index >= manager.storage.attempt_capacity) { ret false; }
-    val attempt: *Attempt = attempt_at(manager, value.index);
-    ret attempt != nil && attempt.generation == value.generation && attempt.state == state;
+# the attempt a token names, or nil when it is not in `state`
+fun attempt_in(manager: *Manager, value: AttemptToken, state: u8) *Attempt {
+    if (!manager_record_valid(manager) || !manager.valid ||
+        value.source != manager.config.source) { ret nil; }
+    val attempt: *Attempt = flight.find[Attempt](?manager.attempts, value.number);
+    if (attempt == nil || attempt.state != state) { ret nil; }
+    ret attempt;
 }
 
-fun free_attempt(manager: *Manager, index: usize) {
-    val attempt: *Attempt = attempt_at(manager, index);
-    attempt.state      = ATTEMPT_FREE;
-    attempt.generation = 0;
-    if (manager.attempts_live > 0) { manager.attempts_live = manager.attempts_live - 1; }
-    if (manager.attempts_live == 0 && manager.attempt_block.data != nil) {
-        var from: ranges.Source = record_source(manager);
-        chunks.give_block(?from, ?manager.attempt_block);
-    }
+fun free_attempt(manager: *Manager, value: AttemptToken) {
+    var from: ranges.Source = source(manager, supply.SEND);
+    flight.remove[Attempt](?manager.attempts, ?from, value.number);
 }
 
 fun prepared_error(status: u8, code: u8) Prepared {
@@ -1324,11 +1296,10 @@ fun prepared_error(status: u8, code: u8) Prepared {
 }
 
 # the flow-control frame prepare_control would send, reported as it would
-# report it but with no token, the attempt it would take in `attempt_index`
-# and the stream it names in `stream_index`. it changes nothing, and it
-# assumes the attempt's chunk is granted when one must be taken
-fun select_control(manager: *Manager, attempt_index: *usize,
-    stream_index: *usize) Prepared {
+# report it but with no token, and the stream it names in `stream_index`. it
+# changes nothing, and it assumes the attempt's chunk is granted when one must
+# be taken
+fun select_control(manager: *Manager, stream_index: *usize) Prepared {
     if (!manager_record_valid(manager) || !manager.valid || manager.closing) {
         ret prepared_error(STATUS_ERROR, ERROR_STATE);
     }
@@ -1368,10 +1339,6 @@ fun select_control(manager: *Manager, attempt_index: *usize,
         empty.status = STATUS_EMPTY;
         ret empty;
     }
-    @attempt_index = free_attempt_index(manager);
-    if (@attempt_index == manager.storage.attempt_capacity) {
-        ret prepared_error(STATUS_BLOCKED, ERROR_CAPACITY);
-    }
     var result: Prepared;
     result.ok      = true;
     result.status  = STATUS_OK;
@@ -1387,69 +1354,57 @@ pub fun prepare_control(manager: *Manager) Prepared {
     if (manager_record_valid(manager) && manager.core_lease != 0) {
         ret prepared_error(STATUS_ERROR, ERROR_STATE);
     }
-    var attempt_index: usize    = 0;
-    var stream_index:  usize    = 0;
-    var result:        Prepared = select_control(manager, ?attempt_index, ?stream_index);
+    var stream_index: usize    = 0;
+    var result:       Prepared = select_control(manager, ?stream_index);
     if (result.status != STATUS_OK) { ret result; }
-    val attempt: *Attempt = occupy_attempt(manager, attempt_index);
-    if (attempt == nil) { ret prepared_error(STATUS_BLOCKED, ERROR_STORAGE); }
-    attempt.stream_index      = stream_index;
-    attempt.stream_generation = 0;
+    var attempt: Attempt;
+    attempt.stream_index = stream_index;
+    attempt.maximum      = result.maximum;
+    attempt.kind         = result.kind;
     if (stream_index < manager.storage.stream_capacity) {
         attempt.stream_generation = record(manager, stream_index).generation;
     }
-    attempt.maximum          = result.maximum;
-    attempt.kind             = result.kind;
-    attempt.state            = ATTEMPT_RESERVED;
+    result.token = attempt_token(manager, manager.next_attempt);
+    if (reserve_attempt(manager, attempt) == nil) {
+        ret prepared_error(STATUS_BLOCKED, ERROR_STORAGE);
+    }
     manager.control_prepared = true;
-    result.token             = attempt_token(manager, attempt_index);
     ret result;
 }
 
-# the end of the published data attempt of stream `index` that covers
-# `offset`, or `offset` when none does
-fun inflight_end(manager: *Manager, index: usize, offset: u64) u64 {
+# the next bytes to send, neither acknowledged nor in flight: what was lost
+# first, then what was never sent. an empty interval when there is nothing
+fun unsent(stream: *Stream) ranges.Interval {
     var i: usize = 0;
-    for (i < manager.storage.attempt_capacity) {
-        val attempt: *Attempt = attempt_at(manager, i);
-        if (attempt != nil && attempt.state == ATTEMPT_ACTIVE && attempt.kind == SEND_STREAM &&
-            attempt.stream_index == index && attempt.length > 0 &&
-            attempt.offset <= offset && offset < attempt.offset + attempt.length::u64) {
-            ret attempt.offset + attempt.length::u64;
+    for (i < ranges.count(?stream.lost)) {
+        val lost:  ranges.Interval = ranges.at(?stream.lost, i);
+        val start: u64             = ranges.gap_start(?stream.send.ranges, lost.start, lost.end);
+        if (start < lost.end) {
+            ret ranges.Interval{start: start,
+                end: ranges.gap_end(?stream.send.ranges, start, lost.end)};
         }
         i = i + 1;
     }
-    ret offset;
+    val start: u64 = ranges.gap_start(?stream.send.ranges, stream.send_next, stream.send_write);
+    ret ranges.Interval{start: start,
+        end: ranges.gap_end(?stream.send.ranges, start, stream.send_write)};
 }
 
-# the nearest start of a published data attempt of stream `index` after
-# `offset`, capped at `limit`
-fun next_inflight_start(manager: *Manager, index: usize, offset: u64, limit: u64) u64 {
-    var nearest: u64   = limit;
-    var i:       usize = 0;
-    for (i < manager.storage.attempt_capacity) {
-        val attempt: *Attempt = attempt_at(manager, i);
-        if (attempt != nil && attempt.state == ATTEMPT_ACTIVE && attempt.kind == SEND_STREAM &&
-            attempt.stream_index == index && attempt.length > 0 &&
-            attempt.offset > offset && attempt.offset < nearest) {
-            nearest = attempt.offset;
-        }
-        i = i + 1;
-    }
-    ret nearest;
+# what a probe repeats: the first bytes not acknowledged, in flight or not
+fun unacknowledged(stream: *Stream) ranges.Interval {
+    val start: u64 = ranges.gap_start(?stream.send.ranges, stream.send_base, stream.send_write);
+    ret ranges.Interval{start: start,
+        end: ranges.gap_end(?stream.send.ranges, start, stream.send_write)};
 }
 
 # what prepare would send on `value`, reported as it would report it but with
-# no token, the attempt it would take in `attempt_index` and the chunk its
-# bytes lie in. it changes nothing, and it assumes the attempt's chunk is
-# granted when one must be taken
+# no token, and the chunk its bytes lie in. it changes nothing, and it assumes
+# the attempt's chunk is granted when one must be taken
 fun select_stream(manager: *Manager, value: Handle, maximum_bytes: usize, probe: bool,
-    attempt_index: *usize, chunk: *supply.Ref) Prepared {
+    chunk: *supply.Ref) Prepared {
     if (!valid_handle(manager, value) || manager.closing) { ret prepared_error(STATUS_ERROR, ERROR_TOKEN); }
     val stream: *Stream = record(manager, value.index);
     if (stream.has_prepared) { ret prepared_error(STATUS_BLOCKED, ERROR_CAPACITY); }
-    @attempt_index = free_attempt_index(manager);
-    if (@attempt_index == manager.storage.attempt_capacity) { ret prepared_error(STATUS_BLOCKED, ERROR_CAPACITY); }
     var kind:        u8    = 0;
     var offset:      u64   = 0;
     var length:      usize = 0;
@@ -1465,22 +1420,12 @@ fun select_stream(manager: *Manager, value: Handle, maximum_bytes: usize, probe:
         kind = SEND_STOP;
     }
     or (!stream.send_cancelled && stream.can_send && maximum_bytes > 0) {
-        # the first byte neither acknowledged nor, unless probing, in flight
-        var cursor: u64 = ranges.gap_start(?stream.send.ranges, stream.send_base,
-            stream.send_write);
-        if (!probe) {
-            var hops: usize = 0;
-            for (cursor < stream.send_write && hops <= manager.storage.attempt_capacity) {
-                val covered: u64 = inflight_end(manager, value.index, cursor);
-                if (covered == cursor) { brk; }
-                cursor = ranges.gap_start(?stream.send.ranges, covered, stream.send_write);
-                hops   = hops + 1;
-            }
-        }
+        var span: ranges.Interval = unsent(stream);
+        if (probe) { span = unacknowledged(stream); }
+        val cursor: u64 = span.start;
         if (cursor < stream.send_write) {
-            var limit: u64 = ranges.gap_end(?stream.send.ranges, cursor, stream.send_write);
-            if (!probe) { limit = next_inflight_start(manager, value.index, cursor, limit); }
-            val room: u64 = chunks.room(cursor);
+            var limit: u64 = span.end;
+            val room:  u64 = chunks.room(cursor);
             if (limit - cursor > room) { limit = cursor + room; }
             val slot: *chunks.Slot = chunks.find(?stream.send.chunks, chunks.number_of(cursor));
             if (slot != nil) {
@@ -1528,38 +1473,36 @@ pub fun prepare(manager: *Manager, value: Handle, maximum_bytes: usize, probe: b
     if (manager_record_valid(manager) && manager.core_lease != 0) {
         ret prepared_error(STATUS_ERROR, ERROR_TOKEN);
     }
-    var attempt_index: usize    = 0;
-    var chunk:         supply.Ref;
-    var result:        Prepared = select_stream(manager, value, maximum_bytes, probe,
-        ?attempt_index, ?chunk);
+    var attempt: Attempt;
+    var result:  Prepared = select_stream(manager, value, maximum_bytes, probe,
+        ?attempt.chunk);
     if (result.status != STATUS_OK) { ret result; }
-    val attempt: *Attempt = occupy_attempt(manager, attempt_index);
-    if (attempt == nil) { ret prepared_error(STATUS_BLOCKED, ERROR_STORAGE); }
-    attempt.stream_index                      = value.index;
-    attempt.stream_generation                 = value.generation;
-    attempt.offset                            = result.offset;
-    attempt.length                            = result.data.len;
-    attempt.chunk                             = chunk;
-    attempt.kind                              = result.kind;
-    attempt.fin                               = result.fin;
-    attempt.state                             = ATTEMPT_RESERVED;
+    attempt.stream_index      = value.index;
+    attempt.stream_generation = value.generation;
+    attempt.offset            = result.offset;
+    attempt.length            = result.data.len;
+    attempt.kind              = result.kind;
+    attempt.fin               = result.fin;
+    result.token              = attempt_token(manager, manager.next_attempt);
+    if (reserve_attempt(manager, attempt) == nil) {
+        ret prepared_error(STATUS_BLOCKED, ERROR_STORAGE);
+    }
     record(manager, value.index).has_prepared = true;
-    result.token                              = attempt_token(manager, attempt_index);
     ret result;
 }
 
 pub fun cancel_prepared(manager: *Manager, prepared: Prepared) OperationResult {
     if (!manager_record_valid(manager) || manager.core_lease != 0 ||
-        !prepared.ok || !valid_attempt(manager, prepared.token, ATTEMPT_RESERVED)) {
+        !prepared.ok || attempt_in(manager, prepared.token, ATTEMPT_RESERVED) == nil) {
         var stale: OperationResult = operation_error(ERROR_TOKEN);
         stale.status = STATUS_STALE;
         ret stale;
     }
-    val attempt: Attempt = @attempt_at(manager, prepared.token.index);
+    val attempt: Attempt = @attempt_in(manager, prepared.token, ATTEMPT_RESERVED);
     if (attempt.kind >= SEND_MAX_DATA && attempt.kind <= SEND_MAX_STREAMS_UNI) {
         if (!manager.control_prepared) { ret operation_error(ERROR_STATE); }
         manager.control_prepared = false;
-        free_attempt(manager, prepared.token.index);
+        free_attempt(manager, prepared.token);
         var cancelled: OperationResult;
         cancelled.status = STATUS_OK;
         ret cancelled;
@@ -1568,7 +1511,7 @@ pub fun cancel_prepared(manager: *Manager, prepared: Prepared) OperationResult {
         val stream: *Stream = record(manager, attempt.stream_index);
         if (stream.active && stream.generation == attempt.stream_generation) { stream.has_prepared = false; }
     }
-    free_attempt(manager, prepared.token.index);
+    free_attempt(manager, prepared.token);
     var result: OperationResult;
     result.status = STATUS_OK;
     ret result;
@@ -1578,12 +1521,12 @@ pub fun publish(manager: *Manager, prepared: Prepared) OperationResult {
     if (!manager_record_valid(manager) || manager.core_lease != 0) {
         ret operation_error(ERROR_STATE);
     }
-    if (!prepared.ok || !valid_attempt(manager, prepared.token, ATTEMPT_RESERVED)) {
+    val attempt: *Attempt = attempt_in(manager, prepared.token, ATTEMPT_RESERVED);
+    if (!prepared.ok || attempt == nil) {
         var stale: OperationResult = operation_error(ERROR_TOKEN);
         stale.status = STATUS_STALE;
         ret stale;
     }
-    val attempt: *Attempt = attempt_at(manager, prepared.token.index);
     if (attempt.kind >= SEND_MAX_DATA && attempt.kind <= SEND_MAX_STREAMS_UNI) {
         if (!manager.control_prepared) { ret operation_error(ERROR_STATE); }
         if (attempt.kind == SEND_MAX_STREAM_DATA) {
@@ -1633,6 +1576,11 @@ pub fun publish(manager: *Manager, prepared: Prepared) OperationResult {
         if (attempt.length > 0 && !supply.retain(manager.storage.chunks, attempt.chunk)) {
             attempt.length = 0;
         }
+        val end: u64 = attempt.offset + attempt.length::u64;
+        if (end > stream.send_next) { stream.send_next = end; }
+        # when this cannot be recorded the bytes are only sent once more
+        var from: ranges.Source = source(manager, supply.SEND);
+        ranges.remove(?stream.lost, attempt.offset, end, ?from);
         if (attempt.fin) {
             stream.fin_pending  = false;
             stream.fin_inflight = stream.fin_inflight + 1;
@@ -1655,35 +1603,65 @@ pub fun publish(manager: *Manager, prepared: Prepared) OperationResult {
     ret result;
 }
 
+# notes that nothing in [start, end) is in flight any more, so what of it is
+# not acknowledged is sent again. when that cannot be recorded, everything from
+# there on is sent again instead
+fun note_lost(manager: *Manager, stream: *Stream, start: u64, end: u64) {
+    var from:   ranges.Source = source(manager, supply.SEND);
+    var cursor: u64           = ranges.gap_start(?stream.send.ranges, start, end);
+    for (cursor < end && cursor < stream.send_next) {
+        val limit: u64 = ranges.gap_end(?stream.send.ranges, cursor, end);
+        if (ranges.insert(?stream.lost, cursor, limit, ?from) != ranges.STATUS_OK) {
+            stream.send_next = cursor;
+            ranges.drop_suffix(?stream.lost, cursor, ?from);
+            ret;
+        }
+        cursor = ranges.gap_start(?stream.send.ranges, limit, end);
+    }
+}
+
+# forgets the bytes below `base`, which the peer has or never will
+fun advance_base(manager: *Manager, stream: *Stream, base: u64) {
+    var from: ranges.Source = source(manager, supply.SEND);
+    manager.send_buffered = manager.send_buffered - (base - stream.send_base);
+    stream.send_base      = base;
+    if (stream.send_next < base) { stream.send_next = base; }
+    ranges.drop_prefix(?stream.send.ranges, base, ?from);
+    ranges.drop_prefix(?stream.lost, base, ?from);
+}
+
+fun release_send(manager: *Manager, stream: *Stream) {
+    advance_base(manager, stream, stream.send_write);
+    buffer_release(manager, ?stream.send, supply.SEND);
+}
+
 fun reclaim_send(manager: *Manager, index: usize) {
     val stream: *Stream       = record(manager, index);
     var from:   ranges.Source = source(manager, supply.SEND);
-    var base:   u64           = ranges.covered_from(?stream.send.ranges, stream.send_base);
-    if (base > stream.send_write) { base = stream.send_write; }
-    stream.send_base = base;
-    ranges.drop_prefix(?stream.send.ranges, stream.send_base, ?from);
+    advance_base(manager, stream,
+        minimum(ranges.covered_from(?stream.send.ranges, stream.send_base), stream.send_write));
     if (stream.reset_acked && stream.active_attempts == 0) {
-        stream.send_base = stream.send_write;
-        ranges.clear(?stream.send.ranges, ?from);
+        advance_base(manager, stream, stream.send_write);
     }
     chunks.release_consumed(?stream.send.chunks, ?from, stream.send_base,
         stream.send_base == stream.send_write);
     if (stream.send_write - stream.send_base < manager.storage.send_buffer_limit::u64) {
         clear_blocked(manager, index, BLOCKED_STORAGE);
     }
+    wake_window(manager);
     if (stream.fin_acked && stream.send_base == stream.send_write) { stream.send_closed = true; }
     if (stream.reset_acked && stream.active_attempts == 0)         { stream.send_closed = true; }
 }
 
 pub fun on_terminal(manager: *Manager, value: AttemptToken, terminal: u8) OperationResult {
     if (!manager_record_valid(manager) || manager.core_lease != 0 ||
-        !valid_attempt(manager, value, ATTEMPT_ACTIVE) ||
+        attempt_in(manager, value, ATTEMPT_ACTIVE) == nil ||
         (terminal != TERMINAL_ACKED && terminal != TERMINAL_LOST)) {
         var stale: OperationResult = operation_error(ERROR_TOKEN);
         stale.status = STATUS_STALE;
         ret stale;
     }
-    val attempt: Attempt = @attempt_at(manager, value.index);
+    val attempt: Attempt = @attempt_in(manager, value, ATTEMPT_ACTIVE);
     if (attempt.kind >= SEND_MAX_DATA && attempt.kind <= SEND_MAX_STREAMS_UNI) {
         if (attempt.kind == SEND_MAX_DATA) {
             if (terminal == TERMINAL_ACKED &&
@@ -1733,7 +1711,7 @@ pub fun on_terminal(manager: *Manager, value: AttemptToken, terminal: u8) Operat
         if (manager.active_attempts > 0) {
             manager.active_attempts = manager.active_attempts - 1;
         }
-        free_attempt(manager, value.index);
+        free_attempt(manager, value);
         var completed: OperationResult;
         completed.status = STATUS_OK;
         ret completed;
@@ -1751,10 +1729,12 @@ pub fun on_terminal(manager: *Manager, value: AttemptToken, terminal: u8) Operat
             if (start < stream.send_base) { start = stream.send_base; }
             if (terminal == TERMINAL_ACKED && start < end) {
                 var from: ranges.Source = source(manager, supply.SEND);
-                if (ranges.insert(?stream.send.ranges, start, end, ?from) != ranges.STATUS_OK) {
-                    manager.ack_record_refusals = manager.ack_record_refusals + 1;
+                if (ranges.insert(?stream.send.ranges, start, end, ?from) == ranges.STATUS_OK) {
+                    start = end;
                 }
+                or { manager.ack_record_refusals = manager.ack_record_refusals + 1; }
             }
+            note_lost(manager, stream, start, end);
         }
         if (attempt.fin) {
             if (stream.fin_inflight > 0) { stream.fin_inflight = stream.fin_inflight - 1; }
@@ -1789,7 +1769,7 @@ pub fun on_terminal(manager: *Manager, value: AttemptToken, terminal: u8) Operat
     }
     if (stream.active_attempts > 0)  { stream.active_attempts = stream.active_attempts - 1; }
     if (manager.active_attempts > 0) { manager.active_attempts = manager.active_attempts - 1; }
-    free_attempt(manager, value.index);
+    free_attempt(manager, value);
     reclaim_send(manager, attempt.stream_index);
     var result: OperationResult;
     result.status = STATUS_OK;
@@ -2250,7 +2230,7 @@ pub fun release(manager: *Manager, value: Handle) OperationResult {
     if (!stream.accepted) { manager.unaccepted_streams = manager.unaccepted_streams - 1; }
     reconcile_uncredited(manager, stream);
     unlink_everywhere(manager, value.index);
-    buffer_release(manager, ?stream.send, supply.SEND);
+    release_send(manager, stream);
     buffer_release(manager, ?stream.receive, supply.RECEIVE);
     stream.active     = false;
     stream.generation = 0;
@@ -2296,17 +2276,12 @@ pub fun begin_close(manager: *Manager) OperationResult {
 pub fun finish_close(manager: *Manager) OperationResult {
     if (!manager_record_valid(manager) || !manager.valid || !manager.closing ||
         manager.core_lease != 0) { ret operation_error(ERROR_STATE); }
-    if (manager.active_attempts != 0) { ret operation_error(ERROR_CAPACITY); }
+    if (!attempts_drained(manager)) { ret operation_error(ERROR_CAPACITY); }
     var i: usize = 0;
-    for (i < manager.storage.attempt_capacity) {
-        if (!attempt_free(manager, i)) { ret operation_error(ERROR_CAPACITY); }
-        i = i + 1;
-    }
-    i = 0;
     for (i < manager.storage.stream_capacity) {
         val stream: *Stream = live(manager, i);
         if (stream != nil) {
-            buffer_release(manager, ?stream.send, supply.SEND);
+            release_send(manager, stream);
             buffer_release(manager, ?stream.receive, supply.RECEIVE);
             stream.active     = false;
             stream.generation = 0;
@@ -2401,28 +2376,26 @@ fun in_core_scope(manager: *Manager, source: u64) bool {
 }
 
 # what prepare_control_scoped would answer, with no token and nothing
-# changed. it assumes the attempt's chunk is granted, see attempts_held
+# changed. it assumes the attempt's chunk is granted, see attempt_ready
 pub fun peek_control_scoped(manager: *Manager, source: u64) Prepared {
-    var attempt_index: usize = 0;
-    var stream_index:  usize = 0;
+    var stream_index: usize = 0;
     if (!in_core_scope(manager, source)) { ret prepared_error(STATUS_ERROR, ERROR_STATE); }
-    ret select_control(manager, ?attempt_index, ?stream_index);
+    ret select_control(manager, ?stream_index);
 }
 
 # what prepare_scoped would answer on `value`, with no token and nothing
-# changed. it assumes the attempt's chunk is granted, see attempts_held
+# changed. it assumes the attempt's chunk is granted, see attempt_ready
 pub fun peek_scoped(manager: *Manager, source: u64, value: Handle,
     maximum_bytes: usize, probe: bool) Prepared {
-    var attempt_index: usize = 0;
-    var chunk:         supply.Ref;
+    var chunk: supply.Ref;
     if (!in_core_scope(manager, source)) { ret prepared_error(STATUS_ERROR, ERROR_STATE); }
-    ret select_stream(manager, value, maximum_bytes, probe, ?attempt_index, ?chunk);
+    ret select_stream(manager, value, maximum_bytes, probe, ?chunk);
 }
 
-# whether a prepare can claim an attempt without taking a chunk from the pool
-pub fun attempts_held(manager: *Manager) bool {
+# whether a prepare can record its attempt without taking a chunk
+pub fun attempt_ready(manager: *Manager) bool {
     ret manager_record_valid(manager) &&
-        (manager.storage.attempts != nil || manager.attempt_block.data != nil);
+        flight.has_room[Attempt](?manager.attempts, manager.next_attempt);
 }
 
 pub fun cancel_prepared_scoped(manager: *Manager, source: u64,
@@ -2529,21 +2502,18 @@ var test_account: supply.Account;
 
 # a pool and account for a stream manager under test
 #[testing]
-fun test_storage(streams: *Stream, stream_capacity: usize, attempts: *Attempt,
-    attempt_capacity: usize) Storage {
+fun test_storage(streams: *Stream, stream_capacity: usize) Storage {
     if (!supply.test_made(?test_pool)) {
         supply.make_test(?test_pool, 256);
         supply.open(?test_pool.provider, ?test_account, 1, 64, 64, 0);
     }
     ret Storage{streams: streams, stream_capacity: stream_capacity,
-        attempts: attempts, attempt_capacity: attempt_capacity,
-        chunks:   ?test_pool.provider, account: ?test_account, send_buffer_limit: 4};
+        chunks: ?test_pool.provider, account: ?test_account, send_buffer_limit: 4};
 }
 
 test stream__owned_regions_reject_maximum_addresses_and_aliases {
-    var streams:  [1]Stream;
-    var attempts: [1]Attempt;
-    var config:   Config;
+    var streams: [1]Stream;
+    var config:  Config;
     config.source                            = 93;
     config.role                              = ROLE_CLIENT;
     config.local_bidirectional_limit         = 1;
@@ -2559,26 +2529,22 @@ test stream__owned_regions_reject_maximum_addresses_and_aliases {
     config.receive_peer_bidirectional_limit  = 4;
     config.receive_unidirectional_limit      = 4;
     val maximum: usize   = 0 - 1::usize;
-    val sound:   Storage = test_storage(?streams[0], 1, ?attempts[0], 1);
+    val sound:   Storage = test_storage(?streams[0], 1);
     if (initialize(maximum::*Manager, config, sound) ||
         initialize((?streams[0])::*Manager, config, sound)) { ret 1; }
     var hostile_storage: Storage = sound;
     hostile_storage.streams = maximum::*Stream;
-    val hostile:         Manager = initialized_for_test(config, hostile_storage);
-    var aliased_storage: Storage = sound;
-    aliased_storage.attempts = (?streams[0])::*Attempt;
-    val aliased:          Manager = initialized_for_test(config, aliased_storage);
+    val hostile:          Manager = initialized_for_test(config, hostile_storage);
     var poolless_storage: Storage = sound;
     poolless_storage.chunks = nil;
     val poolless: Manager = initialized_for_test(config, poolless_storage);
-    if (hostile.valid || aliased.valid || poolless.valid) { ret 1; }
+    if (hostile.valid || poolless.valid) { ret 1; }
     ret 0;
 }
 
 test stream__authenticated_peer_limits_bind_from_exact_zero_once {
-    var streams:  [1]Stream;
-    var attempts: [1]Attempt;
-    var config:   Config;
+    var streams: [1]Stream;
+    var config:  Config;
     config.source                            = 94;
     config.role                              = ROLE_CLIENT;
     config.peer_bidirectional_limit          = 1;
@@ -2588,7 +2554,7 @@ test stream__authenticated_peer_limits_bind_from_exact_zero_once {
     config.receive_peer_bidirectional_limit  = 4;
     config.receive_unidirectional_limit      = 4;
     var manager: Manager = initialized_for_test(config,
-        test_storage(?streams[0], 1, ?attempts[0], 1));
+        test_storage(?streams[0], 1));
     if (!manager.valid ||
         apply_peer_limits(?manager, 10, 2, 3, 4, 5, 6).status != STATUS_OK ||
         manager.send_max_data != 10 || manager.config.local_bidirectional_limit != 5 ||

@@ -5,8 +5,9 @@
 the pool chunks holding one byte sequence, such as a stream direction or a
 crypto level, kept sorted by chunk number (offset >> SHIFT)
 
-two slots live inline. more spill into one pool chunk. every chunk, the
-spill included, counts against the source's account and direction. a chunk
+two slots live inline. more spill into one pool chunk, which takes the inline
+slots' place. every chunk, the spill included, counts against the source's
+account and direction. a chunk
 that an in-flight attempt retains is never released
 
 chunks come from quic.storage.source, which is the only caller of std's
@@ -19,7 +20,8 @@ Uses types from [`quic.storage.ranges`](ranges.md), [`quic.storage.source`](sour
 | Type | | |
 | :--- | :--- | :--- |
 | [`Slot`](#slot) | `rec` |  |
-| [`Chunks`](#chunks) | `rec` |  |
+| [`Slots`](#slots) | `uni` |  |
+| [`Chunks`](#chunks) | `rec` | `spilled` says which of the two `slots` holds |
 | [`Reserved`](#reserved) | `rec` | the chunks one span needs, taken before anything else changes so a refusal leaves the buffer as it was |
 | [`Block`](#block) | `rec` | one whole chunk laid out by its holder, such as state a connection needs only until its handshake is confirmed |
 
@@ -30,9 +32,12 @@ Uses types from [`quic.storage.ranges`](ranges.md), [`quic.storage.source`](sour
 | [`number_of`](#number_of) | |
 | [`room`](#room) | bytes from `offset` to the end of its chunk |
 | [`count`](#count), [`spilled`](#spilled) | |
+| [`position`](#position) | the position of the first chunk numbered at least `number`, or the count |
+| [`at`](#at) | |
 | [`find`](#find) | the chunk numbered `number`, or nil |
 | [`address`](#address) | the byte at `offset`, or nil when its chunk is not held |
 | [`ensure`](#ensure) | the chunk holding `offset`, taken from the pool when it is not there yet |
+| [`ensure_number`](#ensure_number) | the chunk numbered `number`, as ensure takes it |
 | [`cancel`](#cancel) | |
 | [`reserve`](#reserve) | takes the chunks of [offset, offset + length) that `chunks` lacks, plus a spill if the list will outgrow its inline slots, or nothing |
 | [`commit`](#commit) | |
@@ -41,6 +46,7 @@ Uses types from [`quic.storage.ranges`](ranges.md), [`quic.storage.source`](sour
 | [`read`](#read) | copies bytes out of chunks that exist |
 | [`conflicts`](#conflicts) | whether any input byte differs from a byte `present` says is already held |
 | [`release_below`](#release_below) | releases, in order, the chunks that lie wholly below `limit` and that nothing retains, stopping at the first that is still retained |
+| [`release_one`](#release_one) | releases the chunk numbered `number`, which must not be retained |
 | [`release_from`](#release_from) | releases the chunks numbered at least `number`, none of which may be retained |
 | [`release_consumed`](#release_consumed) | releases what lies below a consumed prefix |
 | [`release_all`](#release_all) | releases every chunk nothing retains |
@@ -55,6 +61,7 @@ Uses types from [`quic.storage.ranges`](ranges.md), [`quic.storage.source`](sour
 | `INLINE` | `usize` | `2` |  |
 | `SPILL_CAPACITY` | `usize` | `supply.BYTES / $size_of(Slot)` |  |
 | `RESERVE` | `usize` | `4` |  |
+| `WINDOW` | `usize` | `(SPILL_CAPACITY - 1) * supply.BYTES` | the bytes one list can hold whatever offset they start at |
 
 ## Types
 
@@ -67,15 +74,26 @@ pub rec Slot {
 }
 ```
 
+### Slots
+
+```mach
+pub uni Slots {
+    inline: [INLINE]Slot;
+    spill:  quic.storage.source.Chunk;
+}
+```
+
 ### Chunks
 
 ```mach
 pub rec Chunks {
-    inline: [INLINE]Slot;
-    spill:  quic.storage.source.Chunk;
-    count:  usize;
+    slots:   Slots;
+    count:   usize;
+    spilled: bool;
 }
 ```
+
+`spilled` says which of the two `slots` holds
 
 ### Reserved
 
@@ -146,6 +164,20 @@ pub fun count(chunks: *Chunks) usize
 pub fun spilled(chunks: *Chunks) bool
 ```
 
+### position
+
+```mach
+pub fun position(chunks: *Chunks, number: u64) usize
+```
+
+the position of the first chunk numbered at least `number`, or the count
+
+### at
+
+```mach
+pub fun at(chunks: *Chunks, index: usize) *Slot
+```
+
 ### find
 
 ```mach
@@ -170,6 +202,14 @@ pub fun ensure(chunks: *Chunks, from: *quic.storage.ranges.Source, offset: u64) 
 
 the chunk holding `offset`, taken from the pool when it is not there yet.
 nil when the pool or the list refuses, with nothing changed
+
+### ensure_number
+
+```mach
+pub fun ensure_number(chunks: *Chunks, from: *quic.storage.ranges.Source, number: u64) *Slot
+```
+
+the chunk numbered `number`, as ensure takes it
 
 ### cancel
 
@@ -236,6 +276,14 @@ pub fun release_below(chunks: *Chunks, from: *quic.storage.ranges.Source, limit:
 
 releases, in order, the chunks that lie wholly below `limit` and that nothing
 retains, stopping at the first that is still retained
+
+### release_one
+
+```mach
+pub fun release_one(chunks: *Chunks, from: *quic.storage.ranges.Source, number: u64) bool
+```
+
+releases the chunk numbered `number`, which must not be retained
 
 ### release_from
 

@@ -4,17 +4,17 @@
 
 Source: [`src/recovery/recovery.mach`](../../../../src/recovery/recovery.mach)
 
-Uses types from [`quic.frame.frame`](../frame/frame.md).
+Uses types from [`quic.frame.frame`](../frame/frame.md), [`quic.storage.flight`](../storage/flight.md), [`quic.storage.ranges`](../storage/ranges.md).
 
 | Type | | |
 | :--- | :--- | :--- |
 | [`Config`](#config) | `rec` |  |
 | [`Rtt`](#rtt) | `rec` |  |
 | [`SentPacket`](#sentpacket) | `rec` |  |
-| [`HistoryStorage`](#historystorage) | `rec` |  |
-| [`History`](#history) | `rec` |  |
+| [`History`](#history) | `rec` | the packets a space tracks, under their packet numbers |
 | [`Timer`](#timer) | `rec` |  |
 | [`Event`](#event) | `rec` |  |
+| [`Settled`](#settled) | `rec` | packets that recovery has settled and next_event has not handed over yet, counted by event kind, and how far the walk over them has come |
 | [`Recovery`](#recovery) | `rec` |  |
 | [`OperationResult`](#operationresult) | `rec` |  |
 | [`AckResult`](#ackresult) | `rec` |  |
@@ -23,14 +23,25 @@ Uses types from [`quic.frame.frame`](../frame/frame.md).
 
 | Functions | |
 | :--- | :--- |
-| [`default_config`](#default_config), [`init`](#init) | |
-| [`lend_history`](#lend_history) | lends an empty space storage for its history |
-| [`reclaim_history`](#reclaim_history) | takes back the storage of a space that tracks no packets, leaving it with none |
-| [`has_history`](#has_history), [`tracked`](#tracked), [`update_rtt`](#update_rtt), [`current_pto`](#current_pto) | |
+| [`default_config`](#default_config) | |
+| [`init`](#init) | the histories take their blocks from `storage`, only while packets are tracked |
+| [`has_room`](#has_room) | whether packet `number` can be recorded as sent without taking a chunk |
+| [`make_room`](#make_room) | makes sure packet `number` can be recorded as sent |
+| [`drop_room`](#drop_room) | |
+| [`release`](#release) | gives every block back and forgets what was tracked |
+| [`update_rtt`](#update_rtt), [`current_pto`](#current_pto) | |
 | [`initial_pto`](#initial_pto) | rfc 9000 8.2.4 and rfc 9002 6.2.2: the pto of a path with no rtt sample yet, from kInitialRtt and without backoff |
 | [`timer`](#timer-1), [`set_handshake_keys`](#set_handshake_keys), [`confirm_handshake`](#confirm_handshake), [`set_peer_address_validated`](#set_peer_address_validated), [`set_amplification_blocked`](#set_amplification_blocked), [`reset_path`](#reset_path), [`set_max_ack_delay`](#set_max_ack_delay) | |
 | [`on_untracked_sent`](#on_untracked_sent) | record a packet that carried nothing recoverable so an acknowledgement covering its number is accepted; it is never tracked for loss or rtt |
-| [`on_packet_sent`](#on_packet_sent), [`on_ack_path`](#on_ack_path), [`on_ack`](#on_ack), [`on_timeout_path`](#on_timeout_path), [`on_timeout`](#on_timeout), [`discard_space`](#discard_space), [`on_retry`](#on_retry) | |
+| [`on_packet_sent`](#on_packet_sent) | |
+| [`next_event`](#next_event) | hands over the next packet recovery settled and forgets it: acknowledged ones first, then lost ones, each from the oldest |
+| [`on_ack_path`](#on_ack_path) | applies an ACK frame |
+| [`on_ack`](#on_ack) | |
+| [`on_timeout_path`](#on_timeout_path) | as on_ack_path, the packets a loss timeout settles come from next_event |
+| [`on_timeout`](#on_timeout) | |
+| [`discard_space`](#discard_space) | drops the Initial or Handshake space with its keys |
+| [`on_retry`](#on_retry) | starts over after a Retry, keeping only the packet numbers used |
+| [`on_version_change`](#on_version_change) | starts over after a version change, as on_retry does, but with every packet number free again: the connection in the new version counts from zero |
 | [`discard_all`](#discard_all) | drains every packet-number space during terminal connection teardown |
 
 ---
@@ -55,13 +66,12 @@ Uses types from [`quic.frame.frame`](../frame/frame.md).
 | `ERROR_NONE` | `u8` | `0` |  |
 | `ERROR_STATE` | `u8` | `1` |  |
 | `ERROR_SPACE` | `u8` | `2` |  |
-| `ERROR_HISTORY_FULL` | `u8` | `3` |  |
+| `ERROR_STORAGE` | `u8` | `3` | the pool refused a block the packet's record needs |
 | `ERROR_PACKET_NUMBER` | `u8` | `4` |  |
 | `ERROR_TIME` | `u8` | `5` |  |
 | `ERROR_OVERFLOW` | `u8` | `6` |  |
 | `ERROR_ACK` | `u8` | `7` |  |
-| `ERROR_EVENT_CAPACITY` | `u8` | `8` |  |
-| `ERROR_ECN` | `u8` | `9` |  |
+| `ERROR_ECN` | `u8` | `8` |  |
 
 ## Types
 
@@ -106,15 +116,8 @@ pub rec SentPacket {
     ack_eliciting:         bool;
     in_flight:             bool;
     sent_after_rtt_sample: bool;
-}
-```
-
-### HistoryStorage
-
-```mach
-pub rec HistoryStorage {
-    packets:  *SentPacket;
-    capacity: usize;
+    # the event that settled it, 0 while it is tracked
+    settled: u8;
 }
 ```
 
@@ -122,8 +125,7 @@ pub rec HistoryStorage {
 
 ```mach
 pub rec History {
-    packets:                  *SentPacket;
-    capacity:                 usize;
+    packets:                  quic.storage.flight.Flight[SentPacket];
     len:                      usize;
     largest_sent:             u64;
     largest_acked:            u64;
@@ -135,6 +137,9 @@ pub rec History {
     active:                   bool;
 }
 ```
+
+the packets a space tracks, under their packet numbers. `len` counts the
+tracked ones, not those settled and waiting for next_event
 
 ### Timer
 
@@ -168,11 +173,28 @@ pub rec Event {
 }
 ```
 
+### Settled
+
+```mach
+pub rec Settled {
+    counts: [5]usize;
+    total:  usize;
+    kind:   u8;
+    space:  usize;
+    number: u64;
+}
+```
+
+packets that recovery has settled and next_event has not handed over yet,
+counted by event kind, and how far the walk over them has come
+
 ### Recovery
 
 ```mach
 pub rec Recovery {
     spaces:                   [3]History;
+    settled:                  Settled;
+    storage:                  quic.storage.ranges.Source;
     rtt:                      Rtt;
     config:                   Config;
     timer:                    Timer;
@@ -255,38 +277,41 @@ pub fun default_config() Config
 ### init
 
 ```mach
-pub fun init(initial: HistoryStorage, handshake: HistoryStorage, application: HistoryStorage, config: Config) Recovery
+pub fun init(storage: quic.storage.ranges.Source, config: Config) Recovery
 ```
 
-### lend_history
+the histories take their blocks from `storage`, only while packets are tracked
+
+### has_room
 
 ```mach
-pub fun lend_history(recovery: *Recovery, pn_space: u8, storage: HistoryStorage) bool
+pub fun has_room(recovery: *Recovery, pn_space: u8, number: u64) bool
 ```
 
-lends an empty space storage for its history. a space that already has
-storage, or that was discarded, takes none
+whether packet `number` can be recorded as sent without taking a chunk
 
-### reclaim_history
+### make_room
 
 ```mach
-pub fun reclaim_history(recovery: *Recovery, pn_space: u8) HistoryStorage
+pub fun make_room(recovery: *Recovery, pn_space: u8, number: u64) bool
 ```
 
-takes back the storage of a space that tracks no packets, leaving it with
-none. a space still tracking packets keeps its storage and gives back none
+makes sure packet `number` can be recorded as sent. false when the pool
+refuses. room that is then not used goes back through drop_room
 
-### has_history
+### drop_room
 
 ```mach
-pub fun has_history(recovery: *Recovery, pn_space: u8) bool
+pub fun drop_room(recovery: *Recovery, pn_space: u8, number: u64)
 ```
 
-### tracked
+### release
 
 ```mach
-pub fun tracked(recovery: *Recovery, pn_space: u8) usize
+pub fun release(recovery: *Recovery)
 ```
+
+gives every block back and forgets what was tracked
 
 ### update_rtt
 
@@ -368,22 +393,33 @@ covering its number is accepted; it is never tracked for loss or rtt
 pub fun on_packet_sent(recovery: *Recovery, pn_space: u8, sent: SentPacket) OperationResult
 ```
 
+### next_event
+
+```mach
+pub fun next_event(recovery: *Recovery, event: *Event) bool
+```
+
+hands over the next packet recovery settled and forgets it: acknowledged
+ones first, then lost ones, each from the oldest. false once none is left.
+nothing else can be settled before then
+
 ### on_ack_path
 
 ```mach
 pub fun on_ack_path(recovery: *Recovery, pn_space: u8, ack: *quic.frame.frame.Frame,
     received_at_ns: u64, ack_delay_exponent: u8,
     path_source: u64, path_index: usize,
-    path_generation: u64, events: *Event,
-    capacity: usize) AckResult
+    path_generation: u64) AckResult
 ```
+
+applies an ACK frame. the packets it settles come from next_event, and until
+they are all taken nothing more is settled
 
 ### on_ack
 
 ```mach
 pub fun on_ack(recovery: *Recovery, pn_space: u8, ack: *quic.frame.frame.Frame,
-    received_at_ns: u64, ack_delay_exponent: u8,
-    events: *Event, capacity: usize) AckResult
+    received_at_ns: u64, ack_delay_exponent: u8) AckResult
 ```
 
 ### on_timeout_path
@@ -391,34 +427,48 @@ pub fun on_ack(recovery: *Recovery, pn_space: u8, ack: *quic.frame.frame.Frame,
 ```mach
 pub fun on_timeout_path(recovery: *Recovery, now_ns: u64, generation: u64,
     path_source: u64, path_index: usize,
-    path_generation: u64, events: *Event,
-    capacity: usize) TimeoutResult
+    path_generation: u64) TimeoutResult
 ```
+
+as on_ack_path, the packets a loss timeout settles come from next_event
 
 ### on_timeout
 
 ```mach
-pub fun on_timeout(recovery: *Recovery, now_ns: u64, generation: u64,
-    events: *Event, capacity: usize) TimeoutResult
+pub fun on_timeout(recovery: *Recovery, now_ns: u64, generation: u64) TimeoutResult
 ```
 
 ### discard_space
 
 ```mach
-pub fun discard_space(recovery: *Recovery, pn_space: u8, now_ns: u64, events: *Event, capacity: usize) DiscardResult
+pub fun discard_space(recovery: *Recovery, pn_space: u8, now_ns: u64) DiscardResult
 ```
+
+drops the Initial or Handshake space with its keys. the packets it tracked
+come from next_event
 
 ### on_retry
 
 ```mach
-pub fun on_retry(recovery: *Recovery, now_ns: u64, events: *Event, capacity: usize) DiscardResult
+pub fun on_retry(recovery: *Recovery, now_ns: u64) DiscardResult
 ```
+
+starts over after a Retry, keeping only the packet numbers used. every
+tracked packet comes from next_event
+
+### on_version_change
+
+```mach
+pub fun on_version_change(recovery: *Recovery, now_ns: u64) DiscardResult
+```
+
+starts over after a version change, as on_retry does, but with every packet
+number free again: the connection in the new version counts from zero
 
 ### discard_all
 
 ```mach
-pub fun discard_all(recovery: *Recovery, now_ns: u64, events: *Event,
-    capacity: usize) DiscardResult
+pub fun discard_all(recovery: *Recovery, now_ns: u64) DiscardResult
 ```
 
 drains every packet-number space during terminal connection teardown

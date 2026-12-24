@@ -527,24 +527,22 @@ fun driver_extent[T](driver: *Driver[T]) ownership.Range {
 # scope, which finish_close hands back
 val OWNED_STREAMS:          usize = 0;
 val OWNED_STREAM_RECORDS:   usize = 1;
-val OWNED_STREAM_ATTEMPTS:  usize = 2;
-val OWNED_DATAGRAMS:        usize = 3;
-val OWNED_DATAGRAM_SENDS:   usize = 4;
-val OWNED_DATAGRAM_RECEIVE: usize = 5;
-val OWNED_SCOPE:            usize = 6;
-val OWNED_CONTEXT:          usize = 7;
-val OWNED_RANGES:           usize = 8;
+val OWNED_DATAGRAMS:        usize = 2;
+val OWNED_DATAGRAM_SENDS:   usize = 3;
+val OWNED_DATAGRAM_RECEIVE: usize = 4;
+val OWNED_SCOPE:            usize = 5;
+val OWNED_CONTEXT:          usize = 6;
+val OWNED_RANGES:           usize = 7;
 
 fun fill_owned[T](owned: *ownership.Range, protocol: *Protocol[T],
     streams: *stream_api.Manager, datagrams: *datagram_api.Queue,
     scope: *cancel.Scope) {
     var datagram_zero: ownership.ZeroPolicy = ownership.ZERO_FORBIDDEN;
     if (!datagrams.config.enabled) { datagram_zero = ownership.ZERO_ALLOWED; }
-    owned[OWNED_STREAMS]         = ownership.record[stream_api.Manager](streams);
-    owned[OWNED_STREAM_RECORDS]  = stream_api.lent_records(streams.storage);
-    owned[OWNED_STREAM_ATTEMPTS] = stream_api.lent_attempts(streams.storage);
-    owned[OWNED_DATAGRAMS]       = ownership.record[datagram_api.Queue](datagrams);
-    owned[OWNED_DATAGRAM_SENDS]  = ownership.array(datagrams.storage.send_entries::*u8,
+    owned[OWNED_STREAMS]        = ownership.record[stream_api.Manager](streams);
+    owned[OWNED_STREAM_RECORDS] = stream_api.lent_records(streams.storage);
+    owned[OWNED_DATAGRAMS]      = ownership.record[datagram_api.Queue](datagrams);
+    owned[OWNED_DATAGRAM_SENDS] = ownership.array(datagrams.storage.send_entries::*u8,
         datagrams.storage.send_capacity, $size_of(datagram_api.Entry),
         datagram_zero);
     owned[OWNED_DATAGRAM_RECEIVE] = ownership.array(datagrams.storage.receive_entries::*u8,

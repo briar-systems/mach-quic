@@ -43,11 +43,17 @@ pub val STATUS_ERROR:   Status = 4;
 # where a set's spill chunk comes from and whose budget it counts against
 pub def Source: supply.Source;
 
-pub rec RangeSet {
+pub uni Intervals {
     inline: [INLINE]Interval;
     spill:  supply.Chunk;
-    count:  usize;
-    cap:    usize;
+}
+
+# `spilled` says which of the two `intervals` holds
+pub rec RangeSet {
+    intervals: Intervals;
+    count:     usize;
+    cap:       usize;
+    spilled:   bool;
 }
 
 # an empty set holding at most `cap` intervals. a cap above what one spill
@@ -69,16 +75,12 @@ pub fun empty(set: *RangeSet) bool {
 }
 
 pub fun spilled(set: *RangeSet) bool {
-    ret set.spill.data != nil;
-}
-
-fun spill_of(set: *RangeSet) *Interval {
-    ret set.spill.data::*Interval;
+    ret set.spilled;
 }
 
 fun items(set: *RangeSet) *Interval {
-    if (set.spill.data != nil) { ret spill_of(set); }
-    ret ?set.inline[0];
+    if (set.spilled) { ret set.intervals.spill.data::*Interval; }
+    ret ?set.intervals.inline[0];
 }
 
 # the position of the first interval that ends beyond `offset`
@@ -116,29 +118,31 @@ fun locate_start(set: *RangeSet, offset: u64, from: usize) usize {
     ret low;
 }
 
+# moves the inline intervals into an empty spill chunk
+fun adopt_spill(set: *RangeSet, spill: supply.Chunk) {
+    memory.copy[Interval](spill.data::*Interval, ?set.intervals.inline[0], set.count);
+    set.intervals.spill = spill;
+    set.spilled         = true;
+}
+
 # makes room for `needed` intervals, spilling when the inline array is too small
 fun ensure(set: *RangeSet, needed: usize, source: *Source) Status {
-    if (needed > set.cap)                          { ret STATUS_FULL; }
-    if (needed <= INLINE || set.spill.data != nil) { ret STATUS_OK; }
-    if (source == nil)                             { ret STATUS_ERROR; }
+    if (needed > set.cap)                { ret STATUS_FULL; }
+    if (needed <= INLINE || set.spilled) { ret STATUS_OK; }
+    if (source == nil)                   { ret STATUS_ERROR; }
     val got: supply.Taken = supply.take(source, SPILL_CAPACITY * $size_of(Interval));
     if (!got.ok) { ret STATUS_BLOCKED; }
-    val spill: *Interval = got.chunk.data::*Interval;
-    memory.copy[Interval](spill, ?set.inline[0], set.count);
-    set.spill = got.chunk;
+    adopt_spill(set, got.chunk);
     ret STATUS_OK;
 }
 
 # gives the spill chunk back once the set fits inline with room to spare
 fun shrink(set: *RangeSet, source: *Source) {
-    if (set.spill.data == nil || set.count > INLINE / 2 || source == nil) { ret; }
-    memory.copy[Interval](?set.inline[0], spill_of(set), set.count);
-    if (!supply.give(source, set.spill)) {
-        memory.copy[Interval](spill_of(set), ?set.inline[0], set.count);
-        ret;
-    }
-    var none: supply.Chunk;
-    set.spill = none;
+    if (!set.spilled || set.count > INLINE / 2 || source == nil) { ret; }
+    val spill: supply.Chunk = set.intervals.spill;
+    memory.copy[Interval](?set.intervals.inline[0], spill.data::*Interval, set.count);
+    set.spilled = false;
+    if (!supply.give(source, spill)) { adopt_spill(set, spill); }
 }
 
 # replaces intervals [first, last) with `replacement_count` new ones
@@ -225,6 +229,14 @@ pub fun drop_prefix(set: *RangeSet, offset: u64, source: *Source) {
     if (set.count > 0 && items(set)[0].start < offset) {
         items(set)[0].start = offset;
     }
+    shrink(set, source);
+}
+
+# removes every offset from `offset` on
+pub fun drop_suffix(set: *RangeSet, offset: u64, source: *Source) {
+    val last: usize = locate_start(set, offset, 0);
+    set.count = last;
+    if (last > 0 && items(set)[last - 1].end > offset) { items(set)[last - 1].end = offset; }
     shrink(set, source);
 }
 
