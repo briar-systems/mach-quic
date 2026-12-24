@@ -3146,6 +3146,40 @@ test assembly__a_wide_window_recovers_from_loss {
     ret 0;
 }
 
+# a whole flight is lost with more of it out than the window now allows, and a
+# control frame waits. the timeout's probe goes out all the same
+test assembly__a_probe_goes_out_over_a_full_window_whatever_it_carries {
+    var clock:       u64 = 1000;
+    val established: i32 = establish_wide(?clock);
+    if (established != 0) { ret established; }
+    val opened: transport.OpenResult = transport.open_stream[binding.Binding](
+        ?dialer.driver, transport.UNIDIRECTIONAL);
+    if (opened.status != transport.STATUS_OK ||
+        transport.write_stream[binding.Binding](?dialer.driver, opened.stream,
+        ?lossy_payload[0], 4096).count != 4096) { ret 40; }
+    link_head = 0;
+    link_tail = 0;
+    var lossy: Lossy;
+    lossy.loss = 1000;
+    if (!link_send(?dialer, ?dialer_scope, true, clock, ?lossy) || lossy.dropped < 3) { ret 41; }
+    dialer.storage.path_values[0].congestion.congestion_window = 2400;
+    dialer.storage.streams.max_data_pending                    = true;
+    val lost: usize           = lossy.dropped;
+    val due:  transport.Timer = transport.timer[binding.Binding](?dialer.driver);
+    if (!due.armed) { ret 42; }
+    clock = instants.nanos(due.deadline);
+    if (!fire_due(?dialer, clock) || !link_send(?dialer, ?dialer_scope, true, clock, ?lossy) ||
+        lossy.dropped <= lost || dialer.storage.core.probes_remaining != 0) { ret 43; }
+    val settled: i32 = link_settle(?lossy, ?clock);
+    if (settled != 0) { ret settled; }
+    val accepted: transport.OpenResult = transport.accept_stream[binding.Binding](
+        ?listener.driver);
+    var fin: bool = false;
+    if (accepted.status != transport.STATUS_OK || drain_stream(?listener.driver,
+        accepted.stream, ?lossy_sink[0], 4096, ?fin) != 4096) { ret 44; }
+    ret 0;
+}
+
 # many small packets need more records than the account has room for. the
 # sender waits for the flight to land, and everything written still arrives
 test assembly__a_table_the_account_cannot_grow_is_backpressure {

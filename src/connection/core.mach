@@ -3415,8 +3415,11 @@ rec Choice {
     ack_size:              usize;
     mtu_size:              u16;
     minimum_datagram_size: u16;
-    probing:               bool;
-    include_ping:          bool;
+    # the source repeats what it already sent, as it has nothing new
+    repeating: bool;
+    # sent as the probe a timeout asked for, which the window never holds back
+    probing:      bool;
+    include_ping: bool;
 }
 
 # the frame a stream manager's flow-control attempt is sent as
@@ -3479,6 +3482,20 @@ fun stream_storage_refused(core: *Core) bool {
 # as it did when this choice and its taking were one step
 fun select_frame(core: *Core, secrets: *Secrets, now_ns: u64, maximum: usize,
     choice: *Choice) bool {
+    if (!select_source(core, secrets, now_ns, maximum, choice)) { ret false; }
+    # rfc 9002 6.2.4: any ack-eliciting packet in the space probes it
+    choice.probing = probe_due(core, packet.number_space(kind_for_level(choice.level))) &&
+        frame.ack_eliciting(choice.value.kind);
+    ret true;
+}
+
+# whether a timeout asked for a probe in `space` that has not gone out yet
+fun probe_due(core: *Core, space: u8) bool {
+    ret core.probes_remaining > 0 && core.probe_space == space;
+}
+
+fun select_source(core: *Core, secrets: *Secrets, now_ns: u64, maximum: usize,
+    choice: *Choice) bool {
     var clean: Choice;
     @choice = clean;
     val selected: path_api.PathResult = selected_path(core);
@@ -3525,19 +3542,19 @@ fun select_frame(core: *Core, secrets: *Secrets, now_ns: u64, maximum: usize,
     for (level <= handshake_api.APPLICATION) {
         if (level != handshake_api.EARLY && level_available(core, secrets, level)) {
             val probe_owner: *Owner = flight.find[Owner](?core.owners, core.probe_owner);
-            val probing:     bool   = core.probes_remaining > 0 && probe_owner != nil &&
+            val repeating:   bool   = core.probes_remaining > 0 && probe_owner != nil &&
                 probe_owner.kind == OWNER_CRYPTO && probe_owner.level == level;
             val prepared: handshake_api.Prepared = handshake_api.peek_scoped(secrets.handshake,
-                core.config.source, level, maximum, probing);
+                core.config.source, level, maximum, repeating);
             if (prepared.status == handshake_api.STATUS_OK) {
                 choice.value.kind   = frame.CRYPTO;
                 choice.value.offset = prepared.offset;
                 choice.value.data   = packet.Span{data: prepared.data.data,
                     len: prepared.data.length};
-                choice.source  = SOURCE_CRYPTO;
-                choice.kind    = OWNER_CRYPTO;
-                choice.level   = level;
-                choice.probing = probing;
+                choice.source    = SOURCE_CRYPTO;
+                choice.kind      = OWNER_CRYPTO;
+                choice.level     = level;
+                choice.repeating = repeating;
                 ret true;
             }
             if (prepared.status == handshake_api.STATUS_ERROR) { ret false; }
@@ -3545,9 +3562,15 @@ fun select_frame(core: *Core, secrets: *Secrets, now_ns: u64, maximum: usize,
         level = level + 1;
     }
 
+    # nothing of the handshake is left to repeat, and application data does not
+    # probe its spaces
+    if (core.probes_remaining > 0 && core.probe_space != packet.SPACE_APPLICATION &&
+        select_ping(core, secrets, choice)) { ret true; }
+
     val application: handshake_api.Level = app_send_level(core, secrets);
     if (application == 0) { ret false; }
     choice.level = application;
+    val probing: bool = probe_due(core, packet.SPACE_APPLICATION);
 
     if (application == handshake_api.APPLICATION && core.handshake_done_queued) {
         choice.value.kind = frame.HANDSHAKE_DONE;
@@ -3621,9 +3644,10 @@ fun select_frame(core: *Core, secrets: *Secrets, now_ns: u64, maximum: usize,
             }
             path_index = path_index + 1;
         }
+        # a packet of a size that may not get through is no probe, so it waits
         val mtu: path_api.MtuPrepared = path_api.peek_mtu_probe_scoped(core.paths,
             core.config.source, selected.handle);
-        if (mtu.status == path_api.STATUS_OK) {
+        if (!probing && mtu.status == path_api.STATUS_OK) {
             choice.value.kind            = frame.PING;
             choice.source                = SOURCE_MTU_PROBE;
             choice.kind                  = OWNER_MTU_PROBE;
@@ -3649,13 +3673,13 @@ fun select_frame(core: *Core, secrets: *Secrets, now_ns: u64, maximum: usize,
         val handle: stream_api.Handle = stream_api.handle_at(core.streams, stream_index);
         if (handle.source != 0) {
             val prepared: stream_api.Prepared = stream_api.peek_scoped(core.streams,
-                core.config.source, handle, maximum, core.probes_remaining > 0);
+                core.config.source, handle, maximum, probing);
             if (prepared.status == stream_api.STATUS_OK && !stream_storage_refused(core)) {
-                choice.value   = stream_frame(?prepared);
-                choice.source  = SOURCE_STREAM;
-                choice.kind    = OWNER_STREAM;
-                choice.stream  = handle;
-                choice.probing = core.probes_remaining > 0;
+                choice.value     = stream_frame(?prepared);
+                choice.source    = SOURCE_STREAM;
+                choice.kind      = OWNER_STREAM;
+                choice.stream    = handle;
+                choice.repeating = probing;
                 ret true;
             }
             if (prepared.status == stream_api.STATUS_ERROR) { ret false; }
@@ -3675,18 +3699,18 @@ fun select_frame(core: *Core, secrets: *Secrets, now_ns: u64, maximum: usize,
     if (datagram.status == datagram_api.STATUS_ERROR &&
         datagram.error != datagram_api.ERROR_DISABLED) { ret false; }
 
-    if (core.probes_remaining > 0) {
-        val probe_level: handshake_api.Level = level_for_space(core, secrets,
-            core.probe_space);
-        if (probe_level == 0) { ret false; }
-        choice.value.kind = frame.PING;
-        choice.source     = SOURCE_PROBE;
-        choice.kind       = OWNER_PROBE;
-        choice.level      = probe_level;
-        choice.probing    = true;
-        ret true;
-    }
-    ret false;
+    ret probing && select_ping(core, secrets, choice);
+}
+
+# a bare probe of the space that is due one, when it has nothing else to send
+fun select_ping(core: *Core, secrets: *Secrets, choice: *Choice) bool {
+    val level: handshake_api.Level = level_for_space(core, secrets, core.probe_space);
+    if (level == 0) { ret false; }
+    choice.value.kind = frame.PING;
+    choice.source     = SOURCE_PROBE;
+    choice.kind       = OWNER_PROBE;
+    choice.level      = level;
+    ret true;
 }
 
 val TAKEN:   u8 = 1;
@@ -3721,7 +3745,7 @@ fun take_frame(core: *Core, secrets: *Secrets, sending: *Sending, choice: *Choic
     }
     if (source == SOURCE_CRYPTO) {
         var prepared: handshake_api.Prepared;
-        if (choice.probing) {
+        if (choice.repeating) {
             prepared = handshake_api.prepare_probe_scoped(secrets.handshake, core.config.source,
                 choice.level, maximum);
         }
@@ -3733,10 +3757,6 @@ fun take_frame(core: *Core, secrets: *Secrets, sending: *Sending, choice: *Choic
         output.offset         = prepared.offset;
         output.data           = packet.Span{data: prepared.data.data, len: prepared.data.length};
         owner.token.handshake = prepared.token;
-        if (choice.probing) {
-            sending.pto_probe     = true;
-            core.probes_remaining = core.probes_remaining - 1;
-        }
         ret TAKEN;
     }
     if (source == SOURCE_HANDSHAKE_DONE) {
@@ -3802,16 +3822,12 @@ fun take_frame(core: *Core, secrets: *Secrets, sending: *Sending, choice: *Choic
     }
     if (source == SOURCE_STREAM) {
         val prepared: stream_api.Prepared = stream_api.prepare_scoped(core.streams,
-            core.config.source, choice.stream, maximum, choice.probing);
+            core.config.source, choice.stream, maximum, choice.repeating);
         if (prepared.status == stream_api.STATUS_BLOCKED &&
             prepared.error == stream_api.ERROR_STORAGE) { ret REFUSED; }
         if (prepared.status != stream_api.STATUS_OK) { ret FAILED; }
         @output            = stream_frame(?prepared);
         owner.token.stream = prepared.token;
-        if (choice.probing) {
-            sending.pto_probe     = true;
-            core.probes_remaining = core.probes_remaining - 1;
-        }
         ret TAKEN;
     }
     if (source == SOURCE_DATAGRAM) {
@@ -3822,11 +3838,7 @@ fun take_frame(core: *Core, secrets: *Secrets, sending: *Sending, choice: *Choic
         owner.token.datagram = datagram.token;
         ret TAKEN;
     }
-    if (source == SOURCE_PROBE) {
-        sending.pto_probe     = true;
-        core.probes_remaining = core.probes_remaining - 1;
-        ret TAKEN;
-    }
+    if (source == SOURCE_PROBE) { ret TAKEN; }
     ret FAILED;
 }
 
@@ -3971,7 +3983,7 @@ fun plan_packet(core: *Core, secrets: *Secrets, choice: *Choice, now_ns: u64,
     val admitted: congestion_api.Admission = congestion_api.admit(
         ?congestion, transport_path.recovery_bytes_in_flight,
         0 - 1::u64, plan.packet_size::u64, 0, plan.ack_eliciting,
-        choice.probing || choice.kind == OWNER_PROBE);
+        choice.probing);
     if (!admitted.ok || !admitted.permitted) {
         ret plan_refused(transport_api.STATUS_BLOCKED, 0);
     }
@@ -4112,6 +4124,10 @@ pub fun generate(core: *Core, secrets: *Secrets, output: *u8,
         taken                       = take_frame(core, secrets, ?sending, ?choice, now_ns, maximum, ?value, ?path);
         if (taken != TAKEN)   { drop_room(core, plan.space, plan.number); }
         if (taken == REFUSED) { refuse_sends(core); }
+        if (taken == TAKEN && choice.probing) {
+            sending.pto_probe     = true;
+            core.probes_remaining = core.probes_remaining - 1;
+        }
         if (taken == FAILED) {
             if (!core.closing && core.handshake_confirmed) { mark_idle(core); }
             result.status = transport_api.STATUS_EMPTY;
