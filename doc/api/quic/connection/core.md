@@ -417,6 +417,9 @@ pub rec Core {
     idle_stream_revision:   u64;
     idle_datagram_revision: u64;
     idle_deadline_ns:       u64;
+    # the last pass over the signals found nothing, at the time it names
+    signals_quiet:    bool;
+    signals_asked_ns: u64;
     # the last timer answer, valid until an input changes the core
     timer_cached:           bool;
     timer_cache:            quic.transport.CoreTimer;

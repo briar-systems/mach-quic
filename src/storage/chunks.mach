@@ -86,6 +86,7 @@ pub fun room(offset: u64) u64 {
     ret supply.BYTES::u64 - offset % supply.BYTES::u64;
 }
 
+#[inline("always")]
 fun items(chunks: *Chunks) *Slot {
     if (chunks.spilled) { ret chunks.slots.spill.data::*Slot; }
     ret ?chunks.slots.inline[0];
@@ -127,7 +128,18 @@ pub fun at(chunks: *Chunks, index: usize) *Slot {
 }
 
 # the chunk numbered `number`, or nil
+#[inline("always")]
 pub fun find(chunks: *Chunks, number: u64) *Slot {
+    # chunks in use are nearly always consecutive, so the place is known
+    val list:  *Slot = items(chunks);
+    val guess: u64   = number - list[0].number;
+    if (guess < chunks.count::u64 && list[guess::usize].number == number) {
+        ret ?list[guess::usize];
+    }
+    ret search(chunks, number);
+}
+
+fun search(chunks: *Chunks, number: u64) *Slot {
     val at: usize = locate(chunks, number);
     if (at < chunks.count && items(chunks)[at].number == number) {
         ret ?items(chunks)[at];

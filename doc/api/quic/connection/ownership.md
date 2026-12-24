@@ -76,6 +76,7 @@ bisecting a list it did not build
 ### address
 
 ```mach
+#[inline("always")]
 pub fun address(start: usize, length: usize,
     zero_policy: ZeroPolicy) Range
 ```
@@ -83,6 +84,7 @@ pub fun address(start: usize, length: usize,
 ### bytes
 
 ```mach
+#[inline("always")]
 pub fun bytes(data: *u8, length: usize, zero_policy: ZeroPolicy) Range
 ```
 

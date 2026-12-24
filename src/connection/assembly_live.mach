@@ -1911,6 +1911,32 @@ test assembly__one_instant_generates_a_batch_and_its_last_datagram_may_be_acknow
     ret 0;
 }
 
+test assembly__a_token_queued_within_a_burst_goes_ahead_of_its_stream_data {
+    var clock:       u64   = 1000;
+    var moved:       usize = 0;
+    val established: i32   = establish_direct(1500, 1500, 8, ?clock, ?moved);
+    if (established != 0) { ret established; }
+    val quiet: i32 = settle(?clock, ?moved);
+    if (quiet != 0) { ret quiet; }
+    val opened: transport.OpenResult = transport.open_stream[binding.Binding](
+        ?listener.driver, transport.UNIDIRECTIONAL);
+    if (opened.status != transport.STATUS_OK ||
+        transport.write_stream[binding.Binding](?listener.driver,
+        opened.stream, ?bulk_bytes[0], 4096).count != 4096) { ret 20; }
+    clock = clock + 1000000;
+    val engine: *core.Core = ?listener.storage.core;
+    if (checked_generate(?listener, ?listener_scope, ?wire[0], 1500,
+        instants.instant(clock)).status != transport.STATUS_OK || !engine.signals_quiet) { ret 21; }
+    # the rest of the burst has its instant, and asks for signals once more
+    var token: [40]u8;
+    if (core.queue_new_token(engine, ?token[0], 40) != transport.STATUS_OK ||
+        engine.signals_quiet) { ret 22; }
+    if (checked_generate(?listener, ?listener_scope, ?wire[0], 1500,
+        instants.instant(clock)).status != transport.STATUS_OK ||
+        engine.send_token_queued) { ret 23; }
+    ret 0;
+}
+
 test assembly__a_pacing_delay_arms_the_connection_timer {
     var clock:       u64   = 1000;
     var moved:       usize = 0;

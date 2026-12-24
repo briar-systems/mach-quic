@@ -181,6 +181,7 @@ pub fun at(chunks: *Chunks, index: usize) *Slot
 ### find
 
 ```mach
+#[inline("always")]
 pub fun find(chunks: *Chunks, number: u64) *Slot
 ```
 

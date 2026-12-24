@@ -398,6 +398,9 @@ pub rec Core {
     idle_stream_revision:   u64;
     idle_datagram_revision: u64;
     idle_deadline_ns:       u64;
+    # the last pass over the signals found nothing, at the time it names
+    signals_quiet:    bool;
+    signals_asked_ns: u64;
     # the last timer answer, valid until an input changes the core
     timer_cached:           bool;
     timer_cache:            transport_api.CoreTimer;
@@ -3229,8 +3232,9 @@ pub fun storage_ready(core: *Core) {
 
 # anything that can create send work outside generate ends an idle stretch
 fun wake(core: *Core) {
-    core.send_idle    = false;
-    core.timer_cached = false;
+    core.send_idle     = false;
+    core.signals_quiet = false;
+    core.timer_cached  = false;
 }
 
 fun mark_idle(core: *Core) {
@@ -3318,9 +3322,9 @@ pub fun snapshot(core: *Core) Snapshot {
 # whether everything the packet planned leaves behind can be stored without
 # taking a chunk. one that elicits no acknowledgement leaves nothing
 fun has_room(core: *Core, plan: *Plan) bool {
-    if (!plan.ack_eliciting) { ret true; }
+    if (!plan.load.ack_eliciting) { ret true; }
     var i: usize = 0;
-    for (i <= plan.frames) {
+    for (i <= plan.load.frames) {
         if (!flight.has_room[Record](?core.owners, core.next_owner + i::u64)) { ret false; }
         i = i + 1;
     }
@@ -3330,9 +3334,9 @@ fun has_room(core: *Core, plan: *Plan) bool {
 # takes what has_room says is missing. false when the pool refuses, with only
 # the room made before still there
 fun make_room(core: *Core, sending: *Sending, plan: *Plan) bool {
-    if (!plan.ack_eliciting) { ret true; }
+    if (!plan.load.ack_eliciting) { ret true; }
     val before: usize = sending.room;
-    for (sending.room <= plan.frames) {
+    for (sending.room <= plan.load.frames) {
         if (!flight.make_room[Record](?core.owners, source_of(core),
             core.next_owner + sending.room::u64)) {
             drop_room(core, sending, before);
@@ -3518,14 +3522,15 @@ val SOURCE_PROBE:          u8 = 14;
 # frame as it would be sent, except an ACK, whose ranges are only counted in
 # `ack_size`
 rec Choice {
-    source:   u8;
-    kind:     OwnerKind;
-    level:    handshake_api.Level;
-    space:    u8;
-    path:     path_api.Handle;
-    stream:   stream_api.Handle;
-    value:    frame.Frame;
-    ack_size: usize;
+    source: u8;
+    kind:   OwnerKind;
+    level:  handshake_api.Level;
+    space:  u8;
+    path:   path_api.Handle;
+    stream: stream_api.Handle;
+    value:  frame.Frame;
+    # its encoded bytes, once something had to count them
+    size: usize;
     # the data bytes its source is asked for at most
     maximum:               usize;
     mtu_size:              u16;
@@ -3611,7 +3616,7 @@ fun select_frame(core: *Core, secrets: *Secrets, now_ns: u64, available: usize,
     if (!select_source(core, secrets, now_ns, available, plan, choice)) { ret false; }
     # rfc 9002 6.2.4: any ack-eliciting packet in the space probes it, so the
     # first frame that elicits is the probe and the rest are not
-    choice.probing = !plan.ack_eliciting &&
+    choice.probing = !plan.load.ack_eliciting &&
         probe_due(core, packet.number_space(kind_for_level(choice.level))) &&
         frame.ack_eliciting(choice.value.kind);
     ret true;
@@ -3619,13 +3624,13 @@ fun select_frame(core: *Core, secrets: *Secrets, now_ns: u64, available: usize,
 
 # whether a frame at `level` may go in the packet `plan` describes
 fun joins(plan: *Plan, level: handshake_api.Level) bool {
-    ret plan.frames == 0 || plan.level == level;
+    ret plan.load.frames == 0 || plan.level == level;
 }
 
 # whether a frame of `size` bytes is one to take next. a packet's first frame
 # always is, and what the packet cannot carry is an error of its plan
 fun fits(plan: *Plan, size: usize) bool {
-    ret plan.frames == 0 || (size != 0 && size <= plan.capacity - plan.frame_bytes);
+    ret plan.load.frames == 0 || (size != 0 && size <= plan.capacity - plan.load.frame_bytes);
 }
 
 # whether the frame in `choice` goes next. one that does not is cleared, so the
@@ -3650,8 +3655,11 @@ fun cut_to_fit(core: *Core, secrets: *Secrets, now_ns: u64, available: usize,
     }
     val value: *frame.Frame = ?choice.value;
     val size:  usize        = encoded_bytes(value);
-    val room:  usize        = plan.capacity - plan.frame_bytes;
-    if (size <= room) { ret size != 0; }
+    val room:  usize        = plan.capacity - plan.load.frame_bytes;
+    if (size <= room) {
+        choice.size = size;
+        ret size != 0;
+    }
     val length: usize = frame.data_length(value);
     val excess: usize = size - room;
     if (length < excess + CUT_MINIMUM) {
@@ -3673,16 +3681,166 @@ fun probe_due(core: *Core, space: u8) bool {
     ret core.probes_remaining > 0 && core.probe_space == space;
 }
 
+# whether select_signal found nothing at this same time. the packets of a burst
+# share their time, and only an input to the core gives it something to send
+fun signals_quiet(core: *Core, now_ns: u64) bool {
+    ret core.signals_quiet && core.signals_asked_ns == now_ns;
+}
+
+def Signal: u8;
+
+val SIGNAL_NONE:   Signal = 0;
+val SIGNAL_CHOSEN: Signal = 1;
+# one is owed but cannot go now, and nothing passes it
+val SIGNAL_STOPPED: Signal = 2;
+
+# chooses the next frame a connection sends to run itself, which goes ahead of
+# what its streams carry: the handshake, connection ids, path checks and mtu
+# probes
+fun select_signal(core: *Core, secrets: *Secrets, now_ns: u64, available: usize,
+    plan: *Plan, choice: *Choice) Signal {
+    val filling: bool = plan.load.frames > 0;
+
+    var level: handshake_api.Level = handshake_api.INITIAL;
+    for (level <= handshake_api.APPLICATION) {
+        if (level != handshake_api.EARLY && joins(plan, level) &&
+            level_available(core, secrets, level)) {
+            val repeating: bool = core.probes_remaining > 0 && !plan.load.ack_eliciting &&
+                owner_carries(core, core.probe_owner, OWNER_CRYPTO, level);
+            val prepared: handshake_api.Prepared = handshake_api.peek_scoped(secrets.handshake,
+                core.config.source, level, choice.maximum, repeating);
+            if (prepared.status == handshake_api.STATUS_OK) {
+                choice.value.kind   = frame.CRYPTO;
+                choice.value.offset = prepared.offset;
+                choice.value.data   = packet.Span{data: prepared.data.data,
+                    len: prepared.data.length};
+                choice.source    = SOURCE_CRYPTO;
+                choice.kind      = OWNER_CRYPTO;
+                choice.level     = level;
+                choice.repeating = repeating;
+                if (cut_to_fit(core, secrets, now_ns, available, plan, choice)) { ret SIGNAL_CHOSEN; }
+                ret SIGNAL_STOPPED;
+            }
+            if (prepared.status == handshake_api.STATUS_ERROR) { ret SIGNAL_STOPPED; }
+        }
+        level = level + 1;
+    }
+
+    # nothing of the handshake is left to repeat, and application data does not
+    # probe its spaces
+    if (core.probes_remaining > 0 && core.probe_space != packet.SPACE_APPLICATION &&
+        !plan.load.ack_eliciting && select_ping(core, secrets, plan, choice)) { ret SIGNAL_CHOSEN; }
+
+    val application: handshake_api.Level = app_send_level(core, secrets);
+    if (application == 0 || !joins(plan, application)) { ret SIGNAL_STOPPED; }
+    choice.level = application;
+    val probing: bool = !plan.load.ack_eliciting && probe_due(core, packet.SPACE_APPLICATION);
+
+    if (application == handshake_api.APPLICATION && core.handshake_done_queued &&
+        fits(plan, 1)) {
+        choice.value.kind = frame.HANDSHAKE_DONE;
+        choice.source     = SOURCE_HANDSHAKE_DONE;
+        choice.kind       = OWNER_HANDSHAKE_DONE;
+        ret SIGNAL_CHOSEN;
+    }
+
+    if (application == handshake_api.APPLICATION && core.send_token_queued) {
+        choice.value.kind = frame.NEW_TOKEN;
+        choice.value.data = packet.Span{data: core.send_token.data,
+            len: core.send_token_length};
+        choice.source = SOURCE_NEW_TOKEN;
+        choice.kind   = OWNER_NEW_TOKEN;
+        if (offered(plan, choice)) { ret SIGNAL_CHOSEN; }
+    }
+
+    if (application == handshake_api.APPLICATION) {
+        val advertisement: cid_api.Selected = cid_api.next_advertisement(core.cids);
+        if (advertisement.status == cid_api.STATUS_OK) {
+            choice.value.kind                  = frame.NEW_CONNECTION_ID;
+            choice.value.sequence              = advertisement.handle.sequence;
+            choice.value.retire_prior_to       = advertisement.retire_prior_to;
+            choice.value.connection_id         = advertisement.id;
+            choice.value.stateless_reset_token = advertisement.reset_token;
+            choice.source                      = SOURCE_NEW_CID;
+            choice.kind                        = OWNER_NEW_CID;
+            if (offered(plan, choice)) { ret SIGNAL_CHOSEN; }
+        }
+        val retirement: cid_api.Result = cid_api.next_retirement(core.cids);
+        if (retirement.status == cid_api.STATUS_OK) {
+            # the retirement is refused once the manager closes
+            if (core.cids.closing) { ret SIGNAL_STOPPED; }
+            choice.value.kind     = frame.RETIRE_CONNECTION_ID;
+            choice.value.sequence = retirement.handle.sequence;
+            choice.source         = SOURCE_RETIRE_CID;
+            choice.kind           = OWNER_CID_RETIREMENT;
+            if (offered(plan, choice)) { ret SIGNAL_CHOSEN; }
+        }
+    }
+
+    if (application == handshake_api.APPLICATION && !filling) {
+        var path_index: usize = 0;
+        for (path_index < core.paths.storage.path_capacity) {
+            if (core.paths.storage.paths[path_index].valid) {
+                val handle: path_api.Handle = path_api.Handle{
+                    source:     core.paths.config.source, index: path_index,
+                    generation: core.paths.storage.paths[path_index].generation
+                };
+                val response: path_api.PreparedResponse =
+                    path_api.peek_response_scoped(core.paths, core.config.source, handle);
+                if (response.status == path_api.STATUS_OK) {
+                    choice.value.kind            = frame.PATH_RESPONSE;
+                    choice.value.path_data       = response.data;
+                    choice.source                = SOURCE_PATH_RESPONSE;
+                    choice.kind                  = OWNER_PATH_RESPONSE;
+                    choice.include_ping          = response.require_non_probing;
+                    choice.minimum_datagram_size = response.minimum_datagram_size;
+                    choice.path                  = response.handle;
+                    choice.alone                 = true;
+                    ret SIGNAL_CHOSEN;
+                }
+                val challenge: path_api.PreparedChallenge =
+                    path_api.peek_challenge_scoped(core.paths, core.config.source, handle);
+                if (challenge.status == path_api.STATUS_OK) {
+                    choice.value.kind            = frame.PATH_CHALLENGE;
+                    choice.value.path_data       = challenge.data;
+                    choice.source                = SOURCE_PATH_CHALLENGE;
+                    choice.kind                  = OWNER_PATH_CHALLENGE;
+                    choice.minimum_datagram_size = challenge.minimum_datagram_size;
+                    choice.path                  = challenge.handle;
+                    choice.alone                 = true;
+                    ret SIGNAL_CHOSEN;
+                }
+            }
+            path_index = path_index + 1;
+        }
+        # a packet of a size that may not get through is no probe, so it waits
+        val mtu: path_api.MtuPrepared = path_api.peek_mtu_probe_scoped(core.paths,
+            core.config.source, choice.path);
+        if (!probing && mtu.status == path_api.STATUS_OK) {
+            choice.value.kind            = frame.PING;
+            choice.source                = SOURCE_MTU_PROBE;
+            choice.kind                  = OWNER_MTU_PROBE;
+            choice.mtu_size              = mtu.size;
+            choice.minimum_datagram_size = mtu.size;
+            choice.path                  = mtu.handle;
+            choice.alone                 = true;
+            ret SIGNAL_CHOSEN;
+        }
+    }
+
+    # every one of them was asked, and none had anything
+    plan.signals_quiet = !filling && !probing && application == handshake_api.APPLICATION;
+    ret SIGNAL_NONE;
+}
+
 fun select_source(core: *Core, secrets: *Secrets, now_ns: u64, available: usize,
     plan: *Plan, choice: *Choice) bool {
-    var clean: Choice;
-    @choice = clean;
     val selected: path_api.PathResult = selected_path(core);
     if (selected.status != path_api.STATUS_OK) { ret false; }
     choice.path = selected.handle;
     # no packet carries more, and cut_to_fit finds what this one does
     choice.maximum = path_limit(core, selected.handle, available);
-    val filling: bool = plan.frames > 0;
+    val filling: bool = plan.load.frames > 0;
 
     if (core.close_queued && !filling) {
         val level: handshake_api.Level = choose_close_level(core, secrets);
@@ -3706,15 +3864,16 @@ fun select_source(core: *Core, secrets: *Secrets, now_ns: u64, available: usize,
     # an ack leads once it is due. one still held back joins a packet that goes
     # anyway
     var space: u8 = packet.SPACE_INITIAL;
-    for (space <= packet.SPACE_APPLICATION && !plan.has_ack) {
+    for (space <= packet.SPACE_APPLICATION && !plan.load.has_ack) {
         val level: handshake_api.Level = level_for_space(core, secrets, space);
         if (level != 0 && joins(plan, level) &&
             (ack_api.ack_due(?core.acknowledgements, space, now_ns) ||
             (filling && ack_api.ack_waiting(?core.acknowledgements, space)))) {
-            choice.ack_size = ack_api.frame_size(?core.acknowledgements, space, now_ns,
+            val size: usize = ack_api.frame_size(?core.acknowledgements, space, now_ns,
                 core.storage.frame_ack_capacity);
-            if (choice.ack_size == 0) { ret false; }
-            if (fits(plan, choice.ack_size)) {
+            if (size == 0) { ret false; }
+            if (fits(plan, size)) {
+                choice.size       = size;
                 choice.value.kind = frame.ACK;
                 choice.source     = SOURCE_ACK;
                 choice.kind       = OWNER_ACK;
@@ -3726,131 +3885,15 @@ fun select_source(core: *Core, secrets: *Secrets, now_ns: u64, available: usize,
         space = space + 1;
     }
 
-    var level: handshake_api.Level = handshake_api.INITIAL;
-    for (level <= handshake_api.APPLICATION) {
-        if (level != handshake_api.EARLY && joins(plan, level) &&
-            level_available(core, secrets, level)) {
-            val repeating: bool = core.probes_remaining > 0 && !plan.ack_eliciting &&
-                owner_carries(core, core.probe_owner, OWNER_CRYPTO, level);
-            val prepared: handshake_api.Prepared = handshake_api.peek_scoped(secrets.handshake,
-                core.config.source, level, choice.maximum, repeating);
-            if (prepared.status == handshake_api.STATUS_OK) {
-                choice.value.kind   = frame.CRYPTO;
-                choice.value.offset = prepared.offset;
-                choice.value.data   = packet.Span{data: prepared.data.data,
-                    len: prepared.data.length};
-                choice.source    = SOURCE_CRYPTO;
-                choice.kind      = OWNER_CRYPTO;
-                choice.level     = level;
-                choice.repeating = repeating;
-                ret cut_to_fit(core, secrets, now_ns, available, plan, choice);
-            }
-            if (prepared.status == handshake_api.STATUS_ERROR) { ret false; }
-        }
-        level = level + 1;
+    if (!signals_quiet(core, now_ns)) {
+        val asked: Signal = select_signal(core, secrets, now_ns, available, plan, choice);
+        if (asked != SIGNAL_NONE) { ret asked == SIGNAL_CHOSEN; }
     }
-
-    # nothing of the handshake is left to repeat, and application data does not
-    # probe its spaces
-    if (core.probes_remaining > 0 && core.probe_space != packet.SPACE_APPLICATION &&
-        !plan.ack_eliciting && select_ping(core, secrets, plan, choice)) { ret true; }
 
     val application: handshake_api.Level = app_send_level(core, secrets);
     if (application == 0 || !joins(plan, application)) { ret false; }
     choice.level = application;
-    val probing: bool = !plan.ack_eliciting && probe_due(core, packet.SPACE_APPLICATION);
-
-    if (application == handshake_api.APPLICATION && core.handshake_done_queued &&
-        fits(plan, 1)) {
-        choice.value.kind = frame.HANDSHAKE_DONE;
-        choice.source     = SOURCE_HANDSHAKE_DONE;
-        choice.kind       = OWNER_HANDSHAKE_DONE;
-        ret true;
-    }
-
-    if (application == handshake_api.APPLICATION && core.send_token_queued) {
-        choice.value.kind = frame.NEW_TOKEN;
-        choice.value.data = packet.Span{data: core.send_token.data,
-            len: core.send_token_length};
-        choice.source = SOURCE_NEW_TOKEN;
-        choice.kind   = OWNER_NEW_TOKEN;
-        if (offered(plan, choice)) { ret true; }
-    }
-
-    if (application == handshake_api.APPLICATION) {
-        val advertisement: cid_api.Selected = cid_api.next_advertisement(core.cids);
-        if (advertisement.status == cid_api.STATUS_OK) {
-            choice.value.kind                  = frame.NEW_CONNECTION_ID;
-            choice.value.sequence              = advertisement.handle.sequence;
-            choice.value.retire_prior_to       = advertisement.retire_prior_to;
-            choice.value.connection_id         = advertisement.id;
-            choice.value.stateless_reset_token = advertisement.reset_token;
-            choice.source                      = SOURCE_NEW_CID;
-            choice.kind                        = OWNER_NEW_CID;
-            if (offered(plan, choice)) { ret true; }
-        }
-        val retirement: cid_api.Result = cid_api.next_retirement(core.cids);
-        if (retirement.status == cid_api.STATUS_OK) {
-            # the retirement is refused once the manager closes
-            if (core.cids.closing) { ret false; }
-            choice.value.kind     = frame.RETIRE_CONNECTION_ID;
-            choice.value.sequence = retirement.handle.sequence;
-            choice.source         = SOURCE_RETIRE_CID;
-            choice.kind           = OWNER_CID_RETIREMENT;
-            if (offered(plan, choice)) { ret true; }
-        }
-    }
-
-    if (application == handshake_api.APPLICATION && !filling) {
-        var path_index: usize = 0;
-        for (path_index < core.paths.storage.path_capacity) {
-            if (core.paths.storage.paths[path_index].valid) {
-                val handle: path_api.Handle = path_api.Handle{
-                    source:     core.paths.config.source, index: path_index,
-                    generation: core.paths.storage.paths[path_index].generation
-                };
-                val response: path_api.PreparedResponse =
-                    path_api.peek_response_scoped(core.paths, core.config.source, handle);
-                if (response.status == path_api.STATUS_OK) {
-                    choice.value.kind            = frame.PATH_RESPONSE;
-                    choice.value.path_data       = response.data;
-                    choice.source                = SOURCE_PATH_RESPONSE;
-                    choice.kind                  = OWNER_PATH_RESPONSE;
-                    choice.include_ping          = response.require_non_probing;
-                    choice.minimum_datagram_size = response.minimum_datagram_size;
-                    choice.path                  = response.handle;
-                    choice.alone                 = true;
-                    ret true;
-                }
-                val challenge: path_api.PreparedChallenge =
-                    path_api.peek_challenge_scoped(core.paths, core.config.source, handle);
-                if (challenge.status == path_api.STATUS_OK) {
-                    choice.value.kind            = frame.PATH_CHALLENGE;
-                    choice.value.path_data       = challenge.data;
-                    choice.source                = SOURCE_PATH_CHALLENGE;
-                    choice.kind                  = OWNER_PATH_CHALLENGE;
-                    choice.minimum_datagram_size = challenge.minimum_datagram_size;
-                    choice.path                  = challenge.handle;
-                    choice.alone                 = true;
-                    ret true;
-                }
-            }
-            path_index = path_index + 1;
-        }
-        # a packet of a size that may not get through is no probe, so it waits
-        val mtu: path_api.MtuPrepared = path_api.peek_mtu_probe_scoped(core.paths,
-            core.config.source, selected.handle);
-        if (!probing && mtu.status == path_api.STATUS_OK) {
-            choice.value.kind            = frame.PING;
-            choice.source                = SOURCE_MTU_PROBE;
-            choice.kind                  = OWNER_MTU_PROBE;
-            choice.mtu_size              = mtu.size;
-            choice.minimum_datagram_size = mtu.size;
-            choice.path                  = mtu.handle;
-            choice.alone                 = true;
-            ret true;
-        }
-    }
+    val probing: bool = !plan.load.ack_eliciting && probe_due(core, packet.SPACE_APPLICATION);
 
     val control: stream_api.Prepared = stream_api.peek_control_scoped(core.streams,
         core.config.source);
@@ -4066,6 +4109,20 @@ fun add_frame(core: *Core, secrets: *Secrets, sending: *Sending, choice: *Choice
     ret TAKEN;
 }
 
+# what a planned packet holds so far. it is all that a frame joining the packet
+# changes, so putting it back takes the frame out again
+rec Load {
+    frames:        usize;
+    frame_bytes:   usize;
+    padding:       usize;
+    header_count:  usize;
+    packet_size:   usize;
+    closed:        bool;
+    has_ack:       bool;
+    ack_eliciting: bool;
+    probing:       bool;
+}
+
 # a packet as it fills: what it holds, sized and admitted without sending
 # anything
 # ---
@@ -4084,23 +4141,25 @@ rec Plan {
     capacity:         usize;
     congestion:       congestion_api.State;
     pacer:            pacer_api.State;
-    frames:           usize;
-    frame_bytes:      usize;
-    padding:          usize;
-    header_count:     usize;
-    packet_size:      usize;
     pace_ready_at_ns: u64;
     opened:           bool;
-    closed:           bool;
-    has_ack:          bool;
-    ack_eliciting:    bool;
-    probing:          bool;
+    # choosing its first frame found that no signal is owed
+    signals_quiet: bool;
+    load:          Load;
 }
 
 fun refuse_plan(plan: *Plan, status: transport_api.Status, error: u64) bool {
     plan.status = status;
     plan.error  = error;
     ret false;
+}
+
+# takes the last frame planned back out, leaving the packet as it was before it
+fun unload(plan: *Plan, before: Load) {
+    plan.load             = before;
+    plan.status           = transport_api.STATUS_OK;
+    plan.error            = 0;
+    plan.pace_ready_at_ns = 0;
 }
 
 fun encoded_bytes(value: *frame.Frame) usize {
@@ -4123,11 +4182,14 @@ fun path_limit(core: *Core, path: path_api.Handle, available: usize) usize {
 fun open_plan(core: *Core, secrets: *Secrets, plan: *Plan, level: handshake_api.Level,
     path: path_api.Handle, now_ns: u64, available: usize) bool {
     if (plan.opened && plan.level == level && same_path(plan.path, path)) { ret true; }
-    var fresh: Plan;
-    fresh.level = level;
-    fresh.path  = path;
-    fresh.space = packet.number_space(kind_for_level(level));
-    @plan       = fresh;
+    if (plan.opened) {
+        var fresh: Plan;
+        fresh.signals_quiet = plan.signals_quiet;
+        @plan               = fresh;
+    }
+    plan.level = level;
+    plan.path  = path;
+    plan.space = packet.number_space(kind_for_level(level));
     val index: usize = space_index(plan.space);
     plan.number = core.packet_numbers[index];
     if (plan.number > packet.MAX_PACKET_NUMBER) {
@@ -4187,29 +4249,26 @@ fun minimum_payload(plan: *Plan, ciphertext: usize, size: usize, minimum: *usize
 # generate makes before it seals one: padding, header, congestion, pacing and
 # the path's amplification limit. it changes nothing. BLOCKED and ERROR carry
 # what generate answers, and a pacing BLOCKED the instant the pacer is ready
-fun plan_frame(core: *Core, secrets: *Secrets, base: *Plan, choice: *Choice,
-    now_ns: u64, available: usize) Plan {
-    var plan: Plan = @base;
-    if (!open_plan(core, secrets, ?plan, choice.level, choice.path, now_ns, available)) {
-        ret plan;
+fun plan_frame(core: *Core, secrets: *Secrets, plan: *Plan, choice: *Choice,
+    now_ns: u64, available: usize) bool {
+    if (!open_plan(core, secrets, plan, choice.level, choice.path, now_ns, available)) {
+        ret false;
     }
-    var added: usize = choice.ack_size;
-    if (choice.source != SOURCE_ACK) { added = encoded_bytes(?choice.value); }
+    if (choice.size == 0) { choice.size = encoded_bytes(?choice.value); }
+    var added: usize = choice.size;
     # a ping is one byte
     if (added != 0 && choice.include_ping) { added = added + 1; }
-    if (added == 0 || added > core.storage.send_plaintext_capacity - plan.frame_bytes) {
-        refuse_plan(?plan, transport_api.STATUS_ERROR, FRAME_ENCODING_ERROR);
-        ret plan;
+    val load: *Load = ?plan.load;
+    if (added == 0 || added > core.storage.send_plaintext_capacity - load.frame_bytes) {
+        ret refuse_plan(plan, transport_api.STATUS_ERROR, FRAME_ENCODING_ERROR);
     }
-    plan.frame_bytes   = plan.frame_bytes + added;
-    plan.frames        = plan.frames + 1;
-    plan.closed        = choice.alone;
-    plan.has_ack       = plan.has_ack || choice.source == SOURCE_ACK;
-    plan.probing       = plan.probing || choice.probing;
-    plan.ack_eliciting = plan.ack_eliciting || frame.ack_eliciting(choice.value.kind);
-    size_plan(core, ?plan, choice, available);
-    if (plan.status == transport_api.STATUS_OK) { admit_plan(core, ?plan, choice, now_ns); }
-    ret plan;
+    load.frame_bytes   = load.frame_bytes + added;
+    load.frames        = load.frames + 1;
+    load.closed        = choice.alone;
+    load.has_ack       = load.has_ack || choice.source == SOURCE_ACK;
+    load.probing       = load.probing || choice.probing;
+    load.ack_eliciting = load.ack_eliciting || frame.ack_eliciting(choice.value.kind);
+    ret size_plan(core, plan, choice, available) && admit_plan(core, plan, choice, now_ns);
 }
 
 # pads the packet to what its number, its kind and `choice` call for, and
@@ -4224,37 +4283,37 @@ fun size_plan(core: *Core, plan: *Plan, choice: *Choice, available: usize) bool 
         sized = minimum_payload(plan, 1200, 1200, ?padded) && padded != 0;
     }
     or (choice.minimum_datagram_size > 0) {
-        sized = minimum_payload(plan, plan.frame_bytes + TAG_BYTES,
+        sized = minimum_payload(plan, plan.load.frame_bytes + TAG_BYTES,
             choice.minimum_datagram_size::usize, ?padded);
     }
     if (padded > minimum) { minimum = padded; }
-    plan.padding = 0;
-    if (plan.frame_bytes < minimum) { plan.padding = minimum - plan.frame_bytes; }
-    val plaintext: usize                        = plan.frame_bytes + plan.padding;
+    plan.load.padding = 0;
+    if (plan.load.frame_bytes < minimum) { plan.load.padding = minimum - plan.load.frame_bytes; }
+    val plaintext: usize                        = plan.load.frame_bytes + plan.load.padding;
     val header:    packet.ProtectedHeaderResult = packet.protected_header_size(
         ?plan.header, plaintext + TAG_BYTES, packet.default_limits());
     if (!sized || plaintext > core.storage.send_plaintext_capacity || !header.ok ||
         header.count > available || plaintext + TAG_BYTES > available - header.count) {
         ret refuse_plan(plan, transport_api.STATUS_ERROR, INTERNAL_ERROR);
     }
-    plan.header_count = header.count;
-    plan.packet_size  = header.count + plaintext + TAG_BYTES;
-    plan.status       = transport_api.STATUS_OK;
+    plan.load.header_count = header.count;
+    plan.load.packet_size  = header.count + plaintext + TAG_BYTES;
+    plan.status            = transport_api.STATUS_OK;
     ret true;
 }
 
 fun admit_plan(core: *Core, plan: *Plan, choice: *Choice, now_ns: u64) bool {
     val path: *path_api.Path = ?core.paths.storage.paths[plan.path.index];
-    if (plan.ack_eliciting &&
+    if (plan.load.ack_eliciting &&
         (path.recovery_owners == 0 - 1::usize ||
-        plan.packet_size::u64 > (0 - 1::u64) - path.recovery_bytes_in_flight ||
-        plan.packet_size > (0 - 1::usize) - core.recovery_state.bytes_in_flight)) {
+        plan.load.packet_size::u64 > (0 - 1::u64) - path.recovery_bytes_in_flight ||
+        plan.load.packet_size > (0 - 1::usize) - core.recovery_state.bytes_in_flight)) {
         ret refuse_plan(plan, transport_api.STATUS_BLOCKED, 0);
     }
     val admitted: congestion_api.Admission = congestion_api.admit(
         ?plan.congestion, path.recovery_bytes_in_flight,
-        0 - 1::u64, plan.packet_size::u64, 0, plan.ack_eliciting,
-        plan.probing);
+        0 - 1::u64, plan.load.packet_size::u64, 0, plan.load.ack_eliciting,
+        plan.load.probing);
     if (!admitted.ok || !admitted.permitted) {
         ret refuse_plan(plan, transport_api.STATUS_BLOCKED, 0);
     }
@@ -4262,7 +4321,7 @@ fun admit_plan(core: *Core, plan: *Plan, choice: *Choice, now_ns: u64) bool {
     var pacer:     pacer_api.State    = plan.pacer;
     val scheduled: pacer_api.Schedule = pacer_api.schedule(?pacer, now_ns,
         plan.congestion.congestion_window, core.recovery_state.rtt.smoothed_ns,
-        plan.packet_size::u64, !plan.ack_eliciting);
+        plan.load.packet_size::u64, !plan.load.ack_eliciting);
     if (!scheduled.ok) { ret refuse_plan(plan, transport_api.STATUS_ERROR, INTERNAL_ERROR); }
     if (!scheduled.ready) {
         plan.pace_ready_at_ns = scheduled.ready_at_ns;
@@ -4271,11 +4330,11 @@ fun admit_plan(core: *Core, plan: *Plan, choice: *Choice, now_ns: u64) bool {
     var reserved: path_api.SendResult;
     if (choice.source == SOURCE_MTU_PROBE) {
         reserved = path_api.peek_mtu_send_scoped(core.paths, core.config.source, plan.path,
-            plan.packet_size::u64, true, choice.mtu_size);
+            plan.load.packet_size::u64, true, choice.mtu_size);
     }
     or {
         reserved = path_api.peek_send_scoped(core.paths, core.config.source, plan.path,
-            plan.packet_size::u64, non_probing(choice));
+            plan.load.packet_size::u64, non_probing(choice));
     }
     if (reserved.status != path_api.STATUS_OK) {
         ret refuse_plan(plan, transport_api.STATUS_BLOCKED, 0);
@@ -4318,24 +4377,27 @@ fun lead_packet(core: *Core, secrets: *Secrets, now_ns: u64, available: usize,
     # never meets the same refusal
     var tries: usize = 0;
     for (tries < 2) {
-        var empty: Plan;
-        @plan = empty;
+        if (tries > 0) {
+            var unplanned: Plan;
+            var unsent:    Sending;
+            var unchosen:  Choice;
+            @plan    = unplanned;
+            @sending = unsent;
+            @choice  = unchosen;
+        }
         if (!select_frame(core, secrets, now_ns, available, plan, choice)) {
             if (plan.status == transport_api.STATUS_ERROR) { ret false; }
             if (!core.closing && core.handshake_confirmed) { mark_idle(core); }
             ret refuse_plan(plan, transport_api.STATUS_EMPTY, 0);
         }
-        @plan = plan_frame(core, secrets, plan, choice, now_ns, available);
-        if (plan.status != transport_api.STATUS_OK) {
+        if (!plan_frame(core, secrets, plan, choice, now_ns, available)) {
             if (plan.pace_ready_at_ns != 0) { core.pace_deadline_ns = plan.pace_ready_at_ns; }
             ret false;
         }
-        var fresh: Sending;
-        fresh.owner.packet_number = plan.number;
-        fresh.owner.space         = plan.space;
-        fresh.owner.level         = plan.level;
-        fresh.owner.path          = plan.path;
-        @sending                  = fresh;
+        sending.owner.packet_number = plan.number;
+        sending.owner.space         = plan.space;
+        sending.owner.level         = plan.level;
+        sending.owner.path          = plan.path;
         # a refused block is backpressure. send_refused says when to try the
         # pool again
         if (!owner_storage_ready(core, plan) || !make_room(core, sending, plan)) {
@@ -4363,24 +4425,28 @@ fun lead_packet(core: *Core, secrets: *Secrets, now_ns: u64, available: usize,
 # the packet as it was, to go without it. false when one taken cannot be written
 fun fill_packet(core: *Core, secrets: *Secrets, now_ns: u64, available: usize,
     plan: *Plan, sending: *Sending, choice: *Choice, plaintext: *binary.Builder) bool {
-    for (!plan.closed && plan.frames < FRAMES && plan.frame_bytes < plan.capacity) {
+    for (!plan.load.closed && plan.load.frames < FRAMES && plan.load.frame_bytes < plan.capacity) {
         var next: Choice;
         if (!select_frame(core, secrets, now_ns, available, plan, ?next)) { ret true; }
-        var grown: Plan = plan_frame(core, secrets, plan, ?next, now_ns, available);
-        if (grown.status != transport_api.STATUS_OK) { ret true; }
+        val lighter: Load = plan.load;
+        if (!plan_frame(core, secrets, plan, ?next, now_ns, available)) {
+            unload(plan, lighter);
+            ret true;
+        }
         val before: usize = sending.room;
-        if (!owner_storage_ready(core, ?grown) || !make_room(core, sending, ?grown)) {
+        if (!owner_storage_ready(core, plan) || !make_room(core, sending, plan)) {
+            unload(plan, lighter);
             refuse_sends(core);
             ret true;
         }
         val taken: u8 = add_frame(core, secrets, sending, ?next, now_ns, plaintext);
         if (taken == INVALID) { ret false; }
         if (taken != TAKEN) {
+            unload(plan, lighter);
             drop_room(core, sending, before);
             if (taken == REFUSED) { refuse_sends(core); }
             ret true;
         }
-        @plan   = grown;
         @choice = next;
     }
     ret true;
@@ -4416,6 +4482,7 @@ pub fun generate(core: *Core, secrets: *Secrets, output: *u8,
     core.send_idle    = false;
     core.timer_cached = false;
     if (!core.closing && handshake_poll_due(core)) {
+        core.signals_quiet = false;
         val polled: transport_api.CoreResult = poll_handshake(core, secrets, now_ns);
         if (polled.status == transport_api.STATUS_ERROR) {
             result.status         = polled.status;
@@ -4446,6 +4513,10 @@ pub fun generate(core: *Core, secrets: *Secrets, output: *u8,
         result.error  = plan.error;
         ret result;
     }
+    if (plan.signals_quiet) {
+        core.signals_quiet    = true;
+        core.signals_asked_ns = now_ns;
+    }
     if (path_api.configure_transport_scoped(core.paths, core.config.source, plan.path,
         core.recovery_state.rtt.smoothed_ns,
         now_ns).status != path_api.STATUS_OK) {
@@ -4460,10 +4531,10 @@ pub fun generate(core: *Core, secrets: *Secrets, output: *u8,
         result.error  = FRAME_ENCODING_ERROR;
         ret result;
     }
-    if (plan.padding > 0) {
+    if (plan.load.padding > 0) {
         var padding_frame: frame.Frame;
         padding_frame.kind          = frame.PADDING;
-        padding_frame.padding_count = plan.padding;
+        padding_frame.padding_count = plan.load.padding;
         if (!encode_frame(?plaintext, ?padding_frame)) {
             cancel_payload(core, secrets, ?sending);
             result.status = transport_api.STATUS_ERROR;
@@ -4476,8 +4547,8 @@ pub fun generate(core: *Core, secrets: *Secrets, output: *u8,
     val header: packet.ProtectedHeaderResult = packet.encode_protected_header(
         ?header_builder, ?plan.header, plaintext.len + TAG_BYTES, packet.default_limits());
     # the packet is exactly the one planned, or the plan and the send disagree
-    if (plaintext.len != plan.frame_bytes + plan.padding || !header.ok ||
-        header.count != plan.header_count) {
+    if (plaintext.len != plan.load.frame_bytes + plan.load.padding || !header.ok ||
+        header.count != plan.load.header_count) {
         cancel_payload(core, secrets, ?sending);
         result.status = transport_api.STATUS_ERROR;
         result.error  = INTERNAL_ERROR;
@@ -4485,8 +4556,8 @@ pub fun generate(core: *Core, secrets: *Secrets, output: *u8,
     }
     val owner: *Owner          = ?sending.owner;
     val path:  path_api.Handle = plan.path;
-    owner.bytes = plan.packet_size;
-    val packet_size:    usize          = plan.packet_size;
+    owner.bytes = plan.load.packet_size;
+    val packet_size:    usize          = plan.load.packet_size;
     val index:          usize          = space_index(plan.space);
     val number:         u64            = plan.number;
     val transport_path: *path_api.Path =
@@ -4494,7 +4565,7 @@ pub fun generate(core: *Core, secrets: *Secrets, output: *u8,
     sending.pacer = pacer_api.schedule(?transport_path.pacer, now_ns,
         transport_path.congestion.congestion_window,
         core.recovery_state.rtt.smoothed_ns,
-        packet_size::u64, !plan.ack_eliciting);
+        packet_size::u64, !plan.load.ack_eliciting);
     if (!sending.pacer.ok || !sending.pacer.ready) {
         cancel_payload(core, secrets, ?sending);
         result.status = transport_api.STATUS_ERROR;
@@ -4553,7 +4624,7 @@ pub fun generate(core: *Core, secrets: *Secrets, output: *u8,
         result.error  = NO_VIABLE_PATH;
         ret result;
     }
-    if (!record_sent(core, secrets, ?sending, plan.ack_eliciting, now_ns)) {
+    if (!record_sent(core, secrets, ?sending, plan.load.ack_eliciting, now_ns)) {
         if (!sending.settled) { cancel_payload(core, secrets, ?sending); }
         val failed: transport_api.CoreResult = fail(core, INTERNAL_ERROR, now_ns);
         result.status = transport_api.STATUS_ERROR;
@@ -4612,10 +4683,10 @@ pub fun pending_output(core: *Core, secrets: *Secrets, now_ns: u64) bool {
     val available: usize = send_available(core, core.send_max_udp_payload);
     # the first frame decides. those that join it never hold the packet back
     var choice: Choice;
-    var empty:  Plan;
-    if (!select_frame(core, secrets, now_ns, available, ?empty, ?choice)) { ret false; }
-    var plan: Plan = plan_frame(core, secrets, ?empty, ?choice, now_ns, available);
-    ret plan.status == transport_api.STATUS_OK && owner_storage_ready(core, ?plan);
+    var plan:   Plan;
+    ret select_frame(core, secrets, now_ns, available, ?plan, ?choice) &&
+        plan_frame(core, secrets, ?plan, ?choice, now_ns, available) &&
+        owner_storage_ready(core, ?plan);
 }
 
 # the receive generation whose update this ack reports, or zero. rfc 9001 6.5:
