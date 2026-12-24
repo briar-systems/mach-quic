@@ -1815,6 +1815,10 @@ val HANDSHAKE_CONTEXTS: usize = 2;
 # both directions of one handshake level
 val LEVEL_CONTEXT_BYTES: usize = 2 * $size_of(protection.Contexts);
 
+$if (2 * $size_of(protection.Contexts) > supply.BYTES) {
+    $error("the cipher contexts of a handshake level do not fit a storage chunk of supply.BYTES");
+}
+
 fun context_source(core: *Core, secrets: *Secrets) supply.SecretSource {
     ret supply.SecretSource{provider: secrets.storage.context_chunks,
         account: core.storage.chunk_source.account, lane: supply.SEND};
