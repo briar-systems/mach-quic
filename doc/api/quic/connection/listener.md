@@ -189,12 +189,15 @@ pub rec Listener {
 
 ```mach
 pub rec Request {
-    peer:                     std.net.ip.Endpoint;
-    data:                     *u8;
-    length:                   usize;
-    now:                      std.chrono.time.Instant;
-    retry_source:             ConnectionId;
-    retry_nonce:              u64;
+    peer:         std.net.ip.Endpoint;
+    data:         *u8;
+    length:       usize;
+    now:          std.chrono.time.Instant;
+    retry_source: ConnectionId;
+    retry_nonce:  u64;
+    # asks for a Retry when no token proves the address, as the listener's own
+    # setting does for every Initial
+    require_retry:            bool;
     version_negotiation_bits: u8;
     output:                   *u8;
     output_capacity:          usize;
@@ -273,7 +276,9 @@ pub rec Result {
     acceptance:   Acceptance;
     output_count: usize;
     version:      u32;
-    cleanup:      CleanupResult;
+    # whether a token proved the address of an accepted Initial
+    peer_validated: bool;
+    cleanup:        CleanupResult;
 }
 ```
 

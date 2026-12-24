@@ -1,6 +1,6 @@
 # quic
 
-Version 0.32.1.
+Version 0.32.2.
 
 | Artifact | Kind | Entry |
 | :--- | :--- | :--- |
