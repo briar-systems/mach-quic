@@ -187,6 +187,9 @@ test stream__reset_stop_sending_and_cancellation_close_both_directions {
     stream.write(?manager, opened.handle, ?data[0], 3);
     val stopped: stream.ReceiveResult = stream.receive_stop(?manager, 0, 42);
     if (!stopped.ok || !stream.snapshot(?manager, opened.handle).send_cancelled) { ret 1; }
+    # neither a write nor a finish is an error of the connection
+    if (stream.write(?manager, opened.handle, ?data[0], 3).status != stream.STATUS_CANCELLED
+        || stream.finish(?manager, opened.handle).status != stream.STATUS_CANCELLED) { ret 1; }
     var reset: stream.Prepared = stream.prepare(?manager, opened.handle, 8, false);
     if (!reset.ok || reset.kind != stream.SEND_RESET || reset.final_size != 3 || reset.application_error != 42 ||
         stream.publish(?manager, reset).status != stream.STATUS_OK ||
