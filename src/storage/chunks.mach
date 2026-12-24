@@ -1,8 +1,9 @@
 # the pool chunks holding one byte sequence, such as a stream direction or a
 # crypto level, kept sorted by chunk number (offset >> SHIFT)
 #
-# two slots live inline. more spill into one pool chunk. every chunk, the
-# spill included, counts against the source's account and direction. a chunk
+# two slots live inline. more spill into one pool chunk, which takes the inline
+# slots' place. every chunk, the spill included, counts against the source's
+# account and direction. a chunk
 # that an in-flight attempt retains is never released
 #
 # chunks come from quic.storage.source, which is the only caller of std's
@@ -23,16 +24,24 @@ pub val SHIFT:          u64   = 12;
 pub val INLINE:         usize = 2;
 pub val SPILL_CAPACITY: usize = supply.BYTES / $size_of(Slot);
 pub val RESERVE:        usize = 4;
+# the bytes one list can hold whatever offset they start at
+pub val WINDOW: usize = (SPILL_CAPACITY - 1) * supply.BYTES;
 
 pub rec Slot {
     number: u64;
     chunk:  supply.Chunk;
 }
 
-pub rec Chunks {
+pub uni Slots {
     inline: [INLINE]Slot;
     spill:  supply.Chunk;
-    count:  usize;
+}
+
+# `spilled` says which of the two `slots` holds
+pub rec Chunks {
+    slots:   Slots;
+    count:   usize;
+    spilled: bool;
 }
 
 # the chunks one span needs, taken before anything else changes so a refusal
@@ -78,13 +87,18 @@ pub fun room(offset: u64) u64 {
 }
 
 fun items(chunks: *Chunks) *Slot {
-    if (chunks.spill.data != nil) { ret chunks.spill.data::*Slot; }
-    ret ?chunks.inline[0];
+    if (chunks.spilled) { ret chunks.slots.spill.data::*Slot; }
+    ret ?chunks.slots.inline[0];
 }
 
 # the position of the first chunk numbered at least `number`
 fun locate(chunks: *Chunks, number: u64) usize {
     val list: *Slot = items(chunks);
+    # chunks in use are nearly always consecutive, so the place is known
+    if (chunks.count > 0 && number >= list[0].number) {
+        val guess: u64 = number - list[0].number;
+        if (guess < chunks.count::u64 && list[guess::usize].number == number) { ret guess::usize; }
+    }
     var low:  usize = 0;
     var high: usize = chunks.count;
     for (low < high) {
@@ -100,7 +114,16 @@ pub fun count(chunks: *Chunks) usize {
 }
 
 pub fun spilled(chunks: *Chunks) bool {
-    ret chunks.spill.data != nil;
+    ret chunks.spilled;
+}
+
+# the position of the first chunk numbered at least `number`, or the count
+pub fun position(chunks: *Chunks, number: u64) usize {
+    ret locate(chunks, number);
+}
+
+pub fun at(chunks: *Chunks, index: usize) *Slot {
+    ret ?items(chunks)[index];
 }
 
 # the chunk numbered `number`, or nil
@@ -119,6 +142,13 @@ pub fun address(chunks: *Chunks, offset: u64) *u8 {
     ret ?slot.chunk.data[(offset % supply.BYTES::u64)::usize];
 }
 
+# moves the inline slots into an empty spill chunk
+fun adopt_spill(chunks: *Chunks, spill: supply.Chunk) {
+    memory.copy[Slot](spill.data::*Slot, ?chunks.slots.inline[0], chunks.count);
+    chunks.slots.spill = spill;
+    chunks.spilled     = true;
+}
+
 # places a slot in order. the caller has made room, spilling first when needed
 fun insert(chunks: *Chunks, slot: Slot) *Slot {
     val at:   usize = locate(chunks, slot.number);
@@ -134,21 +164,23 @@ fun insert(chunks: *Chunks, slot: Slot) *Slot {
 # the chunk holding `offset`, taken from the pool when it is not there yet.
 # nil when the pool or the list refuses, with nothing changed
 pub fun ensure(chunks: *Chunks, from: *ranges.Source, offset: u64) *Slot {
-    val number:   u64   = number_of(offset);
+    ret ensure_number(chunks, from, number_of(offset));
+}
+
+# the chunk numbered `number`, as ensure takes it
+pub fun ensure_number(chunks: *Chunks, from: *ranges.Source, number: u64) *Slot {
     val existing: *Slot = find(chunks, number);
     if (existing != nil)                { ret existing; }
     if (chunks.count >= SPILL_CAPACITY) { ret nil; }
     val got: supply.Taken = supply.take(from, supply.BYTES);
     if (!got.ok) { ret nil; }
-    if (chunks.count >= INLINE && chunks.spill.data == nil) {
-        val spilled: supply.Taken = supply.take(from, supply.BYTES);
-        if (!spilled.ok) {
+    if (chunks.count >= INLINE && !chunks.spilled) {
+        val spill: supply.Taken = supply.take(from, supply.BYTES);
+        if (!spill.ok) {
             supply.give(from, got.chunk);
             ret nil;
         }
-        val spill: *Slot = spilled.chunk.data::*Slot;
-        memory.copy[Slot](spill, ?chunks.inline[0], chunks.count);
-        chunks.spill = spilled.chunk;
+        adopt_spill(chunks, spill.chunk);
     }
     ret insert(chunks, Slot{number: number, chunk: got.chunk});
 }
@@ -198,7 +230,7 @@ pub fun reserve(chunks: *Chunks, from: *ranges.Source, offset: u64, length: usiz
     var spilled: bool  = false;
     if (chunks != nil) {
         held    = chunks.count;
-        spilled = chunks.spill.data != nil;
+        spilled = chunks.spilled;
     }
     if (held + reserved.count > SPILL_CAPACITY) {
         cancel(from, reserved);
@@ -216,10 +248,7 @@ pub fun reserve(chunks: *Chunks, from: *ranges.Source, offset: u64, length: usiz
 }
 
 pub fun commit(chunks: *Chunks, reserved: *Reserved) {
-    if (reserved.spill.data != nil) {
-        memory.copy[Slot](reserved.spill.data::*Slot, ?chunks.inline[0], chunks.count);
-        chunks.spill = reserved.spill;
-    }
+    if (reserved.spill.data != nil) { adopt_spill(chunks, reserved.spill); }
     var i: usize = 0;
     for (i < reserved.count) {
         insert(chunks, reserved.slots[i]);
@@ -297,13 +326,11 @@ pub fun conflicts(chunks: *Chunks, present: *ranges.RangeSet, offset: u64,
 
 # gives the spill back once the list fits inline again
 fun shrink(chunks: *Chunks, from: *ranges.Source) {
-    if (chunks.spill.data == nil || chunks.count > INLINE) { ret; }
-    val spill: *Slot = chunks.spill.data::*Slot;
-    memory.copy[Slot](?chunks.inline[0], spill, chunks.count);
-    if (supply.give(from, chunks.spill)) {
-        var none: supply.Chunk;
-        chunks.spill = none;
-    }
+    if (!chunks.spilled || chunks.count > INLINE) { ret; }
+    val spill: supply.Chunk = chunks.slots.spill;
+    memory.copy[Slot](?chunks.slots.inline[0], spill.data::*Slot, chunks.count);
+    chunks.spilled = false;
+    if (!supply.give(from, spill)) { adopt_spill(chunks, spill); }
 }
 
 # releases, in order, the chunks that lie wholly below `limit` and that nothing
@@ -323,6 +350,18 @@ pub fun release_below(chunks: *Chunks, from: *ranges.Source, limit: u64) {
         chunks.count = chunks.count - released;
     }
     shrink(chunks, from);
+}
+
+# releases the chunk numbered `number`, which must not be retained
+pub fun release_one(chunks: *Chunks, from: *ranges.Source, number: u64) bool {
+    val index: usize = locate(chunks, number);
+    val list:  *Slot = items(chunks);
+    if (index >= chunks.count || list[index].number != number ||
+        !supply.give(from, list[index].chunk)) { ret false; }
+    chunks.count = chunks.count - 1;
+    memory.move[Slot](?list[index], ?list[index + 1], chunks.count - index);
+    shrink(chunks, from);
+    ret true;
 }
 
 # releases the chunks numbered at least `number`, none of which may be retained

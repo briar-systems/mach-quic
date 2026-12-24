@@ -1,0 +1,242 @@
+# records of what is in flight, each under a key of its own
+#
+# a block of records is one pool chunk, taken when the first record in it is
+# put and given back when the last one goes, so a table holds what is in flight
+# and nothing when idle. keys only grow, which is what keeps blocks full: a
+# block is the run of keys that share it, and a key finds its record without a
+# search. the owning account bounds how many blocks there are, and a refused
+# chunk leaves the table as it was
+
+use quic.storage.chunks;
+use quic.storage.ranges;
+use supply: quic.storage.source;
+
+use std.math.bits;
+use std.memory;
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.size.usize;
+
+# no key a table can hold
+pub val NONE: u64 = 0xffffffffffffffff;
+
+# a block's first bytes: which of its records are in use
+rec Head {
+    held: u64;
+    pad:  u64;
+}
+
+val HEAD_KEYS: usize = 64;
+
+pub rec Flight[T] {
+    blocks: chunks.Chunks;
+    live:   usize;
+}
+
+# records one block holds
+pub fun per_block[T]() usize {
+    val fits: usize = (supply.BYTES - $size_of(Head)) / $size_of(T);
+    if (fits > HEAD_KEYS) { ret HEAD_KEYS; }
+    ret fits;
+}
+
+# the chunks that hold `count` records under consecutive keys, the list of
+# blocks included
+pub fun chunks_for[T](count: usize) usize {
+    val blocks: usize = (count + per_block[T]() - 1) / per_block[T]() + 1;
+    if (blocks > chunks.INLINE) { ret blocks + 1; }
+    ret blocks;
+}
+
+# the block `key` falls in, and its place there
+fun number[T](key: u64) u64 {
+    ret key / per_block[T]()::u64;
+}
+
+fun place[T](key: u64) u8 {
+    ret (key % per_block[T]()::u64)::u8;
+}
+
+fun head(slot: *chunks.Slot) *Head {
+    ret slot.chunk.data::*Head;
+}
+
+fun record[T](slot: *chunks.Slot, key: u64) *T {
+    ret ?((?slot.chunk.data[$size_of(Head)])::*T)[place[T](key)];
+}
+
+# whether a record can be put under `key` without taking a chunk
+pub fun has_room[T](flight: *Flight[T], key: u64) bool {
+    ret chunks.find(?flight.blocks, number[T](key)) != nil;
+}
+
+# takes the block `key` falls in when it is not held. false when the pool
+# refuses, with nothing changed. a block taken for a record that is then not
+# put goes back through drop_room
+pub fun make_room[T](flight: *Flight[T], from: *ranges.Source, key: u64) bool {
+    if (has_room[T](flight, key)) { ret true; }
+    val slot: *chunks.Slot = chunks.ensure_number(?flight.blocks, from,
+        number[T](key));
+    if (slot == nil) { ret false; }
+    var empty: Head;
+    @head(slot) = empty;
+    ret true;
+}
+
+# gives back the block of `key` when no record is in it
+pub fun drop_room[T](flight: *Flight[T], from: *ranges.Source, key: u64) {
+    val slot: *chunks.Slot = chunks.find(?flight.blocks, number[T](key));
+    if (slot != nil && head(slot).held == 0) {
+        chunks.release_one(?flight.blocks, from, number[T](key));
+    }
+}
+
+# puts a record under a key no record is under. the caller has made room. the
+# address holds until the record is removed
+pub fun put[T](flight: *Flight[T], key: u64, value: T) *T {
+    val slot: *chunks.Slot = chunks.find(?flight.blocks, number[T](key));
+    head(slot).held = head(slot).held | (1::u64 << place[T](key));
+    flight.live     = flight.live + 1;
+    val placed: *T = record[T](slot, key);
+    @placed = value;
+    ret placed;
+}
+
+# the record under `key`, or nil
+pub fun find[T](flight: *Flight[T], key: u64) *T {
+    val slot: *chunks.Slot = chunks.find(?flight.blocks, number[T](key));
+    if (slot == nil || ((head(slot).held >> place[T](key)) & 1) == 0) { ret nil; }
+    ret record[T](slot, key);
+}
+
+# forgets the record under `key`, and its block once that was the last in it
+pub fun remove[T](flight: *Flight[T], from: *ranges.Source, key: u64) bool {
+    val slot: *chunks.Slot = chunks.find(?flight.blocks, number[T](key));
+    val bit:  u64          = 1::u64 << place[T](key);
+    if (slot == nil || (head(slot).held & bit) == 0) { ret false; }
+    head(slot).held = head(slot).held & ~bit;
+    flight.live     = flight.live - 1;
+    if (head(slot).held == 0) { chunks.release_one(?flight.blocks, from, number[T](key)); }
+    ret true;
+}
+
+# the lowest key in use that is at least `key`, or NONE
+pub fun next[T](flight: *Flight[T], key: u64) u64 {
+    val wanted: u64   = number[T](key);
+    val count:  usize = chunks.count(?flight.blocks);
+    var at:     usize = chunks.position(?flight.blocks, wanted);
+    for (at < count) {
+        val slot: *chunks.Slot = chunks.at(?flight.blocks, at);
+        var held: u64          = head(slot).held;
+        if (slot.number == wanted) {
+            held = (held >> place[T](key)) << place[T](key);
+        }
+        if (held != 0) { ret slot.number * per_block[T]()::u64 + bits.ctz(held); }
+        at = at + 1;
+    }
+    ret NONE;
+}
+
+# forgets every record and gives every block back
+pub fun clear[T](flight: *Flight[T], from: *ranges.Source) {
+    flight.live = 0;
+    chunks.release_all(?flight.blocks, from);
+}
+
+#[testing]
+rec Probe {
+    key: u64;
+    pad: [6]u64;
+}
+
+#[testing]
+rec Fixture {
+    pool:    supply.TestPool;
+    account: supply.Account;
+}
+
+#[testing]
+fun open(fixture: *Fixture, budget: usize) bool {
+    ret supply.make_test(?fixture.pool, 64) &&
+        supply.open(?fixture.pool.provider, ?fixture.account, 1, budget, 0, 0);
+}
+
+#[testing]
+fun source(fixture: *Fixture) ranges.Source {
+    ret ranges.Source{provider: ?fixture.pool.provider, account: ?fixture.account,
+        lane: supply.SEND};
+}
+
+#[testing]
+fun fill(flight: *Flight[Probe], from: *ranges.Source, first: u64, last: u64) bool {
+    var key: u64 = first;
+    for (key < last) {
+        if (!make_room[Probe](flight, from, key)) { ret false; }
+        put[Probe](flight, key, Probe{key: key});
+        key = key + 1;
+    }
+    ret true;
+}
+
+test flight__blocks_are_taken_as_records_need_them_and_go_back_when_empty {
+    var fixture: Fixture;
+    if (!open(?fixture, 32)) { ret 1; }
+    var from:  ranges.Source = source(?fixture);
+    var table: Flight[Probe];
+    val per:   u64           = per_block[Probe]()::u64;
+    if (next[Probe](?table, 0) != NONE || find[Probe](?table, 0) != nil)        { ret 2; }
+    if (!fill(?table, ?from, 5, per * 9 + 1) || table.live::u64 != per * 9 - 4) { ret 3; }
+    # ten blocks and the list of them
+    if (supply.held(?fixture.account, supply.SEND) != 11 ||
+        chunks_for[Probe](table.live) != 11) { ret 4; }
+    var key: u64 = 5;
+    for (key < per * 9 + 1) {
+        if (next[Probe](?table, key) != key || find[Probe](?table, key).key != key) { ret 5; }
+        key = key + 1;
+    }
+    # a middle block goes back alone, and a walk passes over the hole
+    key = per * 4;
+    for (key < per * 5) {
+        if (!remove[Probe](?table, ?from, key) || remove[Probe](?table, ?from, key)) { ret 6; }
+        key = key + 1;
+    }
+    if (supply.held(?fixture.account, supply.SEND) != 10 ||
+        next[Probe](?table, per * 4) != per * 5 || find[Probe](?table, per * 4) != nil ||
+        has_room[Probe](?table, per * 4)) { ret 7; }
+    key = next[Probe](?table, 0);
+    for (key != NONE) {
+        if (!remove[Probe](?table, ?from, key)) { ret 8; }
+        key = next[Probe](?table, key);
+    }
+    if (table.live != 0 || supply.held(?fixture.account, supply.SEND) != 0) { ret 9; }
+    ret 0;
+}
+
+test flight__a_refused_block_changes_nothing_and_unused_room_goes_back {
+    var fixture: Fixture;
+    if (!open(?fixture, 1)) { ret 1; }
+    var from:  ranges.Source = source(?fixture);
+    var table: Flight[Probe];
+    val per:   u64           = per_block[Probe]()::u64;
+    if (!fill(?table, ?from, 0, per) || make_room[Probe](?table, ?from, per) ||
+        table.live::u64 != per || find[Probe](?table, per - 1).key != per - 1) { ret 2; }
+    clear[Probe](?table, ?from);
+    if (table.live != 0 || supply.held(?fixture.account, supply.SEND) != 0) { ret 3; }
+    # a reused chunk's old bytes are never read as records
+    if (!make_room[Probe](?table, ?from, per + 3) || find[Probe](?table, per + 3) != nil ||
+        next[Probe](?table, 0) != NONE) { ret 4; }
+    drop_room[Probe](?table, ?from, per + 3);
+    if (supply.held(?fixture.account, supply.SEND) != 0) { ret 5; }
+    put_far(?table, ?from);
+    if (table.live != 1 || next[Probe](?table, 0) != 1 << 61) { ret 6; }
+    ret 0;
+}
+
+# a packet number near the largest there is
+#[testing]
+fun put_far(table: *Flight[Probe], from: *ranges.Source) {
+    if (make_room[Probe](table, from, 1 << 61)) {
+        put[Probe](table, 1 << 61, Probe{key: 1 << 61});
+    }
+}

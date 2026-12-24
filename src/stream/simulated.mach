@@ -826,7 +826,7 @@ test stream__a_reused_chunk_is_untouched_by_the_stream_that_released_it {
     if (!probe.ok || stream.publish(?manager, probe).status != stream.STATUS_OK) { ret 3; }
     val stale: stream.Prepared = stream.prepare(?manager, a.handle, 4096, true);
     if (!stale.ok || stale.data.len != 4096) { ret 4; }
-    val old_index: u32 = records[a.handle.index].send.chunks.inline[0].chunk.ref.index;
+    val old_index: u32 = records[a.handle.index].send.chunks.slots.inline[0].chunk.ref.index;
     # both copies are acknowledged, so a's chunk goes back to the pool
     if (stream.on_terminal(?manager, original.token, stream.TERMINAL_ACKED).status !=
         stream.STATUS_OK ||
@@ -842,7 +842,7 @@ test stream__a_reused_chunk_is_untouched_by_the_stream_that_released_it {
         i        = i + 1;
     }
     if (stream.write(?manager, b.handle, ?other[0], 16).count != 16 ||
-        records[b.handle.index].send.chunks.inline[0].chunk.ref.index != old_index) { ret 6; }
+        records[b.handle.index].send.chunks.slots.inline[0].chunk.ref.index != old_index) { ret 6; }
     # the stale attempt of a publishes nothing and settles nothing of b's
     if (stream.publish(?manager, stale).status != stream.STATUS_OK ||
         stream.on_terminal(?manager, stale.token, stream.TERMINAL_ACKED).status !=
