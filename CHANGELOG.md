@@ -5,18 +5,24 @@
 ### Changed
 
 - **Breaking:** a connection sends as much as its congestion window allows (#321). The owner table, the packet histories and the stream attempts grow a chunk at a time while packets are in flight and hold nothing when none are. Before, they held 16 packets, so at most 16 went out in a round trip. The connection's account bounds them, and a refused chunk is backpressure. Finding the owner of a packet, a stream attempt or a free place for either no longer searches the table.
-- **Breaking:** a stream is no longer held to 4 KiB each way (#321). `default_config` grants the peer 256 KiB on a stream and 512 KiB on the connection. Written data is kept up to twice the congestion window, within the new `Config.send_max_data` (1 MiB by default), and every stream may keep 4 KiB whatever the others hold. `receive_stream_data` can be raised to `assembly.MAX_STREAM_DATA` and `receive_max_data` and `send_max_data` to `assembly.MAX_DATA`. The default budgets of an account grow with them, to 418 chunks to send and 185 to receive. What an idle connection holds does not.
+- **Breaking:** a stream is no longer held to 4 KiB each way (#321). `default_config` grants the peer 256 KiB on a stream and 512 KiB on the connection. Written data is kept up to twice the congestion window, within the new `Config.send_max_data` (1 MiB by default), and every stream may keep 4 KiB whatever the others hold. `receive_stream_data` can be raised to `assembly.MAX_STREAM_DATA` and `receive_max_data` and `send_max_data` to `assembly.MAX_DATA`. The default budgets of an account grow with them, to 434 chunks to send and 185 to receive. What an idle connection holds does not.
 - **Breaking:** `assembly.STREAM_STRIDE`, `STREAM_WINDOW`, `STREAM_ATTEMPT_CAPACITY` and `OWNER_CAPACITY` are gone. So are the table and event fields of `core.Storage`, `stream.Storage.attempts` and `attempt_capacity`, `recovery.HistoryStorage`, `lend_history`, `reclaim_history` and `ERROR_EVENT_CAPACITY`. `stream.Storage` gains `send_window_limit`. `recovery.init` takes a chunk source, and what an acknowledgement or a timeout settles is read one event at a time with `recovery.next_event`.
 - The congestion window grows for a whole acknowledgement when it was what held sending back, or was half full in slow start (#321). Before, only the packet that filled the window counted.
+- **Breaking:** a packet carries every frame that fits, up to sixteen (#322). An acknowledgement that is due goes out with the stream data that waits, one still held back joins a packet that goes anyway, and a long stream is sent in packets that are all full but the last. Before, each frame had a packet of its own and stream data stopped at every 4 KiB chunk edge.
+- **Breaking:** `core.Owner` describes a packet and no longer a frame. Its frames are `core.Carried` records that follow it in `Core.owners`, which holds `core.Record`, and an `OwnerToken` can hold the largest packet an acknowledgement reported (#322).
+- **Breaking:** `stream.prepare` and `prepare_control` count what they reserve as in flight at once, so several frames of one stream can be reserved together, and `cancel_prepared` puts one back as a loss would (#322). `Stream.has_prepared` and `Manager.control_prepared` are gone. `stream.Prepared` and `frame.Frame` gain `tail`, the bytes that lie in the next chunk.
 
 ### Added
 
 - `quic.storage.flight`, a table of what is in flight that takes and gives back pool chunks as it grows and shrinks (#321).
+- `frame.data_length`, `ack.ack_waiting` and `flight.shares_block` (#322).
 
 ### Fixed
 
 - A probe timeout sends its probe whatever frame is next (#321). Before, a waiting control frame, connection ID or path MTU probe was held to a full congestion window and the probe behind it never went out.
 - A client that restarts in another version after Version Negotiation sends its first packet again (#321). Recovery still held the packet numbers of the first attempt and refused the new ones, which start from zero. `recovery.on_version_change` is the restart that frees them, and `on_retry` keeps them.
+- An acknowledged ACK that leaves no range to report clears a pending ACK too (#322). A duplicate that had asked for one could otherwise hold back everything the connection had to send.
+- An acknowledgement sent with keys newer than the peer's key update confirms that update (#322). Before, the peer's next update was refused as an error.
 
 ## [0.31.0] - 2026-12-23
 

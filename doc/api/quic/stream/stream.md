@@ -38,7 +38,10 @@ Uses types from [`quic.connection.ownership`](../connection/ownership.md), [`qui
 | [`set_send_window`](#set_send_window) | lets all streams together hold up to `bytes` written and unacknowledged, within the storage's limit |
 | [`open`](#open), [`accept`](#accept), [`update_max_data`](#update_max_data) | |
 | [`apply_peer_limits`](#apply_peer_limits) | binds the peer's authenticated initial transport limits exactly once |
-| [`update_max_stream_data`](#update_max_stream_data), [`receive_max_stream_data`](#receive_max_stream_data), [`update_max_streams`](#update_max_streams), [`write`](#write), [`finish`](#finish), [`cancel_send`](#cancel_send), [`cancel_receive`](#cancel_receive), [`prepare_control`](#prepare_control), [`prepare`](#prepare), [`cancel_prepared`](#cancel_prepared), [`publish`](#publish), [`on_terminal`](#on_terminal), [`receive_stream_data_blocked`](#receive_stream_data_blocked), [`receive_data_blocked`](#receive_data_blocked), [`receive_streams_blocked`](#receive_streams_blocked), [`receive_stream`](#receive_stream), [`receive_reset`](#receive_reset), [`acknowledge_reset`](#acknowledge_reset), [`receive_stop`](#receive_stop), [`read`](#read), [`credit`](#credit), [`snapshot`](#snapshot-1), [`release`](#release), [`begin_close`](#begin_close), [`finish_close`](#finish_close), [`apply_peer_limits_scoped`](#apply_peer_limits_scoped), [`update_max_data_scoped`](#update_max_data_scoped), [`receive_max_stream_data_scoped`](#receive_max_stream_data_scoped), [`update_max_streams_scoped`](#update_max_streams_scoped), [`prepare_control_scoped`](#prepare_control_scoped), [`prepare_scoped`](#prepare_scoped) | |
+| [`update_max_stream_data`](#update_max_stream_data), [`receive_max_stream_data`](#receive_max_stream_data), [`update_max_streams`](#update_max_streams), [`write`](#write), [`finish`](#finish), [`cancel_send`](#cancel_send), [`cancel_receive`](#cancel_receive), [`prepare_control`](#prepare_control), [`prepare`](#prepare) | |
+| [`cancel_prepared`](#cancel_prepared) | puts back a frame that is not sent after all, as if it had been lost |
+| [`publish`](#publish) | commits a frame to a packet that is sent, so that only on_terminal ends it |
+| [`on_terminal`](#on_terminal), [`receive_stream_data_blocked`](#receive_stream_data_blocked), [`receive_data_blocked`](#receive_data_blocked), [`receive_streams_blocked`](#receive_streams_blocked), [`receive_stream`](#receive_stream), [`receive_reset`](#receive_reset), [`acknowledge_reset`](#acknowledge_reset), [`receive_stop`](#receive_stop), [`read`](#read), [`credit`](#credit), [`snapshot`](#snapshot-1), [`release`](#release), [`begin_close`](#begin_close), [`finish_close`](#finish_close), [`apply_peer_limits_scoped`](#apply_peer_limits_scoped), [`update_max_data_scoped`](#update_max_data_scoped), [`receive_max_stream_data_scoped`](#receive_max_stream_data_scoped), [`update_max_streams_scoped`](#update_max_streams_scoped), [`prepare_control_scoped`](#prepare_control_scoped), [`prepare_scoped`](#prepare_scoped) | |
 | [`peek_control_scoped`](#peek_control_scoped) | what prepare_control_scoped would answer, with no token and nothing changed |
 | [`peek_scoped`](#peek_scoped) | what prepare_scoped would answer on `value`, with no token and nothing changed |
 | [`attempt_ready`](#attempt_ready) | whether a prepare can record its attempt without taking a chunk |
@@ -155,7 +158,6 @@ pub rec Stream {
     stop_inflight:           u8;
     stop_received:           bool;
     max_stream_data_pending: bool;
-    has_prepared:            bool;
     # news not yet handed to the owner, and the causes of the last short write
     ready_bits:         u8;
     blocked:            u8;
@@ -211,10 +213,12 @@ pub rec Attempt {
     offset:            u64;
     length:            usize;
     maximum:           u64;
-    chunk:             quic.storage.source.Ref;
-    kind:              u8;
-    state:             u8;
-    fin:               bool;
+    # the chunk the bytes start in, and the one they run on into
+    chunk:      quic.storage.source.Ref;
+    next_chunk: quic.storage.source.Ref;
+    kind:       u8;
+    state:      u8;
+    fin:        bool;
 }
 ```
 
@@ -265,7 +269,6 @@ pub rec Manager {
     max_streams_uni_pending:  bool;
     peer_bidi_advertised:     u64;
     peer_uni_advertised:      u64;
-    control_prepared:         bool;
     # bumped whenever send work may have appeared outside a core call, so an
     # idle core notices without scanning
     send_revision: u64;
@@ -377,12 +380,14 @@ pub rec ReceiveResult {
 
 ```mach
 pub rec Prepared {
-    ok:                bool;
-    status:            u8;
-    error:             u8;
-    token:             AttemptToken;
-    handle:            Handle;
+    ok:     bool;
+    status: u8;
+    error:  u8;
+    token:  AttemptToken;
+    handle: Handle;
+    # the bytes in the chunk the frame starts in, then those in the next one
     data:              quic.packet.packet.Span;
+    tail:              quic.packet.packet.Span;
     offset:            u64;
     final_size:        u64;
     application_error: u64;
@@ -607,11 +612,15 @@ pub fun prepare(manager: *Manager, value: Handle, maximum_bytes: usize, probe: b
 pub fun cancel_prepared(manager: *Manager, prepared: Prepared) OperationResult
 ```
 
+puts back a frame that is not sent after all, as if it had been lost
+
 ### publish
 
 ```mach
 pub fun publish(manager: *Manager, prepared: Prepared) OperationResult
 ```
+
+commits a frame to a packet that is sent, so that only on_terminal ends it
 
 ### on_terminal
 

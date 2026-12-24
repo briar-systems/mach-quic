@@ -19,6 +19,7 @@ Uses types from [`quic.packet.packet`](../packet/packet.md).
 | :--- | :--- |
 | [`default_limits`](#default_limits), [`is_stream`](#is_stream), [`ack_eliciting`](#ack_eliciting) | |
 | [`decode`](#decode) | decodes one frame and commits output, ack storage, and cursor together |
+| [`data_length`](#data_length) | the bytes a frame carries, over both of its spans |
 | [`encoded_size`](#encoded_size) | |
 | [`encode`](#encode) | encodes one complete frame as a builder transaction |
 
@@ -103,6 +104,7 @@ pub rec Frame {
     retire_prior_to:       u64;
     frame_type:            u64;
     data:                  quic.packet.packet.Span;
+    tail:                  quic.packet.packet.Span;
     fin:                   bool;
     bidirectional:         bool;
     largest_acknowledged:  u64;
@@ -120,6 +122,10 @@ pub rec Frame {
 ```
 
 fields are interpreted by kind, keeping dispatch allocation-free
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `tail` | `quic.packet.packet.Span` | what follows `data` when a frame to encode takes its bytes from two places. decode always gives one span and leaves it empty |
 
 ### Limits
 
@@ -181,6 +187,14 @@ pub fun decode(d: *std.encoding.binary.Decoder, final: bool, limits: Limits, sto
 ```
 
 decodes one frame and commits output, ack storage, and cursor together
+
+### data_length
+
+```mach
+pub fun data_length(frame: *Frame) usize
+```
+
+the bytes a frame carries, over both of its spans
 
 ### encoded_size
 

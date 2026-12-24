@@ -23,6 +23,7 @@ Uses types from [`quic.storage.chunks`](chunks.md), [`quic.storage.ranges`](rang
 | :--- | :--- |
 | [`per_block`](#per_block) | records one block holds |
 | [`chunks_for`](#chunks_for) | the chunks that hold `count` records under consecutive keys, the list of blocks included |
+| [`shares_block`](#shares_block) | whether records under two keys go in one block |
 | [`has_room`](#has_room) | whether a record can be put under `key` without taking a chunk |
 | [`make_room`](#make_room) | takes the block `key` falls in when it is not held |
 | [`drop_room`](#drop_room) | gives back the block of `key` when no record is in it |
@@ -69,6 +70,14 @@ pub fun chunks_for[T](count: usize) usize
 
 the chunks that hold `count` records under consecutive keys, the list of
 blocks included
+
+### shares_block
+
+```mach
+pub fun shares_block[T](a: u64, b: u64) bool
+```
+
+whether records under two keys go in one block
 
 ### has_room
 

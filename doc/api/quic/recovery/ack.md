@@ -19,9 +19,13 @@ Uses types from [`quic.frame.frame`](../frame/frame.md).
 | :--- | :--- |
 | [`init`](#init) | |
 | [`classify`](#classify) | what on_packet would decide for this number, without recording it |
-| [`on_packet`](#on_packet), [`ack_due`](#ack_due), [`build`](#build) | |
+| [`on_packet`](#on_packet), [`ack_due`](#ack_due) | |
+| [`ack_waiting`](#ack_waiting) | whether something the peer waits to have acknowledged has not been yet, due or not |
+| [`build`](#build) | |
 | [`frame_size`](#frame_size) | the bytes the frame build would write with the same arguments, or 0 where build refuses |
-| [`on_ack_sent`](#on_ack_sent), [`on_ack_packet_acked`](#on_ack_packet_acked), [`discard_space`](#discard_space) | |
+| [`on_ack_sent`](#on_ack_sent) | |
+| [`on_ack_packet_acked`](#on_ack_packet_acked) | forgets what an acknowledged ack reported, as the peer has it |
+| [`discard_space`](#discard_space) | |
 | [`detach_space`](#detach_space) | drops a discarded space's range storage so its holder can release it |
 
 ---
@@ -155,6 +159,15 @@ pub fun on_packet(tracker: *Tracker, pn_space: u8, number: u64, received_at_ns: 
 pub fun ack_due(tracker: *Tracker, pn_space: u8, now_ns: u64) bool
 ```
 
+### ack_waiting
+
+```mach
+pub fun ack_waiting(tracker: *Tracker, pn_space: u8) bool
+```
+
+whether something the peer waits to have acknowledged has not been yet, due
+or not
+
 ### build
 
 ```mach
@@ -182,6 +195,8 @@ pub fun on_ack_sent(tracker: *Tracker, pn_space: u8, generation: u64) bool
 ```mach
 pub fun on_ack_packet_acked(tracker: *Tracker, pn_space: u8, largest_acknowledged: u64) bool
 ```
+
+forgets what an acknowledged ack reported, as the peer has it
 
 ### discard_space
 
