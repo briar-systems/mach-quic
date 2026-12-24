@@ -20,6 +20,7 @@ use path_api: quic.path.path;
 use ack_api:  quic.recovery.ack;
 use quic.recovery.recovery;
 use chunks_api: quic.storage.chunks;
+use quic.storage.flight;
 use quic.storage.ranges;
 use supply:        quic.storage.source;
 use datagram_api:  quic.stream.datagram;
@@ -51,15 +52,22 @@ pub val CRYPTO_PER_LEVEL:             usize = 4096;
 pub val H3_CRITICAL_STREAMS_PER_PEER: usize = 3;
 pub val H3_REQUEST_STREAMS:           usize = 8;
 pub val STREAM_CAPACITY:              usize = 16;
-pub val STREAM_STRIDE:                usize = 4096;
-pub val STREAM_WINDOW:                usize = STREAM_CAPACITY * STREAM_STRIDE;
-pub val STREAM_ATTEMPT_CAPACITY:      usize = STREAM_CAPACITY * 2;
 pub val DATAGRAM_CAPACITY:            usize = 4;
 pub val DATAGRAM_STRIDE:              usize = 1200;
 pub val CONNECTION_ID_CAPACITY:       usize = binding_api.ROUTING_ID_CAPACITY;
-pub val OWNER_CAPACITY:               usize = 16;
 pub val TOKEN_CAPACITY:               usize = 512;
 pub val PARAMETER_CAPACITY:           usize = 512;
+
+# bytes every stream may hold written and unacknowledged however much the
+# others hold
+pub val STREAM_SEND_FLOOR: usize = 4096;
+# the most a stream may buffer either way, and all of them together
+pub val MAX_STREAM_DATA: usize = chunks_api.WINDOW;
+pub val MAX_DATA:        usize = STREAM_CAPACITY * MAX_STREAM_DATA;
+# what default_config allows. all of it is held only while data is
+pub val RECEIVE_STREAM_DATA: usize = 256 * 1024;
+pub val RECEIVE_DATA:        usize = 512 * 1024;
+pub val SEND_DATA:           usize = 1024 * 1024;
 
 pub def Stage: u8;
 pub val STAGE_OK:             Stage = 0;
@@ -147,10 +155,14 @@ pub rec Config {
     drain_timeout:               duration.Duration;
     peer_bidirectional_streams:  u64;
     peer_unidirectional_streams: u64;
-    receive_max_data:            u64;
-    receive_stream_data:         u64;
-    active_connection_id_limit:  u64;
-    max_datagram_frame_size:     usize;
+    # the credit the peer gets, on all streams together and on each
+    receive_max_data:    u64;
+    receive_stream_data: u64;
+    # the most stream data kept written and unacknowledged. below it, what is
+    # kept follows the congestion window
+    send_max_data:              u64;
+    active_connection_id_limit: u64;
+    max_datagram_frame_size:    usize;
     # when the handshake must have finished, on the monotonic clock
     tls_deadline:                opt[time.Instant];
     entropy_context_size:        usize;
@@ -193,8 +205,9 @@ pub fun default_config(source: u64, local: ip.Endpoint,
     value.tls_deadline                = opt[time.Instant].none{};
     value.peer_bidirectional_streams  = H3_REQUEST_STREAMS::u64;
     value.peer_unidirectional_streams = H3_CRITICAL_STREAMS_PER_PEER::u64;
-    value.receive_max_data            = STREAM_WINDOW::u64;
-    value.receive_stream_data         = STREAM_STRIDE::u64;
+    value.receive_max_data            = RECEIVE_DATA::u64;
+    value.receive_stream_data         = RECEIVE_STREAM_DATA::u64;
+    value.send_max_data               = SEND_DATA::u64;
     value.active_connection_id_limit  = 2;
     value.max_datagram_frame_size     = 0;
     value.entropy_context_size        = 1;
@@ -365,9 +378,10 @@ fun config_valid(config: *Config, role: transport_api.Role) bool {
         config.peer_bidirectional_streams + config.peer_unidirectional_streams +
         H3_CRITICAL_STREAMS_PER_PEER::u64 > STREAM_CAPACITY::u64 ||
         config.receive_stream_data == 0 ||
-        config.receive_stream_data > STREAM_STRIDE::u64 ||
+        config.receive_stream_data > MAX_STREAM_DATA::u64 ||
         config.receive_max_data == 0 ||
-        config.receive_max_data > STREAM_WINDOW::u64 ||
+        config.receive_max_data > MAX_DATA::u64 ||
+        config.send_max_data == 0 || config.send_max_data > MAX_DATA::u64 ||
         config.max_datagram_frame_size > DATAGRAM_STRIDE) { ret false; }
     # rfc 9000 18.2: a client must not send a stateless reset token
     if (role == transport_api.CLIENT && config.stateless_reset_token_present) {
@@ -456,11 +470,6 @@ fun public_core_storage(c: *Connection) core_api.Storage {
         close_reason:             ?storage.close_reason[0], close_reason_capacity: 256,
         frame_ack_ranges:         ?work.frame_ack_ranges[0],
         frame_ack_capacity:       scratch_api.ACK_RANGES,
-        recovery_events:          ?work.recovery_events[0],
-        recovery_event_capacity:  scratch_api.EVENTS,
-        recovery_initial:         recovery.HistoryStorage{capacity: HISTORY_CAPACITY},
-        recovery_handshake:       recovery.HistoryStorage{capacity: HISTORY_CAPACITY},
-        recovery_application:     recovery.HistoryStorage{capacity: HISTORY_CAPACITY},
         ack_initial:              ack_api.SpaceStorage{
             ranges:   (?block[INITIAL_ACKS_AT])::*ack_api.Range,
             capacity: HANDSHAKE_ACK_RANGES
@@ -471,7 +480,6 @@ fun public_core_storage(c: *Connection) core_api.Storage {
         },
         ack_application: ack_api.SpaceStorage{ranges: ?storage.ack_application[0],
             capacity: 32},
-        owners:                        nil, owner_capacity: OWNER_CAPACITY,
         peer_extensions:               (?block[PEER_EXTENSIONS_AT])::*transport_parameters.Parameter,
         peer_extension_capacity:       EXTENSION_CAPACITY,
         peer_extension_bytes:          ?block[PEER_EXTENSION_BYTES_AT],
@@ -503,13 +511,12 @@ fun public_path_storage(storage: *Storage) path_api.Storage {
         sends:      ?storage.path_sends[0], send_capacity: 8};
 }
 
-fun public_stream_storage(c: *Connection) stream_api.Storage {
+fun public_stream_storage(c: *Connection, config: *Config) stream_api.Storage {
     ret stream_api.Storage{streams: nil,
         stream_capacity:   STREAM_CAPACITY,
-        attempts:          nil,
-        attempt_capacity:  STREAM_ATTEMPT_CAPACITY,
         chunks:            ?c.provider, account: ?c.account,
-        send_buffer_limit: STREAM_STRIDE};
+        send_buffer_limit: STREAM_SEND_FLOOR,
+        send_window_limit: config.send_max_data::usize};
 }
 
 fun public_datagram_storage(c: *Connection) datagram_api.Storage {
@@ -595,21 +602,15 @@ fun storage_ranges_valid(c: *Connection, config: *Config, storage: *Storage,
     ret true;
 }
 
-# a stream direction never holds more than its window in chunks, one partly
-# filled chunk at each end, and a spill each for its chunk list and its ranges
-val SPILLS_PER_STREAM: usize = 2;
-
-# chunks held against the send direction besides stream and crypto bytes: the
-# handshake block, the owner table, one packet history per space, the queued
-# NEW_TOKEN, the stream records, the stream attempts and one secret chunk per
-# handshake level's key contexts
-val CORE_BLOCKS: usize = 1 + 1 + 3 + TOKEN_CHUNKS +
-    (STREAM_CAPACITY + stream_api.RECORDS_PER_BLOCK - 1) / stream_api.RECORDS_PER_BLOCK + 1 +
+# chunks held against the send direction besides stream and crypto bytes and
+# the tables of what is in flight: the handshake block, the queued NEW_TOKEN,
+# the stream records and one secret chunk per handshake level's key contexts
+val CORE_BLOCKS: usize = 1 + TOKEN_CHUNKS +
+    (STREAM_CAPACITY + stream_api.RECORDS_PER_BLOCK - 1) / stream_api.RECORDS_PER_BLOCK +
     core_api.LEVEL_CONTEXT_SLOTS;
 
-# packets a space tracks, within one chunk and no more than the recovery
-# events a call can report
-val HISTORY_CAPACITY: usize = 32;
+# the packets a full chunk of stream data takes, as no frame spans two chunks
+val PACKETS_PER_CHUNK: usize = 4;
 
 # a NEW_TOKEN waiting on either side holds one chunk in its direction
 val TOKEN_CHUNKS: usize = 1;
@@ -627,9 +628,32 @@ fun datagram_budget(config: *Config) usize {
     ret DATAGRAM_CAPACITY;
 }
 
-fun chunk_budget(window: u64) usize {
-    ret STREAM_CAPACITY * (chunks_for(window) + 1 + SPILLS_PER_STREAM) +
-        CRYPTO_CHUNKS * chunks_for(CRYPTO_PER_LEVEL::u64);
+val CRYPTO_BUDGET: usize = CRYPTO_CHUNKS * ((CRYPTO_PER_LEVEL + supply.BYTES - 1) / supply.BYTES);
+
+# room to record every packet a full send window takes: its owner, its place in
+# the history and the frame it carries. it is apart from the room for data, so
+# neither can take what the other needs. the handshake's two histories never
+# pass one chunk each
+fun table_budget(config: *Config) usize {
+    val packets: usize = chunks_for(config.send_max_data) * PACKETS_PER_CHUNK;
+    ret flight.chunks_for[core_api.Owner](packets) +
+        flight.chunks_for[recovery.SentPacket](packets) +
+        flight.chunks_for[stream_api.Attempt](packets) + 2;
+}
+
+# besides the data, each stream may hold its floor, one partly filled chunk,
+# and a spill each for its chunk list and its acknowledged and lost ranges
+fun send_budget(config: *Config) usize {
+    ret chunks_for(config.send_max_data) +
+        STREAM_CAPACITY * (chunks_for(STREAM_SEND_FLOOR::u64) + 1 + 3) +
+        table_budget(config) + CORE_BLOCKS + CRYPTO_BUDGET + datagram_budget(config);
+}
+
+# besides the data, each stream may hold one partly filled chunk, and a spill
+# each for its chunk list and its ranges
+fun receive_budget(config: *Config) usize {
+    ret chunks_for(config.receive_max_data) + STREAM_CAPACITY * (1 + 2) +
+        CRYPTO_BUDGET + TOKEN_CHUNKS + datagram_budget(config);
 }
 
 # the default for Config.tls_budget, room for a handshake's records and
@@ -664,9 +688,7 @@ fun acquire_backing(c: *Connection, config: *Config, storage: *Storage,
     c.provider        = chunks;
     c.secret_provider = secret_chunks;
     if (!supply.open_connection(?c.provider, ?c.account, config.account_handle,
-        chunk_budget(STREAM_STRIDE::u64) + CORE_BLOCKS + datagram_budget(config),
-        chunk_budget(config.receive_stream_data) + TOKEN_CHUNKS +
-        datagram_budget(config), config.tls_budget,
+        send_budget(config), receive_budget(config), config.tls_budget,
         config.chunk_reserve, config.extra_budgets, config.extra_lanes)) {
         var no_provider:        supply.Provider;
         var no_secret_provider: supply.SecretProvider;
@@ -696,7 +718,7 @@ fun acquire_backing(c: *Connection, config: *Config, storage: *Storage,
 
 fun release_backing(c: *Connection) bool {
     if (!backing_lease_valid(c)) { ret false; }
-    # a core that never finished still holds its owner and history chunks
+    # a core that never finished still holds its chunks
     if (c.account.open) {
         core_api.release_secret_chunks(?c.storage.core, ?c.secrets);
         core_api.release_chunks(?c.storage.core);
@@ -919,7 +941,7 @@ fun build_managers(c: *Connection, config: *Config,
     val peer_id: packet.ConnectionId = connection_id(config.peer_destination,
         config.peer_destination_length);
     if (!stream_api.initialize(?c.storage.streams, stream_configuration(config, role),
-        public_stream_storage(c))) {
+        public_stream_storage(c, config))) {
         ret STAGE_STREAMS;
     }
     if (!cid_api.initialize(?c.storage.cids, cid_api.Config{source: config.source,
@@ -1335,10 +1357,10 @@ test assembly__production_profile_encodes_bounded_h3_limits {
         parameters.initial_max_streams_bidi != H3_REQUEST_STREAMS::u64 ||
         parameters.initial_max_streams_uni !=
         H3_CRITICAL_STREAMS_PER_PEER::u64 ||
-        parameters.initial_max_data != STREAM_WINDOW::u64 ||
-        parameters.initial_max_stream_data_bidi_local != STREAM_STRIDE::u64 ||
-        parameters.initial_max_stream_data_bidi_remote != STREAM_STRIDE::u64 ||
-        parameters.initial_max_stream_data_uni != STREAM_STRIDE::u64) { ret 1; }
+        parameters.initial_max_data != RECEIVE_DATA::u64 ||
+        parameters.initial_max_stream_data_bidi_local != RECEIVE_STREAM_DATA::u64 ||
+        parameters.initial_max_stream_data_bidi_remote != RECEIVE_STREAM_DATA::u64 ||
+        parameters.initial_max_stream_data_uni != RECEIVE_STREAM_DATA::u64) { ret 1; }
     config.peer_bidirectional_streams  = 10;
     config.peer_unidirectional_streams = 3;
     if (!encode_parameters(?config, transport_api.CLIENT,
@@ -1349,13 +1371,17 @@ test assembly__production_profile_encodes_bounded_h3_limits {
     config.peer_bidirectional_streams  = H3_REQUEST_STREAMS::u64;
     config.peer_unidirectional_streams =
         H3_CRITICAL_STREAMS_PER_PEER::u64;
-    config.receive_max_data = STREAM_WINDOW::u64 + 1;
+    config.receive_max_data = MAX_DATA::u64 + 1;
     if (encode_parameters(?config, transport_api.CLIENT,
         ?encoded[0], 512).ok) { ret 4; }
-    config.receive_max_data    = STREAM_WINDOW::u64;
-    config.receive_stream_data = STREAM_STRIDE::u64 + 1;
+    config.receive_max_data    = MAX_DATA::u64;
+    config.receive_stream_data = MAX_STREAM_DATA::u64 + 1;
     if (encode_parameters(?config, transport_api.CLIENT,
         ?encoded[0], 512).ok) { ret 5; }
+    config.receive_stream_data = MAX_STREAM_DATA::u64;
+    config.send_max_data       = MAX_DATA::u64 + 1;
+    if (encode_parameters(?config, transport_api.CLIENT,
+        ?encoded[0], 512).ok) { ret 6; }
     ret 0;
 }
 

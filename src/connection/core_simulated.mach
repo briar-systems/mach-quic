@@ -11,6 +11,7 @@ use quic.packet.packet;
 use quic.path.path;
 use quic.recovery.ack;
 use quic.recovery.recovery;
+use quic.storage.chunks;
 use quic.storage.limited;
 use quic.storage.ranges;
 use supply: quic.storage.source;
@@ -82,12 +83,11 @@ rec Fixture {
     path_sends:      [8]path.SendReservation;
     paths:           path.Manager;
 
-    streams_values:  [2]stream.Stream;
-    chunk_pool:      supply.TestPool;
-    chunk_account:   supply.Account;
-    stream_attempts: [8]stream.Attempt;
-    streams:         stream.Manager;
-    datagrams:       datagram.Queue;
+    streams_values: [2]stream.Stream;
+    chunk_pool:     supply.TestPool;
+    chunk_account:  supply.Account;
+    streams:        stream.Manager;
+    datagrams:      datagram.Queue;
 
     receive_header:        [1200]u8;
     receive_decoded:       [1200]u8;
@@ -96,14 +96,9 @@ rec Fixture {
     secret_receive:        [1200]^u8;
     secret_send:           [1200]^u8;
     frame_ranges:          [8]frame.AckRange;
-    recovery_events:       [24]recovery.Event;
-    recovery_initial:      [8]recovery.SentPacket;
-    recovery_handshake:    [8]recovery.SentPacket;
-    recovery_application:  [8]recovery.SentPacket;
     ack_initial:           [8]ack.Range;
     ack_handshake:         [8]ack.Range;
     ack_application:       [8]ack.Range;
-    owners:                [8]core.Owner;
     peer_extensions:       [4]transport_parameters.Parameter;
     peer_extension_bytes:  [64]u8;
     local_extensions:      [4]transport_parameters.Parameter;
@@ -306,9 +301,6 @@ val FAULT_PROVIDER_START:     u8 = 7;
 val FAULT_RECEIVE_KEYS:       u8 = 8;
 #[testing]
 val FAULT_SEND_KEYS:          u8 = 9;
-# not a fault: owners and histories come from the fixture's pool on demand
-#[testing]
-val MODE_ON_DEMAND: u8 = 10;
 
 #[testing]
 fun initialize_with_fault(fixture: *Fixture, role: u8, validated: bool,
@@ -378,9 +370,8 @@ fun initialize_with_fault(fixture: *Fixture, role: u8, validated: bool,
     stream_config.receive_peer_bidirectional_limit  = 64;
     stream_config.receive_unidirectional_limit      = 64;
     if (!stream.initialize(?fixture.streams, stream_config, stream.Storage{
-        streams:  ?fixture.streams_values[0], stream_capacity: 2,
-        attempts: ?fixture.stream_attempts[0], attempt_capacity: 8,
-        chunks:   ?fixture.chunk_pool.provider, account: ?fixture.chunk_account, send_buffer_limit: 64
+        streams: ?fixture.streams_values[0], stream_capacity: 2,
+        chunks:  ?fixture.chunk_pool.provider, account: ?fixture.chunk_account, send_buffer_limit: 64
     })) { ret false; }
     if (!datagram.initialize(?fixture.datagrams, datagram.Config{source: 901,
         peer_max_frame_size: 0, local_max_frame_size: 0,
@@ -436,25 +427,14 @@ fun initialize_with_fault(fixture: *Fixture, role: u8, validated: bool,
         server_name:                no_view(), retry_source: no_connection_id(),
         retry_source_present:       false, enable_early_data: false};
     var storage: core.Storage = core.Storage{
-        receive_header:   ?fixture.receive_header[0], receive_header_capacity: 1200,
-        receive_decoded:  ?fixture.receive_decoded[0], receive_decoded_capacity: 1200,
-        send_plaintext:   ?fixture.send_plaintext[0], send_plaintext_capacity: 1200,
-        close_reason:     ?fixture.close_reason[0], close_reason_capacity: 64,
-        frame_ack_ranges: ?fixture.frame_ranges[0], frame_ack_capacity: 8,
-        recovery_events:  ?fixture.recovery_events[0], recovery_event_capacity: 24,
-        recovery_initial: recovery.HistoryStorage{
-            packets: ?fixture.recovery_initial[0], capacity: 8
-        },
-        recovery_handshake: recovery.HistoryStorage{
-            packets: ?fixture.recovery_handshake[0], capacity: 8
-        },
-        recovery_application: recovery.HistoryStorage{
-            packets: ?fixture.recovery_application[0], capacity: 8
-        },
+        receive_header:                ?fixture.receive_header[0], receive_header_capacity: 1200,
+        receive_decoded:               ?fixture.receive_decoded[0], receive_decoded_capacity: 1200,
+        send_plaintext:                ?fixture.send_plaintext[0], send_plaintext_capacity: 1200,
+        close_reason:                  ?fixture.close_reason[0], close_reason_capacity: 64,
+        frame_ack_ranges:              ?fixture.frame_ranges[0], frame_ack_capacity: 8,
         ack_initial:                   ack.SpaceStorage{ranges: ?fixture.ack_initial[0], capacity: 8},
         ack_handshake:                 ack.SpaceStorage{ranges: ?fixture.ack_handshake[0], capacity: 8},
         ack_application:               ack.SpaceStorage{ranges: ?fixture.ack_application[0], capacity: 8},
-        owners:                        ?fixture.owners[0], owner_capacity: 8,
         peer_extensions:               ?fixture.peer_extensions[0], peer_extension_capacity: 4,
         peer_extension_bytes:          ?fixture.peer_extension_bytes[0],
         peer_extension_byte_capacity:  64,
@@ -475,12 +455,6 @@ fun initialize_with_fault(fixture: *Fixture, role: u8, validated: bool,
         send_plaintext_capacity:    1200,
         context_chunks:             ?fixture.chunk_pool.secret
     };
-    if (fault == MODE_ON_DEMAND) {
-        storage.owners                       = nil;
-        storage.recovery_initial.packets     = nil;
-        storage.recovery_handshake.packets   = nil;
-        storage.recovery_application.packets = nil;
-    }
     if (fault == FAULT_STORAGE_CAPACITY) { storage.close_reason_capacity = 0; }
     if (fault == FAULT_STORAGE_OVERLAP) {
         storage.close_reason = ?fixture.receive_header[0];
@@ -489,10 +463,10 @@ fun initialize_with_fault(fixture: *Fixture, role: u8, validated: bool,
         config.alpn = core.View{data: ?fixture.send_plaintext[0], length: 2};
     }
     if (fault == FAULT_COMPONENT_OVERLAP) {
-        fixture.streams.storage.attempts = (?fixture.receive_header[0])::*stream.Attempt;
+        fixture.streams.storage.streams = (?fixture.receive_header[0])::*stream.Stream;
     }
     if (fault == FAULT_COMPONENT_BORROWED) {
-        config.alpn = core.View{data: (?fixture.stream_attempts[0])::*u8, length: 2};
+        config.alpn = core.View{data: (?fixture.streams_values[0])::*u8, length: 2};
     }
     if (fault == FAULT_PROVIDER_SECRETS) {
         fixture.adapter.protocol.secret_context = ?fixture.secret_receive[0];
@@ -744,10 +718,7 @@ test core__abortive_close_drains_ownership_before_secret_teardown {
     }
     val closed: transport.CoreResult = core.begin_close(?fixture.engine,
         ?fixture.secrets, true, 0, nil, 0, 4);
-    if (closed.state != transport.CLOSED) {
-        if (fixture.owners[0].state == core.OWNER_FREE) { ret 41; }
-        ret 42;
-    }
+    if (closed.state != transport.CLOSED)                      { ret 41; }
     if (!core.close_ready(?fixture.engine))                    { ret 4; }
     if (!core.finish_close(?fixture.engine, ?fixture.secrets)) { ret 5; }
     if (!fixture.provider.destroyed || !fixture.secrets.destroyed ||
@@ -810,12 +781,12 @@ test core__initialization_rejects_cross_component_ownership_overlap {
         fixture.cids.core_lease != 0 || fixture.paths.core_lease != 0 ||
         fixture.streams.core_lease != 0 || fixture.datagrams.core_lease != 0 ||
         fixture.path_values[0].transport_valid) { ret 1; }
-    # the stream attempts were pointed at the receive header, so the refusal
+    # the stream records were pointed at the receive header, so the refusal
     # has to name that pair and not merely report a failure
     if (fixture.init_result.reason != core.INIT_COMPONENT_RANGES ||
         fixture.init_result.reason_kind != ownership.OVERLAP_PAIR ||
         fixture.init_result.reason_first != 2 ||
-        fixture.init_result.reason_second != 36) { ret 2; }
+        fixture.init_result.reason_second != 28) { ret 2; }
     ret 0;
 }
 
@@ -841,14 +812,14 @@ test core__a_refused_initialization_names_the_check_that_rejected {
         lent.init_result.reason_kind != ownership.OVERLAP_PAIR ||
         lent.init_result.reason_first != 0 ||
         lent.init_result.reason_second != 4) { ret 3; }
-    # the same borrowed range aimed at a component record, stream attempts
+    # the same borrowed range aimed at a component record, the stream records
     var component_lent: Fixture;
     if (initialize_with_fault(?component_lent, transport.CLIENT, true, 1,
         FAULT_COMPONENT_BORROWED) ||
         component_lent.init_result.reason != core.INIT_COMPONENT_BORROWED ||
         component_lent.init_result.reason_kind != ownership.OVERLAP_PAIR ||
         component_lent.init_result.reason_first != 0 ||
-        component_lent.init_result.reason_second != 36) { ret 4; }
+        component_lent.init_result.reason_second != 28) { ret 4; }
     var secrets: Fixture;
     if (initialize_with_fault(?secrets, transport.CLIENT, true, 1,
         FAULT_PROVIDER_SECRETS) ||
@@ -1037,11 +1008,17 @@ test core__a_refusal_reports_every_field_it_did_not_set {
     ret 0;
 }
 
+# whether neither the owner table nor the Initial history holds a chunk
+#[testing]
+fun none_in_flight(engine: *core.Core) bool {
+    ret chunks.count(?engine.owners.blocks) == 0 &&
+        chunks.count(?engine.recovery_state.spaces[0].packets.blocks) == 0;
+}
+
 test core__owner_and_history_chunks_are_held_only_while_packets_are_in_flight {
     var fixture: Fixture;
-    if (!initialize_with_fault(?fixture, transport.CLIENT, true, 1, MODE_ON_DEMAND) ||
-        fixture.engine.owners != nil || fixture.engine.owner_capacity != 0 ||
-        fixture.engine.recovery_state.spaces[0].packets != nil) { ret 1; }
+    if (!initialize(?fixture, transport.CLIENT, true, 1) ||
+        !none_in_flight(?fixture.engine)) { ret 1; }
     # the handshake's first poll takes a chunk of its own, before any is spent
     if (core.poll_handshake(?fixture.engine, ?fixture.secrets, 2).status !=
         transport.STATUS_OK) { ret 2; }
@@ -1070,14 +1047,13 @@ test core__owner_and_history_chunks_are_held_only_while_packets_are_in_flight {
     # generate that would send it waits
     if (core.pending_output(?fixture.engine, ?fixture.secrets, 5) ||
         core.generate(?fixture.engine, ?fixture.secrets, ?output[0], 1200,
-        5).status != transport.STATUS_BLOCKED || fixture.engine.owners != nil) { ret 7; }
+        5).status != transport.STATUS_BLOCKED || !none_in_flight(?fixture.engine)) { ret 7; }
     core.storage_ready(?fixture.engine);
     # the wake makes it pending again, though one chunk is not enough for the
     # table and the history together: only the pool's answer tells
     if (!core.pending_output(?fixture.engine, ?fixture.secrets, 5) ||
         core.generate(?fixture.engine, ?fixture.secrets, ?output[0], 1200,
-        5).status != transport.STATUS_BLOCKED || fixture.engine.owners != nil ||
-        fixture.engine.history_blocks[0].data != nil ||
+        5).status != transport.STATUS_BLOCKED || !none_in_flight(?fixture.engine) ||
         core.pending_output(?fixture.engine, ?fixture.secrets, 5)) { ret 5; }
     count = count - 1;
     supply.give(?from, held[count]);
@@ -1086,10 +1062,9 @@ test core__owner_and_history_chunks_are_held_only_while_packets_are_in_flight {
     val sent: transport.CoreDatagram = core.generate(?fixture.engine,
         ?fixture.secrets, ?output[0], 1200, 6);
     if (sent.status != transport.STATUS_OK ||
-        fixture.engine.owners == nil || fixture.engine.owners_active != 1 ||
-        fixture.engine.recovery_state.spaces[0].len != 1 ||
-        fixture.engine.history_blocks[0].data == nil ||
-        fixture.engine.history_blocks[2].data != nil) { ret 6; }
+        fixture.engine.owners.live != 1 ||
+        fixture.engine.recovery_state.spaces[0].packets.live != 1 ||
+        fixture.engine.recovery_state.spaces[2].packets.live != 0) { ret 6; }
     for (count > 0) {
         count = count - 1;
         supply.give(?from, held[count]);
@@ -1097,8 +1072,7 @@ test core__owner_and_history_chunks_are_held_only_while_packets_are_in_flight {
     if (supply.held(?fixture.chunk_account, supply.SEND) != baseline + 2) { ret 9; }
     # an abortive close settles the flight, so both chunks go back
     if (core.begin_close(?fixture.engine, ?fixture.secrets, true, 0, nil, 0,
-        8).state != transport.CLOSED || fixture.engine.owners != nil ||
-        fixture.engine.history_blocks[0].data != nil ||
+        8).state != transport.CLOSED || !none_in_flight(?fixture.engine) ||
         supply.held(?fixture.chunk_account, supply.SEND) > baseline) { ret 10; }
     ret 0;
 }
@@ -1162,33 +1136,6 @@ test core__asking_whether_output_is_pending_changes_nothing_generate_sends {
     if (again.status != transport.STATUS_OK || !same_datagram(again,
         core.generate(?plain.engine, ?plain.secrets, ?plain_out[0], 1200, due + 3),
         ?asked_out[0], ?plain_out[0])) { ret 8; }
-    ret 0;
-}
-
-# the owned ranges are kept, not rebuilt per call, so a chunk taken after init
-# has to reach them where it is taken
-test core__a_buffer_aliasing_an_owner_table_or_history_taken_after_init_is_refused {
-    var fixture: Fixture;
-    if (!initialize_with_fault(?fixture, transport.CLIENT, true, 1, MODE_ON_DEMAND)) { ret 1; }
-    var output: [1200]u8;
-    val first:  transport.CoreDatagram = core.generate(?fixture.engine,
-        ?fixture.secrets, ?output[0], 1200, 2);
-    if (first.status != transport.STATUS_OK || fixture.engine.owners == nil ||
-        fixture.engine.history_blocks[0].data == nil) { ret 2; }
-    var input: transport.CoreInput = transport.CoreInput{
-        local: fixture.engine.config.local, peer: fixture.engine.config.peer,
-        data:  fixture.engine.owners::*u8, length: 1, received_at_ns: 3, ecn: 0
-    };
-    if (core.receive(?fixture.engine, ?fixture.secrets,
-        ?input).status != transport.STATUS_ERROR) { ret 3; }
-    input.data = fixture.engine.history_blocks[0].data;
-    if (core.receive(?fixture.engine, ?fixture.secrets,
-        ?input).status != transport.STATUS_ERROR) { ret 4; }
-    # the same datagram from a buffer of its own is not refused
-    var own: [1]u8;
-    input.data = ?own[0];
-    if (core.receive(?fixture.engine, ?fixture.secrets,
-        ?input).status == transport.STATUS_ERROR) { ret 5; }
     ret 0;
 }
 
