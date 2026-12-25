@@ -51,9 +51,10 @@ pub val MAX_UDP_PAYLOAD: usize = scratch_api.PAYLOAD;
 pub val CRYPTO_PER_LEVEL:             usize = 4096;
 pub val H3_CRITICAL_STREAMS_PER_PEER: usize = 3;
 pub val H3_REQUEST_STREAMS:           usize = 8;
-# the streams default_config lets a connection hold open at once, and the most
-# Config.stream_capacity may be
-pub val STREAM_CAPACITY:        usize = 16;
+# the streams default_config lets a connection hold open at once, which is what
+# it offers its peer and as many of its own, and the most Config.stream_capacity
+# may be
+pub val STREAM_CAPACITY:        usize = (H3_REQUEST_STREAMS + H3_CRITICAL_STREAMS_PER_PEER) * 2;
 pub val MAX_STREAM_CAPACITY:    usize = stream_api.MAX_STREAMS;
 pub val DATAGRAM_CAPACITY:      usize = 4;
 pub val DATAGRAM_STRIDE:        usize = 1200;
@@ -159,7 +160,8 @@ pub rec Config {
     drain_timeout: duration.Duration;
     # streams either side may have open at once, up to MAX_STREAM_CAPACITY. a
     # record is held for each one open and none for the rest, but the budgets
-    # of the account grow with it, see send_budget and receive_budget
+    # of the account grow with it, see send_budget and receive_budget. this side
+    # opens streams in what the two offers below leave, and is blocked past it
     stream_capacity: usize;
     # streams the peer may have open at once. with H3_CRITICAL_STREAMS_PER_PEER
     # of this side's own they must fit the capacity
@@ -1424,11 +1426,12 @@ test assembly__production_profile_encodes_bounded_h3_limits {
         parameters.initial_max_stream_data_bidi_local != RECEIVE_STREAM_DATA::u64 ||
         parameters.initial_max_stream_data_bidi_remote != RECEIVE_STREAM_DATA::u64 ||
         parameters.initial_max_stream_data_uni != RECEIVE_STREAM_DATA::u64) { ret 1; }
-    config.peer_bidirectional_streams  = 10;
-    config.peer_unidirectional_streams = 3;
+    config.peer_bidirectional_streams =
+        (STREAM_CAPACITY - H3_CRITICAL_STREAMS_PER_PEER * 2)::u64;
+    config.peer_unidirectional_streams = H3_CRITICAL_STREAMS_PER_PEER::u64;
     if (!encode_parameters(?config, transport_api.CLIENT,
         ?encoded[0], 512).ok) { ret 2; }
-    config.peer_bidirectional_streams = 11;
+    config.peer_bidirectional_streams = config.peer_bidirectional_streams + 1;
     if (encode_parameters(?config, transport_api.CLIENT,
         ?encoded[0], 512).ok) { ret 3; }
     config.peer_bidirectional_streams  = H3_REQUEST_STREAMS::u64;
@@ -1452,8 +1455,8 @@ test assembly__the_stream_capacity_bounds_what_a_peer_is_offered_and_the_budgets
     var config: Config = default_config(994, ip.endpoint(192, 0, 2, 1, 4433),
         ip.endpoint(192, 0, 2, 2, 4433));
     # the budgets of a connection as default_config makes it
-    if (!streams_fit(?config) || send_budget(?config) != 434 * supply.BYTES ||
-        receive_budget(?config) != 201 * supply.BYTES) { ret 1; }
+    if (!streams_fit(?config) || send_budget(?config) != 465 * supply.BYTES ||
+        receive_budget(?config) != 225 * supply.BYTES) { ret 1; }
     config.stream_capacity            = 106;
     config.peer_bidirectional_streams = 100;
     if (!streams_fit(?config)) { ret 2; }

@@ -55,7 +55,7 @@ Uses types from [`quic.connection.cid`](cid.md), [`quic.connection.core`](core.m
 | `CRYPTO_PER_LEVEL` | `usize` | `4096` | crypto bytes a level may carry, each level holding at most one chunk |
 | `H3_CRITICAL_STREAMS_PER_PEER` | `usize` | `3` |  |
 | `H3_REQUEST_STREAMS` | `usize` | `8` |  |
-| `STREAM_CAPACITY` | `usize` | `16` | the streams default_config lets a connection hold open at once, and the most Config.stream_capacity may be |
+| `STREAM_CAPACITY` | `usize` | `(H3_REQUEST_STREAMS + H3_CRITICAL_STREAMS_PER_PEER) * 2` | the streams default_config lets a connection hold open at once, which is what it offers its peer and as many of its own, and the most Config.stream_capacity may be |
 | `MAX_STREAM_CAPACITY` | `usize` | `stream_api.MAX_STREAMS` |  |
 | `DATAGRAM_CAPACITY` | `usize` | `4` |  |
 | `DATAGRAM_STRIDE` | `usize` | `1200` |  |
@@ -190,7 +190,8 @@ pub rec Config {
     drain_timeout: std.chrono.duration.Duration;
     # streams either side may have open at once, up to MAX_STREAM_CAPACITY. a
     # record is held for each one open and none for the rest, but the budgets
-    # of the account grow with it, see send_budget and receive_budget
+    # of the account grow with it, see send_budget and receive_budget. this side
+    # opens streams in what the two offers below leave, and is blocked past it
     stream_capacity: usize;
     # streams the peer may have open at once. with H3_CRITICAL_STREAMS_PER_PEER
     # of this side's own they must fit the capacity

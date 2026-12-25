@@ -553,14 +553,14 @@ fun connection_config(role: transport.Role) assembly.Config {
     value.alpn_length                 = 2;
     value.max_udp_payload             = 1200;
     value.max_idle_timeout            = 30 * duration.SECOND;
-    value.peer_bidirectional_streams  = (assembly.STREAM_CAPACITY -
-        assembly.H3_CRITICAL_STREAMS_PER_PEER * 2)::u64;
+    # an http/3 server opens no requests, so the dialer has their room for its own
+    var requests: usize = 10;
+    if (request_streams != 0) { requests = request_streams; }
+    value.stream_capacity = requests + assembly.H3_CRITICAL_STREAMS_PER_PEER * 2;
+    if (role != transport.CLIENT) { value.peer_bidirectional_streams = requests::u64; }
+    or                            { value.peer_bidirectional_streams = 0; }
     value.peer_unidirectional_streams =
         assembly.H3_CRITICAL_STREAMS_PER_PEER::u64;
-    if (request_streams != 0) {
-        value.stream_capacity            = request_streams + assembly.H3_CRITICAL_STREAMS_PER_PEER * 2;
-        value.peer_bidirectional_streams = request_streams::u64;
-    }
     if (!wide) {
         value.receive_max_data    = 65536;
         value.receive_stream_data = 4096;

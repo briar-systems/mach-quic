@@ -669,7 +669,7 @@ A refusal reports the stage that rejected, and a refusal from the core carries
 the core's own `InitReason` and the offending ownership range indices.
 
 `Config.stream_capacity` is how many streams either side may have open at once,
-sixteen by default (`STREAM_CAPACITY`) and at most 1,024
+twenty-two by default (`STREAM_CAPACITY`) and at most 1,024
 (`MAX_STREAM_CAPACITY`). The streams the peer is offered and three critical
 streams of this side's own must fit in it. The default profile's named HTTP/3
 contract is three local critical unidirectional streams, three peer critical
@@ -677,6 +677,12 @@ unidirectional streams, and eight concurrent request streams. A server that
 offers 100 requests sets `peer_bidirectional_streams` to 100 and
 `stream_capacity` to 106. A stream past the offer ends the connection with
 `STREAM_LIMIT_ERROR`, and a peer stream that is released is offered again.
+
+The streams the peer may still open keep their places. This side opens its own
+in what is left, and past that `open_stream` is blocked with `storage_blocked`
+until one of its own ends. The default holds what one side offers and as many
+streams of its own. An HTTP/3 client can offer no bidirectional streams, since
+a server opens none, and has their places for its requests.
 
 A connection holds records for the streams it has open, six to a 4,096-byte
 chunk, and one more chunk to find them by once more than 24 are open. Finding a
@@ -687,7 +693,7 @@ a frame each.
 `assembly.send_budget` and `assembly.receive_budget` give the most bytes a
 connection made with a `Config` can hold on quic's two lanes. With
 `Config.tls_budget` and the host's `extra_budgets` that is all the memory it can
-take from its source. By default they are 1,777,664 and 823,296 bytes. With a
+take from its source. By default they are 1,904,640 and 921,600 bytes. With a
 `stream_capacity` of 106 they are 3,686,400 and 2,297,856, and with 1,024 they
 are 13,676,544 and 9,998,336, as every stream may keep 4 KiB written and has a
 partly filled chunk at its ends. What is not in use is not held.
@@ -872,7 +878,7 @@ owner takes news through `ready_stream` and `accept_stream`.
 delayed ACK, the pacer and the idle-cache deadline make the answer depend on time.
 It answers for a buffer of at least the connection's maximum UDP payload. It
 costs one frame choice of `generate`'s, a walk bounded by the connection's
-stream and path capacity (16 streams and 2 paths in `connection.assembly`). The
+stream and path capacity (22 streams and 2 paths in `connection.assembly`). The
 core's answer comes from the same decisions `generate` takes: `generate` chooses
 its frame with a pure `select_frame` and checks the packet with a pure
 `plan_packet` (size, padding, header, history room, congestion, pacing and the
