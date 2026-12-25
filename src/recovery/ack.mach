@@ -136,6 +136,15 @@ fun raise_floor_through(space: *Space, number: u64) {
     }
 }
 
+# whether a packet between `earlier` and `number`, which has arrived, has not.
+# those below the floor are settled, and no longer looked for
+fun missing_between(space: *Space, earlier: u64, number: u64) bool {
+    var i: usize = 0;
+    for (i < space.count && space.ranges[i].start > number) { i = i + 1; }
+    ret i == space.count || (space.ranges[i].start > earlier + 1 &&
+        space.ranges[i].start > space.floor);
+}
+
 fun insert_number(space: *Space, number: u64) u8 {
     if (space.floor_exhausted || number < space.floor) { ret RECEIVE_DROPPED; }
     var position: usize = 0;
@@ -263,7 +272,9 @@ pub fun on_packet(tracker: *Tracker, pn_space: u8, number: u64, received_at_ns: 
         if (space.has_largest_ack_eliciting) {
             if (number < space.largest_ack_eliciting) { space.ack_immediate = true; }
             if (number > space.largest_ack_eliciting &&
-                number - space.largest_ack_eliciting > 1) { space.ack_immediate = true; }
+                missing_between(space, space.largest_ack_eliciting, number)) {
+                space.ack_immediate = true;
+            }
         }
         if (!space.has_largest_ack_eliciting || number > space.largest_ack_eliciting) {
             space.largest_ack_eliciting     = number;
@@ -467,6 +478,37 @@ test ack__reordering_gaps_and_duplication_produce_bounded_ranges {
     if (tracker.spaces[2].count != 2)                                                                                   { ret 1; }
     if (on_packet(?tracker, packet.SPACE_APPLICATION, 1, 3, true, ECN_NOT_ECT).status != RECEIVE_NEW)                   { ret 1; }
     if (tracker.spaces[2].count != 1 || tracker.spaces[2].ranges[0].start != 0 || tracker.spaces[2].ranges[0].end != 2) { ret 1; }
+    ret 0;
+}
+
+test ack__only_a_missing_packet_makes_the_next_one_urgent {
+    var initial:     [4]Range;
+    var handshake:   [4]Range;
+    var application: [4]Range;
+    var tracker:     Tracker = init(
+        SpaceStorage{ranges: ?initial[0], capacity: 4},
+        SpaceStorage{ranges: ?handshake[0], capacity: 4},
+        SpaceStorage{ranges: ?application[0], capacity: 4}, 25, 3);
+    val space: u8 = packet.SPACE_APPLICATION;
+    # two that ask for no acknowledgement come before the next that does
+    if (on_packet(?tracker, space, 1, 1, true, ECN_NOT_ECT).ack_now ||
+        !on_ack_sent(?tracker, space, tracker.spaces[2].receive_generation) ||
+        on_packet(?tracker, space, 2, 2, false, ECN_NOT_ECT).ack_now ||
+        on_packet(?tracker, space, 3, 3, false, ECN_NOT_ECT).ack_now ||
+        on_packet(?tracker, space, 4, 4, true, ECN_NOT_ECT).ack_now ||
+        ack_due(?tracker, space, 28) || !ack_due(?tracker, space, 29) ||
+        !on_ack_sent(?tracker, space, tracker.spaces[2].receive_generation)) { ret 1; }
+    # they may be forgotten by then, once the peer has the acknowledgement
+    if (on_packet(?tracker, space, 5, 30, false, ECN_NOT_ECT).ack_now ||
+        !on_ack_packet_acked(?tracker, space, 5) || tracker.spaces[2].count != 0 ||
+        on_packet(?tracker, space, 6, 31, true, ECN_NOT_ECT).ack_now ||
+        !on_ack_sent(?tracker, space, tracker.spaces[2].receive_generation)) { ret 2; }
+    # one of them is missing, whichever it is
+    if (on_packet(?tracker, space, 8, 38, false, ECN_NOT_ECT).ack_now ||
+        !on_packet(?tracker, space, 9, 39, true, ECN_NOT_ECT).ack_now ||
+        !on_ack_sent(?tracker, space, tracker.spaces[2].receive_generation) ||
+        on_packet(?tracker, space, 10, 40, false, ECN_NOT_ECT).ack_now ||
+        !on_packet(?tracker, space, 12, 42, true, ECN_NOT_ECT).ack_now) { ret 3; }
     ret 0;
 }
 

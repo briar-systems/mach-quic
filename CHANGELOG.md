@@ -5,6 +5,7 @@
 ### Changed
 
 - `STREAM_CAPACITY`, the streams `default_config` lets a connection hold open at once, is 22 and was 16 (#333). It holds what the config offers the peer and as many streams of this side's own. The default budgets are 1,904,640 and 921,600 bytes, from 1,777,664 and 823,296. Only streams that are open take memory.
+- A packet that follows the peer's bare acknowledgement is no longer acknowledged at once (#351). Only a packet that is missing between two that ask for one makes it urgent, so an acknowledgement joins the answer more often in place of taking a packet of its own.
 
 ### Fixed
 
