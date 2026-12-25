@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## [0.34.0] - 2026-12-24
+
+### Changed
+
+- **Breaking:** `mach-tls` moves to `^0.21.0`, whose types this package's API carries. A client with a session store now names the PSK mode it takes in every hello, so a server that keeps to RFC 8446 4.2.9 sends it tickets.
+- `mach-crypto` moves to `^0.31.2` and std to `^11.6.0`.
+
 ## [0.33.0] - 2026-12-24
 
 ### Changed
