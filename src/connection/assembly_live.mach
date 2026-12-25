@@ -2143,6 +2143,93 @@ test assembly__a_peer_key_update_moves_our_send_keys_before_we_acknowledge_it {
     ret 0;
 }
 
+# builds one datagram and holds it, so that two may cross
+#[testing]
+fun hold_datagram(source: *assembly.Connection, scope: *cancel.Scope, output: *u8,
+    now_ns: u64) usize {
+    val generated: transport.Generated = checked_generate(source, scope, output, 1500,
+        instants.instant(now_ns));
+    if (generated.status != transport.STATUS_OK) { ret 0; }
+    ret generated.count;
+}
+
+test assembly__an_update_may_go_out_before_the_peers_is_acknowledged {
+    var clock:       u64   = 1000;
+    var moved:       usize = 0;
+    val established: i32   = establish_direct(1500, 1500, 8, ?clock, ?moved);
+    if (established != 0) { ret established; }
+    val opened: transport.OpenResult = transport.open_stream[binding.Binding](
+        ?dialer.driver, transport.BIDIRECTIONAL);
+    if (opened.status != transport.STATUS_OK || send_byte(?dialer, ?listener,
+        ?dialer_scope, listener_endpoint(), dialer_endpoint(), opened.stream,
+        ?clock) != transport.STATUS_OK) { ret 20; }
+    val accepted: transport.OpenResult = transport.accept_stream[binding.Binding](
+        ?listener.driver);
+    if (accepted.status != transport.STATUS_OK) { ret 21; }
+    val quiet: i32 = settle(?clock, ?moved);
+    if (quiet != 0) { ret quiet; }
+    # one more, acknowledged, so the dialer's next packet follows one that asked
+    # for an acknowledgement and its own may be held back
+    if (send_byte(?dialer, ?listener, ?dialer_scope, listener_endpoint(),
+        dialer_endpoint(), opened.stream, ?clock) != transport.STATUS_OK ||
+        hop(?listener, ?dialer, ?listener_scope, dialer_endpoint(), listener_endpoint(),
+        clock) != transport.STATUS_OK) { ret 31; }
+
+    # each side updates, and the packets that say so cross
+    val dialer_send:   *protection.SendKeys = ?dialer.secrets.application_send;
+    val listener_send: *protection.SendKeys = ?listener.secrets.application_send;
+    var byte:          [1]u8                = [1]u8{0x5a};
+    if (protection.initiate_update(dialer_send) != protection.OK ||
+        protection.initiate_update(listener_send) != protection.OK ||
+        transport.write_stream[binding.Binding](?dialer.driver, opened.stream,
+        ?byte[0], 1).count != 1 ||
+        transport.write_stream[binding.Binding](?listener.driver, accepted.stream,
+        ?byte[0], 1).count != 1) { ret 22; }
+    clock = clock + 1000;
+    var from_dialer:     [1500]u8;
+    var from_listener:   [1500]u8;
+    val dialer_length:   usize = hold_datagram(?dialer, ?dialer_scope, ?from_dialer[0], clock);
+    val listener_length: usize = hold_datagram(?listener, ?listener_scope,
+        ?from_listener[0], clock);
+    if (dialer_length == 0 || listener_length == 0 || !deliver(?dialer, dialer_endpoint(),
+        listener_endpoint(), ?from_listener[0], listener_length, clock)) { ret 23; }
+
+    # the listener has the dialer's acknowledgement while it still owes its own
+    clock = clock + 24 * 1000000;
+    if (!deliver(?listener, listener_endpoint(), dialer_endpoint(), ?from_dialer[0],
+        dialer_length, clock)) { ret 24; }
+    clock = clock + 1000000;
+    if (!fire_due(?dialer, clock) || hop(?dialer, ?listener, ?dialer_scope,
+        listener_endpoint(), dialer_endpoint(), clock) != transport.STATUS_OK ||
+        !listener_send.acknowledged_current ||
+        listener.secrets.application_receive.update_response_confirmed) { ret 25; }
+
+    # so it updates again, in a packet its data fills
+    if (protection.initiate_update(listener_send) != protection.OK ||
+        transport.write_stream[binding.Binding](?listener.driver, accepted.stream,
+        ?bulk_bytes[0], 2048).count != 2048 || hop(?listener, ?dialer, ?listener_scope,
+        dialer_endpoint(), listener_endpoint(), clock) != transport.STATUS_OK ||
+        listener.secrets.application_receive.update_response_confirmed ||
+        dialer_send.generation != 3) { ret 26; }
+
+    # and the dialer's reply is no update of the dialer's own
+    if (send_byte(?dialer, ?listener, ?dialer_scope, listener_endpoint(),
+        dialer_endpoint(), opened.stream, ?clock) != transport.STATUS_OK) { ret 27; }
+    if (listener.secrets.application_receive.generation != 3 ||
+        listener_send.generation != 3) { ret 28; }
+    if (settle(?clock, ?moved) != 0) { ret 29; }
+    var received: [4100]u8;
+    var fin:      bool = false;
+    if (transport.snapshot[binding.Binding](?dialer.driver).state != transport.ACTIVE ||
+        transport.snapshot[binding.Binding](?listener.driver).state != transport.ACTIVE ||
+        dialer.secrets.application_receive.generation != 3 || dialer_send.generation != 3 ||
+        drain_stream(?listener.driver, accepted.stream, ?received[0], 4100, ?fin) != 4 ||
+        drain_stream(?dialer.driver, opened.stream, ?received[0], 4100, ?fin) != 2049) {
+        ret 30;
+    }
+    ret 0;
+}
+
 test assembly__an_established_connection_outlives_the_handshake_deadline {
     var clock: u64   = 1000;
     var moved: usize = 0;
