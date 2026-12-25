@@ -357,11 +357,6 @@ pub fun apply_server_acceptance(config: *Config,
     ret true;
 }
 
-fun path_address(value: ip.Endpoint) path_api.Address {
-    ret path_api.ipv4(value.addr.v4.octets[0], value.addr.v4.octets[1],
-        value.addr.v4.octets[2], value.addr.v4.octets[3], value.port);
-}
-
 fun parameter_role(role: transport_api.Role) u8 {
     if (role == transport_api.CLIENT) { ret transport_parameters.ROLE_CLIENT; }
     ret transport_parameters.ROLE_SERVER;
@@ -1026,8 +1021,7 @@ fun build_managers(c: *Connection, config: *Config,
     path_config.maximum_mtu = MAX_UDP_PAYLOAD::u16;
     if (!path_api.initialize(?c.storage.paths, path_config,
         public_path_storage(c.storage),
-        path_api.Endpoint{local: path_address(config.local),
-        peer: path_address(config.peer)})) {
+        core_api.path_endpoint(config.local, config.peer))) {
         ret STAGE_PATHS;
     }
     val datagram_config: datagram_api.Config = datagram_api.Config{

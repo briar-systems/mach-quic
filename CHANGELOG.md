@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A connection over IPv6 works. Its first path was made from the endpoints' IPv4 bytes whatever their family, so its datagrams were addressed to an IPv4 address and the peer's arrived on a path that nobody knew.
+
 ## [0.34.0] - 2026-12-24
 
 ### Changed
