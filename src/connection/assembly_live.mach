@@ -452,9 +452,22 @@ fun refusal() i32 {
         clamped(fault_status, 3) * 2 + clamped(fault_error, 1))::i32;
 }
 
+# the endpoints are in 2001:db8::/32, and in 192.0.2.0/24 otherwise
+#[testing]
+var over_ipv6: bool;
+
 #[testing]
 fun endpoint(host: u8, port: u16) ip.Endpoint {
     var value: ip.Endpoint;
+    if (over_ipv6) {
+        var address: ip.IPv6;
+        address.octets[0]  = 0x20;
+        address.octets[1]  = 0x01;
+        address.octets[2]  = 0x0d;
+        address.octets[3]  = 0xb8;
+        address.octets[15] = host;
+        ret ip.endpoint_v6(address, port, 0);
+    }
     value.addr.v4.octets[0] = 192;
     value.addr.v4.octets[1] = 0;
     value.addr.v4.octets[2] = 2;
@@ -651,6 +664,11 @@ fun checked_generate(value: *assembly.Connection, scope: *cancel.Scope, buffer: 
     ret generated;
 }
 
+#[testing]
+fun same_endpoint(a: ip.Endpoint, b: ip.Endpoint) bool {
+    ret a.port == b.port && a.scope == b.scope && ip.addr_equal(a.addr, b.addr);
+}
+
 # one generated datagram, delivered to the peer,
 # exactly as an owner's scheduling loop would move it
 #[testing]
@@ -671,7 +689,8 @@ fun carry(source: *assembly.Connection, sink: *assembly.Connection,
             fault_error  = generated.error::u64;
             ret 1;
         }
-        if (generated.count == 0) {
+        if (generated.count == 0 || !same_endpoint(generated.local, sink_peer) ||
+            !same_endpoint(generated.peer, sink_local)) {
             fault_step = 2;
             ret 2;
         }
@@ -1787,6 +1806,11 @@ test assembly__streams_flow_when_only_the_client_declares_above_1200 {
 
 test assembly__streams_flow_when_only_the_server_declares_above_1200 {
     ret stream_flow(1200, 1500, 8);
+}
+
+test assembly__streams_flow_over_ipv6 {
+    over_ipv6 = true;
+    ret stream_flow(1500, 1500, 8);
 }
 
 # rfc 9000 5.1: the server addresses such a client by its path alone
