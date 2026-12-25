@@ -39,7 +39,8 @@ Uses types from [`quic.connection.ownership`](../connection/ownership.md), [`qui
 | [`pending_news`](#pending_news) | whether next_ready or accept has anything to hand the owner, O(1): a stream with news it has not taken, or a peer stream it has not accepted |
 | [`storage_released`](#storage_released) | the pool gave chunks back, so every stream a refused chunk stopped may write |
 | [`set_send_window`](#set_send_window) | lets all streams together hold up to `bytes` written and unacknowledged, within the storage's limit |
-| [`open`](#open), [`accept`](#accept), [`update_max_data`](#update_max_data) | |
+| [`open`](#open) | opens a stream of this side |
+| [`accept`](#accept), [`update_max_data`](#update_max_data) | |
 | [`apply_peer_limits`](#apply_peer_limits) | binds the peer's authenticated initial transport limits exactly once |
 | [`update_max_stream_data`](#update_max_stream_data), [`receive_max_stream_data`](#receive_max_stream_data), [`update_max_streams`](#update_max_streams), [`write`](#write), [`finish`](#finish), [`cancel_send`](#cancel_send), [`cancel_receive`](#cancel_receive), [`prepare_control`](#prepare_control), [`prepare`](#prepare) | |
 | [`cancel_prepared`](#cancel_prepared) | puts back a frame that is not sent after all, as if it had been lost |
@@ -549,6 +550,9 @@ queued instead of waiting for each acknowledgement
 ```mach
 pub fun open(manager: *Manager, direction: u8) CreateResult
 ```
+
+opens a stream of this side. it is blocked, with `storage_blocked`, where the
+capacity left is all promised to the peer, until a stream of this side ends
 
 ### accept
 

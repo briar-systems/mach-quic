@@ -838,6 +838,15 @@ fun storage_room(manager: *Manager, stream: *Stream) usize {
     ret (limit - held)::usize;
 }
 
+# the streams the peer may still open within the limits it was given. each has a
+# place among the capacity, which a stream of its own that ends passes to the next
+fun promised_streams(manager: *Manager) u64 {
+    ret manager.config.peer_bidirectional_limit - manager.peer_bidirectional_opened
+        + manager.config.peer_unidirectional_limit - manager.peer_unidirectional_opened;
+}
+
+# opens a stream of this side. it is blocked, with `storage_blocked`, where the
+# capacity left is all promised to the peer, until a stream of this side ends
 pub fun open(manager: *Manager, direction: u8) CreateResult {
     if (!manager_record_valid(manager) || !manager.valid || manager.closing) { ret create_error(ERROR_STATE); }
     if (direction != DIRECTION_BIDIRECTIONAL && direction != DIRECTION_UNIDIRECTIONAL) {
@@ -856,7 +865,8 @@ pub fun open(manager: *Manager, direction: u8) CreateResult {
         blocked.stream_limit_blocked = true;
         ret blocked;
     }
-    if (!ensure_records(manager, 1)) {
+    val room: u64 = manager.storage.stream_capacity::u64 - manager.active_streams::u64;
+    if (room <= promised_streams(manager) || !ensure_records(manager, 1)) {
         var blocked: CreateResult = create_error(ERROR_CAPACITY);
         blocked.status          = STATUS_BLOCKED;
         blocked.storage_blocked = true;

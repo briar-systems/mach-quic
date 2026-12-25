@@ -60,6 +60,64 @@ fun config(source: u64, streams: u64, data: u64) stream.Config {
     ret value;
 }
 
+# the streams of each direction the peer may open, which this side leaves room for
+#[testing]
+fun offer(limits: *stream.Config, bidirectional: u64, unidirectional: u64) {
+    limits.peer_bidirectional_limit  = bidirectional;
+    limits.peer_unidirectional_limit = unidirectional;
+}
+
+test stream__opening_leaves_the_room_promised_to_the_peer {
+    var records: [5]stream.Stream;
+    var limits:  stream.Config = config(24, 5, 16);
+    offer(?limits, 2, 1);
+    var manager: stream.Manager = initialize_manager(limits, stream.Storage{
+        streams: ?records[0], stream_capacity: 5,
+        chunks:  test_chunks(), account: test_account(), send_buffer_limit: 8
+    });
+    val first:  stream.CreateResult = stream.open(?manager, stream.DIRECTION_BIDIRECTIONAL);
+    val second: stream.CreateResult = stream.open(?manager, stream.DIRECTION_UNIDIRECTIONAL);
+    if (first.status != stream.STATUS_OK || second.status != stream.STATUS_OK) { ret 1; }
+    # three of the five places are the peer's, within this side's stream limit
+    val third: stream.CreateResult = stream.open(?manager, stream.DIRECTION_BIDIRECTIONAL);
+    if (third.status != stream.STATUS_BLOCKED || !third.storage_blocked ||
+        third.stream_limit_blocked || manager.active_streams != 2) { ret 2; }
+    # the peer opens all it was offered, and a stream of its own frees no place
+    var data: [1]u8 = [1]u8{7};
+    if (!stream.receive_stream(?manager, 5, 0, ?data[0], 1, true).ok ||
+        !stream.receive_stream(?manager, 3, 0, ?data[0], 1, true).ok ||
+        manager.active_streams != 5) { ret 3; }
+    val peer: stream.CreateResult = stream.accept(?manager);
+    var sink: [1]u8;
+    if (peer.handle.id != 5 && peer.handle.id != 1) { ret 4; }
+    val uni: stream.Handle = accept_id(?manager, peer.handle, 3);
+    if (uni.id != 3 || stream.read(?manager, uni, ?sink[0], 1).count != 1 ||
+        stream.release(?manager, uni).status != stream.STATUS_OK ||
+        manager.active_streams != 4 ||
+        stream.open(?manager, stream.DIRECTION_BIDIRECTIONAL).status !=
+        stream.STATUS_BLOCKED) { ret 5; }
+    # one of this side's does
+    if (stream.finish(?manager, second.handle).status != stream.STATUS_OK) { ret 6; }
+    val fin: stream.Prepared = stream.prepare(?manager, second.handle, 1, false);
+    if (!fin.ok || stream.publish(?manager, fin).status != stream.STATUS_OK ||
+        stream.on_terminal(?manager, fin.token, stream.TERMINAL_ACKED).status != stream.STATUS_OK ||
+        stream.release(?manager, second.handle).status != stream.STATUS_OK ||
+        stream.open(?manager, stream.DIRECTION_BIDIRECTIONAL).status != stream.STATUS_OK) { ret 7; }
+    ret 0;
+}
+
+# accepts until the stream of an id comes, from one already accepted
+#[testing]
+fun accept_id(manager: *stream.Manager, accepted: stream.Handle, id: u64) stream.Handle {
+    var next: stream.Handle = accepted;
+    for (next.id != id) {
+        val more: stream.CreateResult = stream.accept(manager);
+        if (more.status != stream.STATUS_OK) { ret next; }
+        next = more.handle;
+    }
+    ret next;
+}
+
 test stream__stream_creation_implicit_peer_streams_and_ordered_delivery {
     var records: [6]stream.Stream;
     val storage: stream.Storage = stream.Storage{
@@ -130,6 +188,7 @@ test stream__exact_send_budgets_and_duplicate_transmissions_retain_ownership {
         chunks:  test_chunks(), account: test_account(), send_buffer_limit: 4
     };
     var limits: stream.Config = config(13, 2, 6);
+    offer(?limits, 0, 0);
     limits.send_local_bidirectional_limit = 4;
     limits.receive_max_data               = 16;
     var manager:     stream.Manager      = initialize_manager(limits, storage);
@@ -178,6 +237,7 @@ test stream__reset_stop_sending_and_cancellation_close_both_directions {
         chunks:  test_chunks(), account: test_account(), send_buffer_limit: 8
     };
     var limits: stream.Config = config(14, 2, 16);
+    offer(?limits, 0, 0);
     limits.receive_local_bidirectional_limit = 8;
     limits.receive_peer_bidirectional_limit  = 8;
     limits.receive_unidirectional_limit      = 8;
@@ -227,6 +287,7 @@ test stream__connection_and_stream_flow_budgets_remain_independent {
         chunks:  test_chunks(), account: test_account(), send_buffer_limit: 8
     };
     var limits: stream.Config = config(16, 4, 5);
+    offer(?limits, 2, 0);
     limits.send_local_bidirectional_limit    = 3;
     limits.send_peer_bidirectional_limit     = 3;
     limits.send_unidirectional_limit         = 3;
@@ -278,6 +339,7 @@ test stream__unidirectional_streams_enforce_ownership_and_ordered_delivery {
         chunks:  test_chunks(), account: test_account(), send_buffer_limit: 8
     };
     var limits: stream.Config = config(17, 2, 16);
+    offer(?limits, 0, 1);
     limits.receive_local_bidirectional_limit = 8;
     limits.receive_peer_bidirectional_limit  = 8;
     limits.receive_unidirectional_limit      = 8;
@@ -314,7 +376,9 @@ test stream__close_preserves_reserved_stream_publication {
         streams: ?records[0], stream_capacity: 1,
         chunks:  test_chunks(), account: test_account(), send_buffer_limit: 4
     };
-    var manager: stream.Manager      = initialize_manager(config(18, 1, 4), storage);
+    var limits: stream.Config = config(18, 1, 4);
+    offer(?limits, 0, 0);
+    var manager: stream.Manager      = initialize_manager(limits, storage);
     val opened:  stream.CreateResult = stream.open(?manager, stream.DIRECTION_BIDIRECTIONAL);
     var data:    [1]u8               = [1]u8{6};
     stream.write(?manager, opened.handle, ?data[0], 1);
@@ -370,6 +434,9 @@ test stream__stream_exhaustion_and_two_phase_teardown_are_bounded {
     var data:    [1]u8          = [1]u8{1};
     if (stream.receive_stream(?manager, 9, 0, ?data[0], 1, false).error != stream.ERROR_CAPACITY ||
         manager.active_streams != 0 || manager.peer_bidirectional_opened != 0) { ret 1; }
+    # an offer past the capacity leaves none for this side
+    if (stream.open(?manager, stream.DIRECTION_BIDIRECTIONAL).error != stream.ERROR_CAPACITY) { ret 1; }
+    offer(?manager.config, 0, 0);
     val opened: stream.CreateResult = stream.open(?manager, stream.DIRECTION_BIDIRECTIONAL);
     stream.write(?manager, opened.handle, ?data[0], 1);
     val prepared: stream.Prepared = stream.prepare(?manager, opened.handle, 1, false);
@@ -529,7 +596,9 @@ test stream__a_closing_manager_releases_a_stream_whose_fin_was_never_acknowledge
         streams: ?records[0], stream_capacity: 1,
         chunks:  test_chunks(), account: test_account(), send_buffer_limit: 4
     };
-    var manager: stream.Manager      = initialize_manager(config(18, 1, 4), storage);
+    var limits: stream.Config = config(18, 1, 4);
+    offer(?limits, 0, 0);
+    var manager: stream.Manager      = initialize_manager(limits, storage);
     val opened:  stream.CreateResult = stream.open(?manager, stream.DIRECTION_BIDIRECTIONAL);
     var data:    [1]u8               = [1]u8{6};
     stream.write(?manager, opened.handle, ?data[0], 1);
@@ -552,6 +621,7 @@ test stream__a_send_reserved_across_a_ring_lap_never_claims_the_next_lap {
         chunks:  test_chunks(), account: test_account(), send_buffer_limit: 16
     };
     var limits: stream.Config = config(21, 2, 64);
+    offer(?limits, 0, 0);
     limits.receive_max_data                  = 32;
     limits.receive_local_bidirectional_limit = 16;
     limits.receive_peer_bidirectional_limit  = 16;
@@ -602,6 +672,7 @@ test stream__a_send_reserved_across_a_ring_lap_never_claims_the_next_lap {
 #[testing]
 fun ready_manager(records: *stream.Stream, limit: usize) stream.Manager {
     var limits: stream.Config = config(31, 4, 8);
+    offer(?limits, 2, 0);
     limits.receive_max_data                  = 32;
     limits.receive_local_bidirectional_limit = 8;
     limits.receive_peer_bidirectional_limit  = 8;
@@ -775,6 +846,7 @@ test stream__a_chunk_is_not_reused_while_an_attempt_reads_from_it {
     if (!retaining_chunks(?chunks, ?account)) { ret 9; }
     var records: [2]stream.Stream;
     var limits:  stream.Config = config(42, 2, 16384);
+    offer(?limits, 0, 0);
     limits.receive_max_data                  = 32;
     limits.receive_local_bidirectional_limit = 16;
     limits.receive_peer_bidirectional_limit  = 16;
@@ -832,6 +904,7 @@ fun demand_manager(chunks: *supply.TestPool, account: *supply.Account, send: usi
     if (!supply.make_test(chunks, 64) ||
         !supply.open(?chunks.provider, account, 7, send, 16, 0)) { ret false; }
     var limits: stream.Config = config(41, 16, 1 << 16);
+    offer(?limits, 0, 0);
     limits.role = stream.ROLE_SERVER;
     ret stream.initialize(manager, limits, stream.Storage{
         streams: nil, stream_capacity: 16, chunks: ?chunks.provider, account: account, send_buffer_limit: 4096
@@ -902,7 +975,9 @@ fun window_manager(chunks: *supply.TestPool, account: *supply.Account, send: usi
     window: u64, manager: *stream.Manager) bool {
     if (!supply.make_test(chunks, 64) ||
         !supply.open(?chunks.provider, account, 7, send, 16, 0)) { ret false; }
-    if (!stream.initialize(manager, config(43, 16, 1 << 20), stream.Storage{
+    var limits: stream.Config = config(43, 16, 1 << 20);
+    offer(?limits, 0, 0);
+    if (!stream.initialize(manager, limits, stream.Storage{
         streams:           nil, stream_capacity: 16, chunks: ?chunks.provider, account: account,
         send_buffer_limit: 4096, send_window_limit: 98304
     })) { ret false; }
@@ -981,6 +1056,7 @@ test stream__a_peer_stream_with_no_record_chunk_is_refused_unchanged {
     var account: supply.Account;
     var manager: stream.Manager;
     if (!demand_manager(?chunks, ?account, 1, ?manager)) { ret 1; }
+    offer(?manager.config, 16, 0);
     # the one send chunk holds one chunk of records, so a frame opening one more
     # stream than that is refused
     val fits:    u64                  = table.per_run[stream.Stream]()::u64;
@@ -1390,6 +1466,7 @@ test stream__streams_that_owe_credit_send_it_in_turn_until_it_is_acknowledged {
     var data:    [4]u8;
     var handles: [3]stream.Handle;
     var i:       usize          = 0;
+    offer(?manager.config, 3, 0);
     if (!stream.receive_stream(?manager, 9, 0, nil, 0, false).ok) { ret 1; }
     for (i < 3) {
         handles[i] = stream.accept(?manager).handle;

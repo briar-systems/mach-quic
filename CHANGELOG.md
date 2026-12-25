@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Changed
+
+- `STREAM_CAPACITY`, the streams `default_config` lets a connection hold open at once, is 22 and was 16 (#333). It holds what the config offers the peer and as many streams of this side's own. The default budgets are 1,904,640 and 921,600 bytes, from 1,777,664 and 823,296. Only streams that are open take memory.
+
+### Fixed
+
+- Opening a stream leaves the room promised to the peer (#333). A side that opened more than its share filled the connection's stream capacity, and a stream the peer was allowed to open then closed the connection with INTERNAL_ERROR. Opening is now blocked instead, with `storage_blocked`. A host that sets `Config.stream_capacity` and opens streams of its own needs a capacity for them beside what it offers.
+
 ## [0.32.3] - 2026-12-24
 
 ### Changed
