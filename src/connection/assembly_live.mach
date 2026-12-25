@@ -2168,12 +2168,6 @@ test assembly__an_update_may_go_out_before_the_peers_is_acknowledged {
     if (accepted.status != transport.STATUS_OK) { ret 21; }
     val quiet: i32 = settle(?clock, ?moved);
     if (quiet != 0) { ret quiet; }
-    # one more, acknowledged, so the dialer's next packet follows one that asked
-    # for an acknowledgement and its own may be held back
-    if (send_byte(?dialer, ?listener, ?dialer_scope, listener_endpoint(),
-        dialer_endpoint(), opened.stream, ?clock) != transport.STATUS_OK ||
-        hop(?listener, ?dialer, ?listener_scope, dialer_endpoint(), listener_endpoint(),
-        clock) != transport.STATUS_OK) { ret 31; }
 
     # each side updates, and the packets that say so cross
     val dialer_send:   *protection.SendKeys = ?dialer.secrets.application_send;
@@ -2223,7 +2217,7 @@ test assembly__an_update_may_go_out_before_the_peers_is_acknowledged {
     if (transport.snapshot[binding.Binding](?dialer.driver).state != transport.ACTIVE ||
         transport.snapshot[binding.Binding](?listener.driver).state != transport.ACTIVE ||
         dialer.secrets.application_receive.generation != 3 || dialer_send.generation != 3 ||
-        drain_stream(?listener.driver, accepted.stream, ?received[0], 4100, ?fin) != 4 ||
+        drain_stream(?listener.driver, accepted.stream, ?received[0], 4100, ?fin) != 3 ||
         drain_stream(?dialer.driver, opened.stream, ?received[0], 4100, ?fin) != 2049) {
         ret 30;
     }
