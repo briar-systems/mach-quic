@@ -28,6 +28,7 @@ Uses types from [`quic.connection.cid`](cid.md), [`quic.connection.handshake`](h
 
 | Functions | |
 | :--- | :--- |
+| [`path_endpoint`](#path_endpoint) | the endpoints of a path as the path manager holds them |
 | [`init_client_result`](#init_client_result), [`init_server_result`](#init_server_result), [`init_client`](#init_client), [`init_server`](#init_server) | |
 | [`abandon_initialization`](#abandon_initialization) | rolls back a successful core init before the assembly becomes observable |
 | [`release_secret_chunks`](#release_secret_chunks) | a dead core's secret chunks, given back whatever they hold |
@@ -447,6 +448,14 @@ pub rec TakenToken {
 ```
 
 ## Functions
+
+### path_endpoint
+
+```mach
+pub fun path_endpoint(local: std.net.ip.Endpoint, peer: std.net.ip.Endpoint) quic.path.path.Endpoint
+```
+
+the endpoints of a path as the path manager holds them
 
 ### init_client_result
 
