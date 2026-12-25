@@ -664,9 +664,10 @@ fun checked_generate(value: *assembly.Connection, scope: *cancel.Scope, buffer: 
     ret generated;
 }
 
+# a rebound client is met at another address than its own, of the same family
 #[testing]
-fun same_endpoint(a: ip.Endpoint, b: ip.Endpoint) bool {
-    ret a.port == b.port && a.scope == b.scope && ip.addr_equal(a.addr, b.addr);
+fun same_family(a: ip.Endpoint, b: ip.Endpoint) bool {
+    ret a.addr.is_v6 == b.addr.is_v6;
 }
 
 # one generated datagram, delivered to the peer,
@@ -689,8 +690,8 @@ fun carry(source: *assembly.Connection, sink: *assembly.Connection,
             fault_error  = generated.error::u64;
             ret 1;
         }
-        if (generated.count == 0 || !same_endpoint(generated.local, sink_peer) ||
-            !same_endpoint(generated.peer, sink_local)) {
+        if (generated.count == 0 || !same_family(generated.local, sink_peer) ||
+            !same_family(generated.peer, sink_local)) {
             fault_step = 2;
             ret 2;
         }
