@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.33.0] - 2026-12-24
+
 ### Changed
 
 - `STREAM_CAPACITY`, the streams `default_config` lets a connection hold open at once, is 22 and was 16 (#333). It holds what the config offers the peer and as many streams of this side's own. The default budgets are 1,904,640 and 921,600 bytes, from 1,777,664 and 823,296. Only streams that are open take memory.
