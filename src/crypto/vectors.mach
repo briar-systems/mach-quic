@@ -498,7 +498,7 @@ test protection__receive_key_phases_retain_old_and_prederive_next {
     }
     var scratch:        [5]u8;
     var opened_payload: [3]^u8;
-    var opened:         protection.OpenResult = protection.open_receive_packet(?receive, 101,
+    var opened:         protection.OpenResult = protection.open_receive_packet(?receive, response_send.generation, 101,
         contracts.Bytes{data: ?first_wire[0], len: 21}, 1,
         contracts.Buffer{data: ?scratch[0], capacity: 5},
         contracts.SecretBuffer{data: ?opened_payload[0], capacity: 3});
@@ -534,7 +534,7 @@ test protection__receive_key_phases_retain_old_and_prederive_next {
         ct.zeroize(?secret[0], 32);
         ret 5;
     }
-    opened = protection.open_receive_packet(?receive, 102,
+    opened = protection.open_receive_packet(?receive, response_send.generation, 102,
         contracts.Bytes{data: ?second_wire[0], len: 21}, 1,
         contracts.Buffer{data: ?scratch[0], capacity: 5},
         contracts.SecretBuffer{data: ?opened_payload[0], capacity: 3});
@@ -547,7 +547,7 @@ test protection__receive_key_phases_retain_old_and_prederive_next {
         ct.zeroize(?secret[0], 32);
         ret 13;
     }
-    opened = protection.open_receive_packet(?receive, 102,
+    opened = protection.open_receive_packet(?receive, response_send.generation, 102,
         contracts.Bytes{data: ?second_wire[0], len: 21}, 1,
         contracts.Buffer{data: ?scratch[0], capacity: 5},
         contracts.SecretBuffer{data: ?opened_payload[0], capacity: 3});
@@ -563,7 +563,7 @@ test protection__receive_key_phases_retain_old_and_prederive_next {
         ct.zeroize(?secret[0], 32);
         ret 6;
     }
-    opened = protection.open_receive_packet(?receive, 101,
+    opened = protection.open_receive_packet(?receive, response_send.generation, 101,
         contracts.Bytes{data: ?first_wire[0], len: 21}, 1,
         contracts.Buffer{data: ?scratch[0], capacity: 5},
         contracts.SecretBuffer{data: ?opened_payload[0], capacity: 3});
@@ -595,7 +595,7 @@ test protection__receive_key_phases_retain_old_and_prederive_next {
         ret 10;
     }
     opened_payload[0] = 0xaa;
-    opened            = protection.open_receive_packet(?receive, 103,
+    opened            = protection.open_receive_packet(?receive, response_send.generation, 103,
         contracts.Bytes{data: ?third_wire[0], len: 21}, 1,
         contracts.Buffer{data: ?scratch[0], capacity: 5},
         contracts.SecretBuffer{data: ?opened_payload[0], capacity: 3});
@@ -610,7 +610,7 @@ test protection__receive_key_phases_retain_old_and_prederive_next {
         ct.zeroize(?secret[0], 32);
         ret 11;
     }
-    opened = protection.open_receive_packet(?receive, 103,
+    opened = protection.open_receive_packet(?receive, response_send.generation, 103,
         contracts.Bytes{data: ?third_wire[0], len: 21}, 1,
         contracts.Buffer{data: ?scratch[0], capacity: 5},
         contracts.SecretBuffer{data: ?opened_payload[0], capacity: 3});
@@ -708,7 +708,7 @@ $if ($mach.build.mode == $mach.mode.debug) {
         var scratch: [5]u8;
         var opened:  [3]^u8;
         val result:  protection.OpenResult = protection.open_receive_packet(receive,
-            number, contracts.Bytes{data: wire, len: 21}, 1,
+            receive.generation, number, contracts.Bytes{data: wire, len: 21}, 1,
             contracts.Buffer{data: ?scratch[0], capacity: 5},
             contracts.SecretBuffer{data: ?opened[0], capacity: 3});
         var error: protection.Error = result.error;

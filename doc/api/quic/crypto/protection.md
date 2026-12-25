@@ -27,7 +27,9 @@ Source: [`src/crypto/protection.mach`](../../../../src/crypto/protection.mach)
 | [`destroy`](#destroy) | wipes the key material and the contexts it was expanded into |
 | [`bind`](#bind) | binds a set to the contexts it protects packets with, expanding its keys into them when it holds any |
 | [`unbind`](#unbind) | wipes a set's contexts and forgets them, before their storage goes away |
-| [`derive_tls`](#derive_tls), [`derive_initial`](#derive_initial), [`destroy_initial`](#destroy_initial), [`make_nonce`](#make_nonce), [`seal`](#seal), [`open`](#open), [`header_mask`](#header_mask), [`protect_header`](#protect_header), [`seal_packet`](#seal_packet), [`open_packet`](#open_packet), [`destroy_send`](#destroy_send), [`init_send`](#init_send), [`confirm_handshake_send`](#confirm_handshake_send), [`note_sent`](#note_sent), [`note_acknowledged`](#note_acknowledged), [`initiate_update`](#initiate_update), [`respond_to_update`](#respond_to_update), [`destroy_receive`](#destroy_receive), [`init_receive`](#init_receive), [`confirm_handshake_receive`](#confirm_handshake_receive), [`seal_send_packet`](#seal_send_packet), [`open_receive_packet`](#open_receive_packet), [`discard_previous`](#discard_previous), [`confirm_update_response`](#confirm_update_response), [`retry_tag`](#retry_tag), [`verify_retry`](#verify_retry) | |
+| [`derive_tls`](#derive_tls), [`derive_initial`](#derive_initial), [`destroy_initial`](#destroy_initial), [`make_nonce`](#make_nonce), [`seal`](#seal), [`open`](#open), [`header_mask`](#header_mask), [`protect_header`](#protect_header), [`seal_packet`](#seal_packet), [`open_packet`](#open_packet), [`destroy_send`](#destroy_send), [`init_send`](#init_send), [`confirm_handshake_send`](#confirm_handshake_send), [`note_sent`](#note_sent), [`note_acknowledged`](#note_acknowledged), [`initiate_update`](#initiate_update), [`respond_to_update`](#respond_to_update), [`destroy_receive`](#destroy_receive), [`init_receive`](#init_receive), [`confirm_handshake_receive`](#confirm_handshake_receive), [`seal_send_packet`](#seal_send_packet) | |
+| [`open_receive_packet`](#open_receive_packet) | opens a 1-RTT packet with the keys of its phase, and moves on to the next ones when it is the first to use them |
+| [`discard_previous`](#discard_previous), [`confirm_update_response`](#confirm_update_response), [`retry_tag`](#retry_tag), [`verify_retry`](#verify_retry) | |
 
 ---
 
@@ -406,10 +408,25 @@ pub fun seal_send_packet(value: *SendKeys, packet_number: u64,
 ### open_receive_packet
 
 ```mach
-pub fun open_receive_packet(value: *ReceiveKeys, expected_packet_number: u64,
+pub fun open_receive_packet(value: *ReceiveKeys, send_generation: u64,
+    expected_packet_number: u64,
     input: crypto.contracts.Bytes, packet_number_offset: usize,
     header_scratch: crypto.contracts.Buffer, plaintext: crypto.contracts.SecretBuffer) OpenResult
 ```
+
+opens a 1-RTT packet with the keys of its phase, and moves on to the next ones
+when it is the first to use them
+
+| Parameter | |
+| :--- | :--- |
+| `value` | the receive keys |
+| `send_generation` | the generation this side sends with, which tells the peer's reply to an update from an update of its own |
+| `expected_packet_number` | the one after the largest received |
+| `input` | the packet, from its first byte |
+| `packet_number_offset` | where its packet number starts |
+| `header_scratch` | takes the header with its protection removed |
+| `plaintext` | takes the payload |
+| **returns** | the packet opened. KEY_UPDATE_ERROR where the peer updated again before its last update was acknowledged |
 
 ### discard_previous
 

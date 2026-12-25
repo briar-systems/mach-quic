@@ -88,6 +88,9 @@ rejection explicit. After publishing an updated-phase packet that acknowledges
 the exact triggering packet, the connection calls `confirm_update_response` with
 that receive generation and triggering packet number. Until then, a consecutive
 authenticated update is rejected without publishing plaintext or receive state.
+`open_receive_packet` takes the generation this side sends with, so that the
+peer's reply to an update of this side's is never taken for an update of its own,
+even where the two sides' updates cross.
 
 Expanded keys are kept, never rebuilt per packet. A `KeySet` refers to AEAD
 and header-protection contexts through `aead` and `header`, which `bind` points

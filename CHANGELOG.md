@@ -8,6 +8,7 @@
 
 ### Fixed
 
+- A key update no longer closes the connection when it crosses the peer's (#330). The peer's reply was taken for a second update of its own, and refused, where this side had not yet acknowledged the first. `protection.open_receive_packet` takes the send generation to tell the two apart. Nothing in the package starts an update yet.
 - Opening a stream leaves the room promised to the peer (#333). A side that opened more than its share filled the connection's stream capacity, and a stream the peer was allowed to open then closed the connection with INTERNAL_ERROR. Opening is now blocked instead, with `storage_blocked`. A host that sets `Config.stream_capacity` and opens streams of its own needs a capacity for them beside what it offers.
 
 ## [0.32.3] - 2026-12-24

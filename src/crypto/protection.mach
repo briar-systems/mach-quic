@@ -1105,7 +1105,7 @@ fun receive_candidate(value: *ReceiveKeys, phase: bool,
     ret ?value.next;
 }
 
-fun commit_received(value: *ReceiveKeys, used: *KeySet,
+fun commit_received(value: *ReceiveKeys, send_generation: u64, used: *KeySet,
     packet_number: u64) Error {
     if (value == nil || value.state != STATE_ACTIVE || used == nil
         || packet_number > packet.MAX_PACKET_NUMBER) { ret INVALID_INPUT; }
@@ -1119,12 +1119,14 @@ fun commit_received(value: *ReceiveKeys, used: *KeySet,
         value.have_current_packet = true;
         ret OK;
     }
-    if (used == ?value.previous) { ret OK; }
-    if (used != ?value.next)     { ret KEY_UPDATE_ERROR; }
-    if (!value.handshake_confirmed
-        || (value.updates != 0 && !value.update_response_confirmed)) {
-        ret KEY_UPDATE_ERROR;
-    }
+    if (used == ?value.previous)    { ret OK; }
+    if (used != ?value.next)        { ret KEY_UPDATE_ERROR; }
+    if (!value.handshake_confirmed) { ret KEY_UPDATE_ERROR; }
+    # the peer waits for its last update to be acknowledged before the next one.
+    # keys no newer than this side's own answer an update of this side's, which
+    # may cross the peer's
+    if (value.next.generation > send_generation && value.updates != 0
+        && !value.update_response_confirmed) { ret KEY_UPDATE_ERROR; }
     var future: KeySet;
     val error:  Error = next_set(?value.next, ?future);
     if (error != OK) {
@@ -1174,7 +1176,21 @@ pub fun seal_send_packet(value: *SendKeys, packet_number: u64,
     ret result;
 }
 
-pub fun open_receive_packet(value: *ReceiveKeys, expected_packet_number: u64,
+# opens a 1-RTT packet with the keys of its phase, and moves on to the next ones
+# when it is the first to use them
+# ---
+# value:                  the receive keys
+# send_generation:        the generation this side sends with, which tells the
+#                         peer's reply to an update from an update of its own
+# expected_packet_number: the one after the largest received
+# input:                  the packet, from its first byte
+# packet_number_offset:   where its packet number starts
+# header_scratch:         takes the header with its protection removed
+# plaintext:              takes the payload
+# ret:                    the packet opened. KEY_UPDATE_ERROR where the peer
+#                         updated again before its last update was acknowledged
+pub fun open_receive_packet(value: *ReceiveKeys, send_generation: u64,
+    expected_packet_number: u64,
     input: contracts.Bytes, packet_number_offset: usize,
     header_scratch: contracts.Buffer, plaintext: contracts.SecretBuffer) OpenResult {
     if (value == nil || value.state != STATE_ACTIVE) { ret open_failed(KEYS_DISCARDED); }
@@ -1205,7 +1221,7 @@ pub fun open_receive_packet(value: *ReceiveKeys, expected_packet_number: u64,
         }
         ret open_failed(RESERVED_BITS);
     }
-    val committed: Error = commit_received(value, candidate, packet_number);
+    val committed: Error = commit_received(value, send_generation, candidate, packet_number);
     if (committed != OK) {
         if (plaintext.data != nil && opened.written != 0) {
             ct.zeroize(plaintext.data, opened.written);
