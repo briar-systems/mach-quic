@@ -44,6 +44,7 @@ pub rec State {
     cubic_epoch_window:        u64;
     cubic_epoch_started_at_ns: u64;
     cubic_paused_ns:           u64;
+    cubic_k:                   f64;
     cubic_estimate:            f64;
     cubic_accumulator:         u64;
     mode:                      u8;
@@ -324,6 +325,11 @@ fun start_cubic_epoch(state: *State, now_ns: u64) {
     state.cubic_epoch_window        = state.congestion_window;
     state.cubic_estimate            = state.congestion_window::f64;
     state.cubic_accumulator         = 0;
+
+    # rfc 9438 4.2: K, which holds for the whole epoch
+    val mds:   f64 = state.config.max_datagram_size::f64;
+    val short: f64 = state.cubic_window_max::f64 / mds - state.cubic_epoch_window::f64 / mds;
+    state.cubic_k = cube_root(short / 0.4);
 }
 
 fun cubic_elapsed_ns(state: *State, now_ns: u64) u64 {
@@ -341,12 +347,9 @@ fun cubic_elapsed_ns(state: *State, now_ns: u64) u64 {
 fun cubic_target(state: *State, now_ns: u64, rtt_ns: u64) u64 {
     val mds:          f64 = state.config.max_datagram_size::f64;
     val origin:       f64 = state.cubic_window_max::f64 / mds;
-    val epoch_window: f64 = state.cubic_epoch_window::f64 / mds;
-    var k:            f64 = 0.0;
-    if (origin > epoch_window) { k = cube_root((origin - epoch_window) / 0.4); }
     val elapsed: f64 = cubic_elapsed_ns(state, now_ns)::f64 / 1000000000.0;
     val rtt:     f64 = rtt_ns::f64 / 1000000000.0;
-    val offset:  f64 = elapsed + rtt - k;
+    val offset:  f64 = elapsed + rtt - state.cubic_k;
     var target:  f64 = origin + 0.4 * offset * offset * offset;
     if (target < 0.0) { target = 0.0; }
     if (target >= state.config.maximum_window::f64 / mds) {
