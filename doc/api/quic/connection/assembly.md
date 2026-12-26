@@ -255,7 +255,6 @@ pub rec Storage {
     path_values:              [2]quic.path.path.Path;
     path_challenges:          [4]quic.path.path.Challenge;
     path_responses:           [4]quic.path.path.Response;
-    path_sends:               [8]quic.path.path.SendReservation;
     datagram_send_entries:    [DATAGRAM_CAPACITY]quic.stream.datagram.Entry;
     datagram_receive_entries: [DATAGRAM_CAPACITY]quic.stream.datagram.Entry;
     source:                   u64;

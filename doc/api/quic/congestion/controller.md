@@ -68,6 +68,7 @@ pub rec State {
     cubic_epoch_window:        u64;
     cubic_epoch_started_at_ns: u64;
     cubic_paused_ns:           u64;
+    cubic_k:                   f64;
     cubic_estimate:            f64;
     cubic_accumulator:         u64;
     mode:                      u8;

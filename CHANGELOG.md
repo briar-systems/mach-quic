@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.35.0] - 2026-12-26
+
 ### Changed
 
 - Sending costs less: a packet is planned and built once, in the buffer it leaves in, and is sealed there. What is admitted, when it may leave and what is charged are as before (#361).

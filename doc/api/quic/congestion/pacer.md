@@ -8,13 +8,17 @@ Source: [`src/congestion/pacer.mach`](../../../../src/congestion/pacer.mach)
 | :--- | :--- | :--- |
 | [`Config`](#config) | `rec` |  |
 | [`State`](#state) | `rec` |  |
-| [`Schedule`](#schedule) | `rec` |  |
-| [`PublishResult`](#publishresult) | `rec` |  |
+| [`Readiness`](#readiness) | `rec` | when the rate lets a packet leave |
 | [`OperationResult`](#operationresult) | `rec` |  |
 
 | Functions | |
 | :--- | :--- |
-| [`default_config`](#default_config), [`init`](#init), [`sync`](#sync), [`reconfigure`](#reconfigure), [`schedule`](#schedule-1), [`publish`](#publish), [`cancel`](#cancel), [`reset`](#reset) | |
+| [`default_config`](#default_config), [`init`](#init) | |
+| [`sync`](#sync) | moves the budget up to `now_ns` and takes the window and round trip it grows by from then on |
+| [`reconfigure`](#reconfigure) | |
+| [`readiness`](#readiness-1) | when a packet of `packet_bytes` may leave under `congestion_window` and `smoothed_rtt_ns` |
+| [`on_packet_sent`](#on_packet_sent) | spends the budget on a packet that leaves now |
+| [`reset`](#reset) | |
 
 ---
 
@@ -28,10 +32,6 @@ Source: [`src/congestion/pacer.mach`](../../../../src/congestion/pacer.mach)
 | `ERROR_TIME` | `u8` | `3` |  |
 | `ERROR_PACKET` | `u8` | `4` |  |
 | `ERROR_OVERFLOW` | `u8` | `5` |  |
-| `PUBLISH_OK` | `u8` | `1` |  |
-| `PUBLISH_STALE` | `u8` | `2` |  |
-| `PUBLISH_EARLY` | `u8` | `3` |  |
-| `PUBLISH_ERROR` | `u8` | `4` |  |
 
 ## Types
 
@@ -58,50 +58,38 @@ pub rec State {
     smoothed_rtt_ns:   u64;
     last_update_ns:    u64;
     # bytes per nanosecond, and the most that leaves back to back
-    rate:                   f64;
-    burst:                  f64;
-    budget:                 f64;
-    generation:             u64;
-    outstanding_generation: u64;
-    outstanding:            bool;
-    valid:                  bool;
+    rate:   f64;
+    burst:  f64;
+    budget: f64;
+    valid:  bool;
 }
 ```
 
-### Schedule
+### Readiness
 
 ```mach
-pub rec Schedule {
-    ok:                bool;
-    error:             u8;
-    ready:             bool;
-    ack_only:          bool;
-    ready_at_ns:       u64;
-    packet_bytes:      u64;
-    generation:        u64;
-    congestion_window: u64;
-    smoothed_rtt_ns:   u64;
+pub rec Readiness {
+    ok:          bool;
+    error:       u8;
+    ready:       bool;
+    ready_at_ns: u64;
 }
 ```
 
-### PublishResult
+when the rate lets a packet leave
 
-```mach
-pub rec PublishResult {
-    status:     u8;
-    error:      u8;
-    generation: u64;
-    budget:     u64;
-}
-```
+| Field | Type | |
+| :--- | :--- | :--- |
+| `ok` | `bool` | false with `error` set when the question makes no sense |
+| `ready` | `bool` | whether it may leave now |
+| `ready_at_ns` | `u64` | the instant it may leave, now when it is ready |
 
 ### OperationResult
 
 ```mach
 pub rec OperationResult {
-    ok:         bool;
-    error:      u8;
-    generation: u64;
+    ok:    bool;
+    error: u8;
 }
 ```
 
@@ -125,6 +113,9 @@ pub fun init(config: Config, congestion_window: u64, smoothed_rtt_ns: u64, now_n
 pub fun sync(state: *State, now_ns: u64, congestion_window: u64, smoothed_rtt_ns: u64) OperationResult
 ```
 
+moves the budget up to `now_ns` and takes the window and round trip it grows
+by from then on. a state it refuses is left as it was
+
 ### reconfigure
 
 ```mach
@@ -132,25 +123,25 @@ pub fun reconfigure(state: *State, config: Config, now_ns: u64,
     congestion_window: u64, smoothed_rtt_ns: u64) OperationResult
 ```
 
-### schedule
+### readiness
 
 ```mach
-pub fun schedule(state: *State, now_ns: u64, congestion_window: u64, smoothed_rtt_ns: u64,
-    packet_bytes: u64, ack_only: bool) Schedule
+pub fun readiness(state: *State, now_ns: u64, congestion_window: u64, smoothed_rtt_ns: u64,
+    packet_bytes: u64) Readiness
 ```
 
-### publish
+when a packet of `packet_bytes` may leave under `congestion_window` and
+`smoothed_rtt_ns`. it changes nothing: on_packet_sent spends the budget
+
+### on_packet_sent
 
 ```mach
-pub fun publish(state: *State, scheduled: Schedule, now_ns: u64,
-    congestion_window: u64, smoothed_rtt_ns: u64) PublishResult
+pub fun on_packet_sent(state: *State, now_ns: u64, congestion_window: u64, smoothed_rtt_ns: u64,
+    packet_bytes: u64) OperationResult
 ```
 
-### cancel
-
-```mach
-pub fun cancel(state: *State, scheduled: Schedule) OperationResult
-```
+spends the budget on a packet that leaves now. one larger than what is left
+takes all of it
 
 ### reset
 

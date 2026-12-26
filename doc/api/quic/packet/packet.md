@@ -8,7 +8,7 @@ Source: [`src/packet/packet.mach`](../../../../src/packet/packet.mach)
 | :--- | :--- | :--- |
 | [`Span`](#span) | `rec` |  |
 | [`ConnectionId`](#connectionid) | `rec` |  |
-| [`Header`](#header) | `rec` |  |
+| [`Header`](#header) | `rec` | length_len: the bytes a long header's Length takes, or 0 for the fewest that             hold it |
 | [`Packet`](#packet) | `rec` |  |
 | [`DecodeContext`](#decodecontext) | `rec` |  |
 | [`Limits`](#limits) | `rec` |  |
@@ -95,11 +95,16 @@ pub rec Header {
     packet_number:           u64;
     truncated_packet_number: u32;
     packet_number_len:       u8;
+    length_len:              u8;
     spin:                    bool;
     key_phase:               bool;
     retry_bits:              u8;
 }
 ```
+
+length_len: the bytes a long header's Length takes, or 0 for the fewest that
+            hold it. a width set ahead makes the header's size independent
+            of its payload's
 
 ### Packet
 
