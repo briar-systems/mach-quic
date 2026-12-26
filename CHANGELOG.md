@@ -2,6 +2,21 @@
 
 ## [Unreleased]
 
+### Added
+
+- `connection.core.Snapshot.close_error`, the wire code a connection closed with (#365).
+
+### Fixed
+
+- A certificate chain of about 4 KB or more works, a server's and a client's. The handshake adapter refused more than 4096 bytes of crypto data at a level, so such a server had no working connection at all. What this side sends now takes the room it needs from the send budget, shared with stream data, and goes on as the peer acknowledges it. Nothing new is configured (#365).
+- What a peer sends in CRYPTO frames is bounded past the contiguous offset and no longer in total, as RFC 9000 7.5 has it. Beyond the bound the connection closes with CRYPTO_BUFFER_EXCEEDED. The TLS engine's message limits bound the whole (#365).
+- A handshake that fails in the adapter closes the connection. `generate` returned an error and sent nothing, so both sides waited for their timeout. The call now sends the close with the reason in `error`, `provider_error` and the transport's `protocol_error`, and before the handshake is confirmed the close goes out at every level the peer may have keys for (#365).
+- A lost ServerHello is sent again. A server dropped its Initial keys when it sent its first Handshake packet, and a client when it received one, the wrong way round from RFC 9001 4.9.1 (#365).
+- A client keeps its probe timer until the server has validated its address, and a server arms none while the anti-amplification limit holds it back (RFC 9002 6.2.2.1). Both sides could wait for each other (#365).
+- A lost Handshake packet is sent again even where 1-RTT packets fill the congestion window, which the peer cannot acknowledge before it has the handshake (#365).
+- Path MTU probes wait until the handshake is confirmed (RFC 9000 14.3) (#365).
+- `test/fuzz` builds again. It still sealed packets the way 0.34 did.
+
 ## [0.35.0] - 2026-12-26
 
 ### Changed

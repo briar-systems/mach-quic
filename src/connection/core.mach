@@ -249,6 +249,9 @@ pub rec Snapshot {
     provider_error:         u64;
     closing:                bool;
     destroyed:              bool;
+    # what the connection closed with, this side's error or the peer's, once
+    # closing
+    close_error: u64;
 }
 
 # why initialization refused. `error` stays the wire-facing transport code, so
@@ -399,13 +402,15 @@ pub rec Core {
     timer_cache:            transport_api.CoreTimer;
     initial_keys_discarded: bool;
     close_queued:           bool;
-    handshake_done_queued:  bool;
-    peer_close_received:    bool;
-    send_token_queued:      bool;
-    idle_timer_enabled:     bool;
-    initialized:            bool;
-    closing:                bool;
-    destroyed:              bool;
+    # the last level the queued close went out at, zero before the first
+    close_sent:            handshake_api.Level;
+    handshake_done_queued: bool;
+    peer_close_received:   bool;
+    send_token_queued:     bool;
+    idle_timer_enabled:    bool;
+    initialized:           bool;
+    closing:               bool;
+    destroyed:             bool;
     # owned_range for every OWNED_* index, kept current by the sites that move them
     owned: [OWNED_RANGES]ownership.Range;
 }
@@ -693,6 +698,7 @@ fun handshake_failure(core: *Core, value: handshake_api.Result) u64 {
         value.error == handshake_api.ERROR_OVERFLOW) {
         ret CRYPTO_BUFFER_EXCEEDED;
     }
+    if (value.provider_error != 0) { core.last_provider_error = value.provider_error; }
     ret INTERNAL_ERROR;
 }
 
@@ -1130,8 +1136,11 @@ fun initialize(core: *Core, secrets: *Secrets, config: Config, storage: Storage,
 
     candidate.recovery_state = recovery.init(storage.chunk_source,
         recovery.default_config());
+    # rfc 9002 6.2.2.1: a client keeps probing until the server has proven its
+    # address, or each could wait for the other. a server has nothing to prove to
+    # its client
     if (!candidate.recovery_state.valid || !recovery.set_peer_address_validated(
-        ?candidate.recovery_state, config.peer_validated, now_ns).ok) {
+        ?candidate.recovery_state, config.role == transport_api.SERVER, now_ns).ok) {
         ret refuse(init_result, INIT_RECOVERY);
     }
     candidate.acknowledgements = ack_api.init(storage.ack_initial,
@@ -1243,7 +1252,7 @@ fun initialize(core: *Core, secrets: *Secrets, config: Config, storage: Storage,
     secrets.initialized   = true;
     candidate.initialized = true;
     core[0]               = candidate;
-    sync_send_window(core);
+    sync_windows(core, secrets);
     init_result.ok = true;
     ret true;
 }
@@ -1561,7 +1570,7 @@ fun pump_handshake(core: *Core, secrets: *Secrets) u64 {
             secrets.handshake, core.config.source);
         if (event.status == handshake_api.STATUS_EMPTY) { ret NO_ERROR; }
         if (event.status != handshake_api.STATUS_OK) {
-            if (event.error == handshake_api.ERROR_PROVIDER) {
+            if (event.provider_error != 0) {
                 core.last_provider_error = event.provider_error;
             }
             ret INTERNAL_ERROR;
@@ -1591,8 +1600,8 @@ fun pump_handshake(core: *Core, secrets: *Secrets) u64 {
         }
         val completed: handshake_api.Result = handshake_api.complete_event_scoped(
             secrets.handshake, core.config.source, event.token, accepted);
-        # crypto output with no storage yet is offered again once the pool
-        # wakes the connection
+        # crypto output with no room yet is offered again once the pool wakes
+        # the connection or the peer acknowledged some of it
         if (completed.status == handshake_api.STATUS_BLOCKED &&
             completed.error == handshake_api.ERROR_STORAGE) { ret NO_ERROR; }
         if (completed.status != handshake_api.STATUS_OK) {
@@ -1744,20 +1753,51 @@ fun refuse_sends(core: *Core) {
 
 # what an input or a timer may have changed for sends: chunks that came back,
 # and the window
-fun settle_sends(core: *Core) {
+fun settle_sends(core: *Core, secrets: *Secrets) {
     if (core.send_refused &&
         supply.held(core.storage.chunk_source.account, supply.SEND) < core.refused_held) {
         core.send_refused = false;
     }
-    sync_send_window(core);
+    sync_windows(core, secrets);
+    sync_amplification(core);
 }
 
-# lets the streams keep as much data written as the selected path can carry
-fun sync_send_window(core: *Core) {
+# rfc 9002 6.2.2.1: no probe is timed while the amplification limit would hold
+# it back. what the peer sends next lifts the limit, and one overdue goes then
+fun sync_amplification(core: *Core) {
+    if (core.role != transport_api.SERVER) { ret; }
     val selected: path_api.PathResult = path_api.selected(core.paths);
     if (selected.status != path_api.STATUS_OK) { ret; }
-    stream_api.set_send_window(core.streams, saturated_multiply(SEND_WINDOWS,
-        core.paths.storage.paths[selected.handle.index].congestion.congestion_window));
+    # no datagram of an initial packet is shorter (rfc 9000 14.1)
+    val held: bool = path_api.amplification_allowance(core.paths, selected.handle.index) < 1200;
+    if (held != core.recovery_state.amplification_blocked) {
+        recovery.set_amplification_blocked(?core.recovery_state, held, core.last_now_ns);
+    }
+}
+
+# lets the streams and the handshake together keep as much written as the
+# selected path can carry, within what the connection's budget holds. what one
+# of them has of it the other does not
+fun sync_windows(core: *Core, secrets: *Secrets) {
+    val selected: path_api.PathResult = path_api.selected(core.paths);
+    if (selected.status != path_api.STATUS_OK) { ret; }
+    var window: u64 = saturated_multiply(SEND_WINDOWS,
+        core.paths.storage.paths[selected.handle.index].congestion.congestion_window);
+    val limit: u64 = core.streams.storage.send_window_limit::u64;
+    if (window > limit) { window = limit; }
+
+    var crypto: u64 = 0;
+    if (core.streams.send_buffered < window) { crypto = window - core.streams.send_buffered; }
+    # room for the rest of a flight that waited for it, so the next poll goes on
+    if (handshake_api.allow_scoped(secrets.handshake, core.config.source, crypto,
+        core.streams.config.receive_max_data)) {
+        core.handshake_quiet = false;
+    }
+
+    val taken: u64 = handshake_api.send_shared(secrets.handshake);
+    if (taken < window) { window = window - taken; }
+    or                  { window = 0; }
+    stream_api.set_send_window(core.streams, window);
 }
 
 # a token chunk is either of the two, so a take or give refreshes both
@@ -2166,6 +2206,9 @@ fun handle_ack(core: *Core, secrets: *Secrets, space: u8, value: *frame.Frame,
     now_ns: u64) bool {
     val selected: path_api.PathResult = path_api.selected(core.paths);
     if (selected.status != path_api.STATUS_OK) { ret false; }
+    # a server that acknowledges a handshake packet has proven the address
+    if (core.role == transport_api.CLIENT && space == packet.SPACE_HANDSHAKE &&
+        !recovery.set_peer_address_validated(?core.recovery_state, true, now_ns).ok) { ret false; }
     val acknowledged: recovery.AckResult = recovery.on_ack_path(
         ?core.recovery_state,
         space, value, now_ns, core.peer_parameters.ack_delay_exponent::u8,
@@ -2790,9 +2833,7 @@ fun receive_protected(core: *Core, secrets: *Secrets,
     if (core.role == transport_api.SERVER &&
         level == handshake_api.HANDSHAKE) {
         if (path_api.validate_address_scoped(core.paths, core.config.source,
-            observed.handle).status != path_api.STATUS_OK ||
-            !recovery.set_peer_address_validated(?core.recovery_state, true,
-            input.received_at_ns).ok) {
+            observed.handle).status != path_api.STATUS_OK) {
             ret fail(core, INTERNAL_ERROR, input.received_at_ns);
         }
     }
@@ -2831,7 +2872,9 @@ fun receive_protected(core: *Core, secrets: *Secrets,
             ret fail(core, INTERNAL_ERROR, input.received_at_ns);
         }
     }
-    if (core.role == transport_api.CLIENT && level == handshake_api.HANDSHAKE &&
+    # rfc 9001 4.9.1: a client that sends handshake packets has all of the
+    # server's initial ones. until then a lost one is sent again
+    if (core.role == transport_api.SERVER && level == handshake_api.HANDSHAKE &&
         !discard_initial_keys(core, secrets)) {
         ret fail(core, INTERNAL_ERROR, input.received_at_ns);
     }
@@ -2852,7 +2895,7 @@ fun receive_protected(core: *Core, secrets: *Secrets,
 pub fun receive(core: *Core, secrets: *Secrets,
     input: *transport_api.CoreInput) transport_api.CoreResult {
     val result: transport_api.CoreResult = receive_datagram(core, secrets, input);
-    if (core_record_valid(core) && core.initialized) { settle_sends(core); }
+    if (core_record_valid(core) && core.initialized) { settle_sends(core, secrets); }
     ret result;
 }
 
@@ -3269,6 +3312,7 @@ pub fun snapshot(core: *Core) Snapshot {
     result.initial_keys_discarded = core.initial_keys_discarded;
     result.provider_error         = core.last_provider_error;
     result.closing                = core.closing;
+    result.close_error            = core.close_error;
     result.destroyed              = core.destroyed;
     result.active_owners          = packets_in_flight(core);
     ret result;
@@ -3357,7 +3401,10 @@ fun cancel_frame(core: *Core, secrets: *Secrets, carried: *Carried) bool {
         ret cid_api.advertisement_terminal_scoped(core.cids, source,
             carried.token.cid_retirement, false).status == cid_api.STATUS_OK;
     }
-    if (kind == OWNER_CLOSE)          { core.close_queued = true; }
+    if (kind == OWNER_CLOSE) {
+        core.close_queued = true;
+        core.close_sent   = 0;
+    }
     if (kind == OWNER_HANDSHAKE_DONE) { core.handshake_done_queued = true; }
     if (kind == OWNER_NEW_TOKEN)      { core.send_token_queued = true; }
     ret true;
@@ -3425,15 +3472,19 @@ fun encode_frame(builder: *binary.Builder, value: *frame.Frame) bool {
     ret frame.encode(builder, value, frame.default_limits()).ok;
 }
 
-fun choose_close_level(core: *Core, secrets: *Secrets) handshake_api.Level {
-    if (level_available(core, secrets, handshake_api.APPLICATION)) {
-        ret handshake_api.APPLICATION;
-    }
-    if (level_available(core, secrets, handshake_api.HANDSHAKE)) {
-        ret handshake_api.HANDSHAKE;
-    }
-    if (level_available(core, secrets, handshake_api.INITIAL)) {
-        ret handshake_api.INITIAL;
+# the next level above `after` a close goes out at, or zero. until the
+# handshake is confirmed the peer may lack the newest keys, so the close is sent
+# with all this side still has (rfc 9000 10.2.3). only a client knows better: a
+# server it has handshake keys with has them too
+fun next_close_level(core: *Core, secrets: *Secrets,
+    after: handshake_api.Level) handshake_api.Level {
+    var level: handshake_api.Level = after + 1;
+    for (level <= handshake_api.APPLICATION) {
+        val passed: bool = level == handshake_api.EARLY ||
+            (level == handshake_api.INITIAL && core.role == transport_api.CLIENT &&
+            level_available(core, secrets, handshake_api.HANDSHAKE));
+        if (!passed && level_available(core, secrets, level)) { ret level; }
+        level = level + 1;
     }
     ret 0;
 }
@@ -3638,8 +3689,11 @@ fun select_signal(core: *Core, secrets: *Secrets, now_ns: u64, available: usize,
     plan: *Plan, choice: *Choice) Signal {
     val filling: bool = plan.load.frames > 0;
 
+    # an attempt that must take a chunk waits out the pool's last refusal
+    val sendable: bool = !core.send_refused || handshake_api.attempt_ready(secrets.handshake);
+
     var level: handshake_api.Level = handshake_api.INITIAL;
-    for (level <= handshake_api.APPLICATION) {
+    for (sendable && level <= handshake_api.APPLICATION) {
         if (level != handshake_api.EARLY && joins(plan, level) &&
             level_available(core, secrets, level)) {
             val repeating: bool = core.probes_remaining > 0 && !plan.load.ack_eliciting &&
@@ -3750,10 +3804,12 @@ fun select_signal(core: *Core, secrets: *Secrets, now_ns: u64, available: usize,
             }
             path_index = path_index + 1;
         }
-        # a packet of a size that may not get through is no probe, so it waits
+        # a packet of a size that may not get through is no probe, so it waits,
+        # and for the handshake too, before which the peer may not be able to
+        # answer it (rfc 9000 14.3)
         val mtu: path_api.MtuPrepared = path_api.peek_mtu_probe_scoped(core.paths,
             core.config.source, choice.path);
-        if (!probing && mtu.status == path_api.STATUS_OK) {
+        if (!probing && core.handshake_confirmed && mtu.status == path_api.STATUS_OK) {
             choice.value.kind            = frame.PING;
             choice.source                = SOURCE_MTU_PROBE;
             choice.kind                  = OWNER_MTU_PROBE;
@@ -3780,16 +3836,24 @@ fun select_source(core: *Core, secrets: *Secrets, now_ns: u64, available: usize,
     val filling: bool = plan.load.frames > 0;
 
     if (core.close_queued && !filling) {
-        val level: handshake_api.Level = choose_close_level(core, secrets);
+        val level: handshake_api.Level = next_close_level(core, secrets, core.close_sent);
         if (level == 0) { ret false; }
-        choice.value.kind = frame.CONNECTION_CLOSE_TRANSPORT;
-        if (core.close_frame_type == frame.CONNECTION_CLOSE_APPLICATION) {
-            choice.value.kind = frame.CONNECTION_CLOSE_APPLICATION;
-        }
+        choice.value.kind       = frame.CONNECTION_CLOSE_TRANSPORT;
         choice.value.error_code = core.close_error;
         choice.value.frame_type = core.close_frame_type;
         choice.value.data       = packet.Span{data: core.storage.close_reason,
             len: core.close_reason_length};
+        if (core.close_frame_type == frame.CONNECTION_CLOSE_APPLICATION) {
+            choice.value.kind = frame.CONNECTION_CLOSE_APPLICATION;
+            # rfc 9000 10.2.3: earlier packets say nothing of the application
+            if (level != handshake_api.APPLICATION) {
+                var unsaid: packet.Span;
+                choice.value.kind       = frame.CONNECTION_CLOSE_TRANSPORT;
+                choice.value.error_code = APPLICATION_ERROR;
+                choice.value.frame_type = 0;
+                choice.value.data       = unsaid;
+            }
+        }
         choice.source = SOURCE_CLOSE;
         choice.kind   = OWNER_CLOSE;
         choice.level  = level;
@@ -3916,7 +3980,9 @@ fun take_frame(core: *Core, secrets: *Secrets, sending: *Sending, choice: *Choic
     carried.kind = choice.kind;
     val source: u8 = choice.source;
     if (source == SOURCE_CLOSE) {
-        core.close_queued = false;
+        core.close_sent   = choice.level;
+        core.close_queued = next_close_level(core, secrets, choice.level) != 0;
+        if (!core.close_queued) { core.close_sent = 0; }
         ret TAKEN;
     }
     if (source == SOURCE_ACK) {
@@ -3940,6 +4006,8 @@ fun take_frame(core: *Core, secrets: *Secrets, sending: *Sending, choice: *Choic
             prepared = handshake_api.prepare_scoped(secrets.handshake, core.config.source,
                 choice.level, choice.maximum);
         }
+        if (prepared.status == handshake_api.STATUS_BLOCKED &&
+            prepared.error == handshake_api.ERROR_STORAGE) { ret REFUSED; }
         if (prepared.status != handshake_api.STATUS_OK) { ret FAILED; }
         output.offset           = prepared.offset;
         output.data             = packet.Span{data: prepared.data.data, len: prepared.data.length};
@@ -4257,8 +4325,12 @@ fun admit_transport(core: *Core, plan: *Plan, now_ns: u64,
         size > (0 - 1::u64) - core.recovery_state.bytes_in_flight::u64) {
         ret refuse_plan(plan, transport_api.STATUS_BLOCKED, 0);
     }
+    # a peer acknowledges application packets only once it has the handshake. with
+    # nothing of the handshake in flight no timeout frees the window they fill
+    val lone: bool = plan.space != packet.SPACE_APPLICATION &&
+        core.recovery_state.spaces[space_index(plan.space)].ack_eliciting_in_flight == 0;
     val admitted: congestion_api.Admission = congestion_api.admit(congestion,
-        path.recovery_bytes_in_flight, 0 - 1::u64, size, 0, true, plan.load.probing);
+        path.recovery_bytes_in_flight, 0 - 1::u64, size, 0, true, plan.load.probing || lone);
     if (!admitted.ok || !admitted.permitted) {
         ret refuse_plan(plan, transport_api.STATUS_BLOCKED, 0);
     }
@@ -4410,12 +4482,16 @@ pub fun generate(core: *Core, secrets: *Secrets, output: *u8,
     if (!core.closing && handshake_poll_due(core)) {
         core.signals_quiet = false;
         val polled: transport_api.CoreResult = poll_handshake(core, secrets, now_ns);
+        # a handshake that failed has queued its close, which this call sends
+        # with the reason beside it
         if (polled.status == transport_api.STATUS_ERROR) {
-            result.status         = polled.status;
             result.error          = polled.error;
             result.provider_error = polled.provider_error;
             result.state          = polled.state;
-            ret result;
+            if (!core.close_queued) {
+                result.status = polled.status;
+                ret result;
+            }
         }
     }
     # the caller is generating now, so a pacing wake has served its purpose
@@ -4435,7 +4511,7 @@ pub fun generate(core: *Core, secrets: *Secrets, output: *u8,
     if (!lead_packet(core, secrets, now_ns, available, output, ?plan, ?sending, ?choice,
         ?payload)) {
         result.status = plan.status;
-        result.error  = plan.error;
+        if (result.error == NO_ERROR) { result.error = plan.error; }
         ret result;
     }
     if (plan.signals_quiet) {
@@ -4507,6 +4583,7 @@ pub fun generate(core: *Core, secrets: *Secrets, output: *u8,
         result.state  = failed.state;
         ret result;
     }
+    sync_amplification(core);
     result.status = transport_api.STATUS_OK;
     result.state  = core.state;
     result.local  = ip_endpoint(path.endpoint.local);
@@ -4692,7 +4769,7 @@ fun record_sent(core: *Core, secrets: *Secrets, sending: *Sending, ack_eliciting
     }
     core.next_owner = after_owner(key, owner);
     sending.settled = true;
-    if (core.role == transport_api.SERVER &&
+    if (core.role == transport_api.CLIENT &&
         owner.level == handshake_api.HANDSHAKE &&
         !discard_initial_keys(core, secrets)) {
         ret false;
@@ -4824,7 +4901,7 @@ fun apply_path_timeout(core: *Core, value: path_api.TimeoutResult,
 pub fun on_timeout(core: *Core, secrets: *Secrets, generation: u64,
     now_ns: u64) transport_api.CoreResult {
     val result: transport_api.CoreResult = fire_timer(core, secrets, generation, now_ns);
-    if (core_record_valid(core) && core.initialized) { settle_sends(core); }
+    if (core_record_valid(core) && core.initialized) { settle_sends(core, secrets); }
     ret result;
 }
 

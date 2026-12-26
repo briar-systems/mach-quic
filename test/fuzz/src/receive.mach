@@ -86,7 +86,6 @@ var dialer_parameters:   [512]u8;
 var listener_parameters: [512]u8;
 var wire:                [WIRE]u8;
 var sealed:              [WIRE]u8;
-var plaintext:           [WIRE]^u8;
 var ack_ranges:          [256]frame.AckRange;
 
 var dialer_source:       [8]u8  = [8]u8{0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18};
@@ -594,37 +593,29 @@ fun deliver(data: *u8, len: usize) transport.OperationResult {
     ret transport.receive_datagram[binding.Binding](?listener.driver, ?input);
 }
 
-#[constant_time("soft")]
-fun conceal(destination: *^u8, source: *u8, length: usize) {
-    var i: usize = 0;
-    for (i < length) {
-        destination[i] = source[i];
-        i              = i + 1;
-    }
-}
-
 # the payload sealed as the client's next 1-rtt packet to the server's id
 fun seal(data: *u8, len: usize) usize {
     val keys:   *protection.SendKeys = ?dialer.secrets.application_send;
     var number: u64                  = 0;
     if (keys.have_sent) { number = keys.largest_sent + 1; }
-    var header: [HEADER]u8;
-    header[0] = 0x43;
-    if (keys.phase) { header[0] = header[0] | 0x04; }
+    sealed[0] = 0x43;
+    if (keys.phase) { sealed[0] = sealed[0] | 0x04; }
     var i: usize = 0;
     for (i < 8) {
-        header[1 + i] = listener_source[i];
+        sealed[1 + i] = listener_source[i];
         i             = i + 1;
     }
-    header[9]  = (number >> 24)::u8;
-    header[10] = (number >> 16)::u8;
-    header[11] = (number >> 8)::u8;
-    header[12] = number::u8;
-    conceal(?plaintext[0], data, len);
+    sealed[9]  = (number >> 24)::u8;
+    sealed[10] = (number >> 16)::u8;
+    sealed[11] = (number >> 8)::u8;
+    sealed[12] = number::u8;
+    i          = 0;
+    for (i < len) {
+        sealed[HEADER + i] = data[i];
+        i                  = i + 1;
+    }
     val result: protection.Result = protection.seal_send_packet(keys, number,
-        contracts.Bytes{data: ?header[0], len: HEADER}, 9,
-        contracts.SecretBytes{data: ?plaintext[0], len: len},
-        contracts.Buffer{data: ?sealed[0], capacity: WIRE});
+        contracts.Buffer{data: ?sealed[0], capacity: WIRE}, HEADER, 9, len);
     if (result.error != protection.OK) { ret 0; }
     ret result.written;
 }

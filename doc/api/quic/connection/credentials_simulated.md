@@ -12,6 +12,8 @@ Source: [`src/connection/credentials_simulated.mach`](../../../../src/connection
 | [`deterministic_entropy`](#deterministic_entropy) | |
 | [`load_credentials`](#load_credentials) | an ed25519 chain for api.example.com valid from 2026-08-28 to 2027-08-28 |
 | [`anchor`](#anchor) | the root the leaf chains to, for a client trust store |
+| [`issue`](#issue) | writes a certificate for api.example.com, good for a server and a client, with `padding` bytes in an extension nobody knows |
+| [`issuer`](#issuer) | the root what issue writes chains to |
 
 ---
 
@@ -58,4 +60,29 @@ pub fun anchor() pki.cert.Certificate
 ```
 
 the root the leaf chains to, for a client trust store
+
+### issue
+
+```mach
+pub fun issue(serial: u8, padding: usize, output: crypto.contracts.Buffer) usize
+```
+
+writes a certificate for api.example.com, good for a server and a client,
+with `padding` bytes in an extension nobody knows. it has the key that
+load_credentials gives, and issuer() signed it
+
+| Parameter | |
+| :--- | :--- |
+| `serial` | tells one certificate from another |
+| `padding` | 0 for no such extension |
+| `output` | takes the certificate |
+| **returns** | its length, 0 when it did not fit |
+
+### issuer
+
+```mach
+pub fun issuer() pki.cert.Certificate
+```
+
+the root what issue writes chains to
 

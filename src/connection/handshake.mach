@@ -4,8 +4,10 @@ use quic.connection.ownership;
 use quic.crypto.protection;
 use quic.packet.packet;
 use quic.storage.chunks;
+use quic.storage.flight;
 use quic.storage.ranges;
 use supply: quic.storage.source;
+use quic.wire.varint;
 
 use crypto.contracts;
 use crypto.encoding.keys;
@@ -72,6 +74,9 @@ pub val ERROR_STORAGE: Error = 14;
 
 # intervals a level may hold out of order before a fragmenting frame is refused
 pub val RECEIVE_RANGE_CAP: usize = 32;
+
+# the largest offset a CRYPTO frame can reach (rfc 9000 19.6)
+val MAX_CRYPTO_OFFSET: u64 = varint.MAX;
 
 pub val PROVIDER_TLS_ERROR_BASE:   u64 = 0x10000;
 pub val PROVIDER_BINDING_CONFIG:   u64 = 0x20001;
@@ -201,6 +206,15 @@ pub rec Storage {
     account:          *supply.Account;
 }
 
+# max_crypto_per_level: crypto bytes a level holds whatever the rest hold: what
+#                       is sent and unacknowledged, and what came past a gap. no
+#                       less than 4096 past a gap serves rfc 9000 7.5. a longer
+#                       message goes further, see allow_scoped, so it bounds no
+#                       flight
+# max_event_data:       bytes of transport parameters, this side's or the peer's
+# max_peer_identity:    bytes a provider may name the authenticated peer with.
+#                       mach-tls names none, and keeps the peer's certificates
+#                       to its own limits
 pub rec Config {
     source:               u64;
     max_crypto_per_level: usize;
@@ -246,7 +260,8 @@ pub rec Adapter {
     # zero until a real mach-tls provider is bound, then CLIENT or SERVER
     tls_role:          Role;
     transition_active: bool;
-    # a crypto event whose bytes found no storage, offered again by next_event
+    # a crypto event whose bytes are not all stored, offered again by next_event.
+    # the level's send_length says how far it came
     event_deferred: bool;
     # received crypto frames refused for storage before acknowledgement
     receive_storage_refusals: u64;
@@ -263,6 +278,12 @@ pub rec Adapter {
     tls_started: bool;
     # the lent attempt range, fixed from init_base on
     owned_attempts: ownership.Range;
+    # the crypto frames in flight past the lent attempts, for a long flight. the
+    # one under key k has index attempt_capacity + k
+    more_attempts: flight.Flight[Attempt];
+    # see allow_scoped
+    send_window:    u64;
+    receive_window: u64;
 }
 
 pub rec EventToken {
@@ -1390,14 +1411,46 @@ fun source(adapter: *Adapter, direction: supply.Lane) ranges.Source {
         lane: direction};
 }
 
-fun send_range_cap(adapter: *Adapter) usize {
-    ret 2 * adapter.storage.attempt_capacity + 1;
+# no index an attempt can have
+val NO_ATTEMPT: usize = ~(0::usize);
+
+# the attempt at `index`, one of those lent or one past them. nil when no
+# attempt past them is there
+fun attempt_at(adapter: *Adapter, index: usize) *Attempt {
+    val lent: usize = adapter.storage.attempt_capacity;
+    if (index < lent) { ret ?adapter.storage.attempts[index]; }
+    ret flight.find[Attempt](?adapter.more_attempts, (index - lent)::u64);
+}
+
+# the first index from `from` on whose attempt is in use, or NO_ATTEMPT
+fun live_attempt(adapter: *Adapter, from: usize) usize {
+    val lent: usize = adapter.storage.attempt_capacity;
+    var i:    usize = from;
+    for (i < lent) {
+        if (adapter.storage.attempts[i].state != ATTEMPT_FREE) { ret i; }
+        i = i + 1;
+    }
+    val key: u64 = flight.next[Attempt](?adapter.more_attempts, (i - lent)::u64);
+    if (key == flight.NONE) { ret NO_ATTEMPT; }
+    ret lent + key::usize;
+}
+
+fun free_attempt_at(adapter: *Adapter, index: usize) {
+    val lent: usize = adapter.storage.attempt_capacity;
+    if (index >= lent) {
+        var from: ranges.Source = source(adapter, supply.SEND);
+        flight.remove[Attempt](?adapter.more_attempts, ?from, (index - lent)::u64);
+        ret;
+    }
+    val attempt: *Attempt = ?adapter.storage.attempts[index];
+    attempt.state      = ATTEMPT_FREE;
+    attempt.generation = next_generation(attempt.generation);
 }
 
 fun reset_level(adapter: *Adapter, index: usize) {
     var state: LevelState;
     state.present         = ranges.make(RECEIVE_RANGE_CAP);
-    state.acked           = ranges.make(send_range_cap(adapter));
+    state.acked           = ranges.make(ranges.SPILL_CAPACITY);
     adapter.levels[index] = state;
 }
 
@@ -1455,6 +1508,8 @@ fun init_base(adapter: *Adapter, config: Config, storage: Storage) bool {
     adapter.start_pending        = false;
     adapter.transition_active    = false;
     adapter.destroyed            = false;
+    adapter.send_window          = 0;
+    adapter.receive_window       = 0;
     adapter.initialized          = true;
     ret true;
 }
@@ -1507,11 +1562,7 @@ pub fun abandon_core(adapter: *Adapter, source: u64) bool {
     if (!adapter_valid(adapter) || source == 0 ||
         adapter.core_lease != source || adapter.transition_active ||
         adapter.event_active) { ret false; }
-    var i: usize = 0;
-    for (i < adapter.storage.attempt_capacity) {
-        if (adapter.storage.attempts[i].state != ATTEMPT_FREE) { ret false; }
-        i = i + 1;
-    }
+    if (live_attempt(adapter, 0) != NO_ATTEMPT) { ret false; }
     adapter.core_lease = 0;
     ret true;
 }
@@ -1522,11 +1573,7 @@ pub fun abandon_core(adapter: *Adapter, source: u64) bool {
 pub fun abandon_initialization(adapter: *Adapter) bool {
     if (!adapter_valid(adapter) || adapter.core_lease != 0 ||
         adapter.transition_active || adapter.event_active) { ret false; }
-    var i: usize = 0;
-    for (i < adapter.storage.attempt_capacity) {
-        if (adapter.storage.attempts[i].state != ATTEMPT_FREE) { ret false; }
-        i = i + 1;
-    }
+    if (live_attempt(adapter, 0) != NO_ATTEMPT) { ret false; }
     if (tls_bound(adapter) && adapter.tls_started && !tls_api_destroy(adapter)) {
         ret false;
     }
@@ -1797,11 +1844,38 @@ fun resume(adapter: *Adapter, now_ns: u64) ProviderResult {
     ret provider_result(STATUS_OK, 0);
 }
 
-fun receive_bounds(adapter: *Adapter, level: Level, offset: u64,
-    length: usize) bool {
-    if (!valid_level(level) || offset > adapter.config.max_crypto_per_level::u64 ||
-        length > adapter.config.max_crypto_per_level) { ret false; }
-    ret length::u64 <= adapter.config.max_crypto_per_level::u64 - offset;
+# how much of a message longer than max_crypto_per_level the tls engine may
+# still be owed at `level`. it is owed one only once it said so: a client, the
+# server's certificates, and a server, those of a client it asked for them.
+# both come under handshake keys, so a client hello, which anyone can send from
+# any address, never counts
+fun message_owed(adapter: *Adapter, level: Level) u64 {
+    if (!tls_bound(adapter) || adapter.tls_finished || adapter.handshake_complete ||
+        level != HANDSHAKE) { ret 0; }
+    var limits: tls_config.Limits;
+    var unread: usize = 0;
+    if (adapter.tls_role == SERVER) {
+        val engine: *tls_server_api.Handshake = adapter.tls_server;
+        if (!engine.client_auth_required) { ret 0; }
+        limits = engine.config.limits;
+        unread = engine.input_len - engine.input_read;
+    }
+    or {
+        val engine: *tls_client_api.Handshake = adapter.tls_client;
+        limits = engine.config.limits;
+        unread = engine.input_len - engine.input_read;
+    }
+    val longest: usize = tls_config.certificate_message_bytes(limits);
+    if (unread >= longest) { ret 0; }
+    ret (longest - unread)::u64;
+}
+
+# rfc 9000 7.5: how far past the contiguous prefix a level stores bytes. what
+# the prefix itself comes to is for the tls engine to bound, message by message
+fun receive_room(adapter: *Adapter, level: Level) u64 {
+    var owed: u64 = message_owed(adapter, level);
+    if (owed > adapter.receive_window) { owed = adapter.receive_window; }
+    ret adapter.config.max_crypto_per_level::u64 + owed;
 }
 
 pub fun receive(adapter: *Adapter, level: Level, offset: u64, data: *u8,
@@ -1810,14 +1884,20 @@ pub fun receive(adapter: *Adapter, level: Level, offset: u64, data: *u8,
         ownership.ZERO_FORBIDDEN);
     if (!adapter_valid(adapter) || adapter.transition_active ||
         adapter.core_lease != 0 || !adapter.started ||
-        adapter.closing || adapter.event_active || !input.valid ||
-        !borrowed_disjoint(adapter, input) || !valid_level(level)) { ret failed(ERROR_STATE); }
-    # rfc 9000 7.5: bytes past what a level buffers are the peer's to answer for
-    if (!receive_bounds(adapter, level, offset, length)) { ret failed(ERROR_LIMIT); }
+        adapter.closing || (adapter.event_active && !adapter.event_deferred) ||
+        !input.valid || !borrowed_disjoint(adapter, input) || !valid_level(level)) {
+        ret failed(ERROR_STATE);
+    }
+    # rfc 9000 19.6: no stream of crypto bytes goes past this
+    if (offset > MAX_CRYPTO_OFFSET || length::u64 > MAX_CRYPTO_OFFSET - offset) {
+        ret failed(ERROR_OFFSET);
+    }
     val state: *LevelState = ?adapter.levels[level_index(level)];
     if (state.discarded) { ret adapter_result(STATUS_OK, ERROR_NONE, 0, length); }
     val begin: u64 = state.receive_contiguous;
     val end:   u64 = offset + length::u64;
+    # bytes past what a level buffers are the peer's to answer for
+    if (end > begin && end - begin > receive_room(adapter, level)) { ret failed(ERROR_LIMIT); }
     # bytes the provider already has were checked when they arrived
     var start: u64 = offset;
     if (start < begin) { start = begin; }
@@ -1846,11 +1926,12 @@ pub fun receive(adapter: *Adapter, level: Level, offset: u64, data: *u8,
     }
     val contiguous: u64 = ranges.covered_from(?state.present, begin);
     if (contiguous <= begin) { ret adapter_result(STATUS_MORE, ERROR_NONE, 0, length); }
-    # while the provider waits for memory the bytes stay stored, and poll feeds
-    # every level in order once it resumes
-    if (adapter.waiting) { ret adapter_result(STATUS_OK, ERROR_NONE, 0, length); }
+    # while the provider waits for memory, or for its last event to be taken
+    # whole, the bytes stay stored, and poll feeds every level in order after
+    if (adapter.event_active) { adapter.waiting = true; }
+    if (adapter.waiting)      { ret adapter_result(STATUS_OK, ERROR_NONE, 0, length); }
     val fed: ProviderResult = feed_level(adapter, level, now_ns);
-    if (fed.status == STATUS_WAITING) {
+    if (fed.status == STATUS_WAITING || fed.status == STATUS_BLOCKED) {
         adapter.waiting = true;
         ret adapter_result(STATUS_OK, ERROR_NONE, 0, length);
     }
@@ -1890,11 +1971,9 @@ fun valid_event(adapter: *Adapter, event: *ProviderEvent) bool {
         if (!valid_level(event.level) ||
             !borrowed_disjoint(adapter, ownership.bytes(event.data.data,
             event.data.length, ownership.ZERO_FORBIDDEN)) ||
-            event.data.length > adapter.config.max_event_data ||
             event.offset != adapter.levels[level_index(event.level)].send_length ||
-            !receive_bounds(adapter, event.level, event.offset, event.data.length)) {
-            ret false;
-        }
+            event.offset > MAX_CRYPTO_OFFSET ||
+            event.data.length::u64 > MAX_CRYPTO_OFFSET - event.offset) { ret false; }
     }
     if (event.kind == EVENT_TRAFFIC_SECRET && !valid_secret_event(adapter, event)) {
         ret false;
@@ -1979,17 +2058,15 @@ pub fun next_event(adapter: *Adapter) Event {
         }
         or {
             adapter.transition_active = true;
-            val before:   Adapter = @adapter;
-            val rejected: bool    = adapter.protocol.complete_event(
-                adapter.protocol.context,
+            val before: Adapter = @adapter;
+            adapter.protocol.complete_event(adapter.protocol.context,
                 adapter.protocol.secret_context, event.token, false);
-            if (!callback_intact(adapter, ?before) || !rejected) {
-                result.provider_error = PROVIDER_BINDING_EVENT;
-            }
+            callback_intact(adapter, ?before);
         }
-        adapter.closing = true;
-        result.status   = STATUS_ERROR;
-        result.error    = ERROR_EVENT;
+        adapter.closing       = true;
+        result.status         = STATUS_ERROR;
+        result.error          = ERROR_EVENT;
+        result.provider_error = PROVIDER_BINDING_EVENT;
         ret result;
     }
     adapter.event            = event;
@@ -2025,35 +2102,97 @@ fun event_matches(adapter: *Adapter, token: EventToken) bool {
         token.provider_token == adapter.event.token;
 }
 
-fun append_crypto(adapter: *Adapter, event: *ProviderEvent) bool {
-    val state: *LevelState   = ?adapter.levels[level_index(event.level)];
-    var from:  ranges.Source = source(adapter, supply.SEND);
-    if (state.discarded) {
-        state.send_length = event.offset + event.data.length::u64;
-        state.send_acked  = state.send_length;
-        ret true;
-    }
-    if (!chunks.ensure_span(?state.send, ?from, event.offset, event.data.length)) {
-        ret false;
-    }
-    chunks.write(?state.send, event.offset, event.data.data, event.data.length);
-    state.send_length = event.offset + event.data.length::u64;
-    ret true;
+# lets crypto bytes go past max_crypto_per_level at a level, as far as the
+# connection has room for them. none do until this is called
+# ---
+# source:  the core that holds the adapter
+# send:    bytes all levels together may hold unacknowledged past their own
+#          share. what a flight has past that waits in the provider, and is taken
+#          up as the peer acknowledges what went before
+# receive: bytes a level may hold past a gap, beside its own share, of a message
+#          the tls engine is owed
+# ret:     whether a flight that waited has room to go on
+pub fun allow_scoped(adapter: *Adapter, source: u64, send: u64, receive: u64) bool {
+    if (!adapter_valid(adapter) || source == 0 || adapter.core_lease != source) { ret false; }
+    adapter.send_window    = send;
+    adapter.receive_window = receive;
+    ret adapter.event_active && adapter.event_deferred &&
+        send_room(adapter, ?adapter.levels[level_index(adapter.event.level)]) > 0;
 }
 
-fun rollback_crypto(adapter: *Adapter, event: *ProviderEvent) {
-    val state: *LevelState   = ?adapter.levels[level_index(event.level)];
+# the unacknowledged bytes a level holds past its own share
+fun past_share(adapter: *Adapter, state: *LevelState) u64 {
+    val own:  u64 = adapter.config.max_crypto_per_level::u64;
+    val held: u64 = state.send_length - state.send_acked;
+    if (held <= own) { ret 0; }
+    ret held - own;
+}
+
+# the unacknowledged crypto bytes held in the room allow_scoped gives
+# ---
+# ret: the bytes past each level's own share, summed over the levels
+pub fun send_shared(adapter: *Adapter) u64 {
+    if (!adapter_valid(adapter)) { ret 0; }
+    var held: u64   = 0;
+    var i:    usize = 0;
+    for (i < 4) {
+        held = held + past_share(adapter, ?adapter.levels[i]);
+        i    = i + 1;
+    }
+    ret held;
+}
+
+# the bytes a level may take: what is left of its own share, and of the room
+# all levels have together
+fun send_room(adapter: *Adapter, state: *LevelState) u64 {
+    val own:    u64 = adapter.config.max_crypto_per_level::u64;
+    val held:   u64 = state.send_length - state.send_acked;
+    val shared: u64 = send_shared(adapter);
+    var room:   u64 = 0;
+    if (held < own)                   { room = own - held; }
+    if (shared < adapter.send_window) { room = room + adapter.send_window - shared; }
+    ret room;
+}
+
+# whether the next attempt has a place without storage taken for it
+# ---
+# ret: false where preparing one has to take a chunk first
+pub fun attempt_ready(adapter: *Adapter) bool {
+    if (!adapter_valid(adapter)) { ret false; }
+    val index: usize = free_attempt(adapter);
+    val lent:  usize = adapter.storage.attempt_capacity;
+    ret index < lent ||
+        flight.has_room[Attempt](?adapter.more_attempts, (index - lent)::u64);
+}
+
+# stores as much of a crypto event as there is room for, after what was stored
+# of it before. false while some of it is left
+fun append_crypto(adapter: *Adapter, event: *ProviderEvent) bool {
+    val state: *LevelState = ?adapter.levels[level_index(event.level)];
+    val end:   u64         = event.offset + event.data.length::u64;
+    if (state.discarded) {
+        state.send_length = end;
+        state.send_acked  = end;
+        ret true;
+    }
     var from:  ranges.Source = source(adapter, supply.SEND);
-    # chunks that begin at or above the old end held only the rolled back bytes
-    chunks.release_from(?state.send, ?from,
-        chunks.number_of(event.offset + supply.BYTES::u64 - 1));
-    state.send_length = event.offset;
+    var limit: u64           = state.send_length + send_room(adapter, state);
+    if (limit > end) { limit = end; }
+    for (state.send_length < limit) {
+        val at: u64 = state.send_length;
+        if (chunks.ensure(?state.send, ?from, at) == nil) { ret false; }
+        var span: u64 = chunks.room(at);
+        if (span > limit - at) { span = limit - at; }
+        chunks.write(?state.send, at, ?event.data.data[(at - event.offset)::usize], span::usize);
+        state.send_length = at + span;
+    }
+    ret state.send_length == end;
 }
 
 pub fun complete_event(adapter: *Adapter, token: EventToken, accepted: bool) Result {
     if (!event_matches(adapter, token)) { ret failed(ERROR_TOKEN); }
     val event: ProviderEvent = adapter.event;
-    # bytes with no storage yet wait, and next_event offers the event again
+    # bytes with no room yet wait, and next_event offers the event again
     if (accepted && event.kind == EVENT_CRYPTO && !append_crypto(adapter, ?event)) {
         adapter.event_deferred = true;
         var blocked: Result = failed(ERROR_STORAGE);
@@ -2072,9 +2211,6 @@ pub fun complete_event(adapter: *Adapter, token: EventToken, accepted: bool) Res
         if (!callback_intact(adapter, ?before)) { completed = false; }
     }
     if (!completed) {
-        if (accepted && event.kind == EVENT_CRYPTO) {
-            rollback_crypto(adapter, ?event);
-        }
         adapter.closing = true;
         ret provider_failed(PROVIDER_BINDING_EVENT);
     }
@@ -2104,28 +2240,44 @@ pub fun complete_event(adapter: *Adapter, token: EventToken, accepted: bool) Res
     ret adapter_result(STATUS_OK, ERROR_NONE, 0, 0);
 }
 
-# the free attempt the next claim takes, or the capacity when none is free
+# the index the next claim takes: a free one of those lent, or the next past
+# them, which takes storage
 fun free_attempt(adapter: *Adapter) usize {
+    val lent:   usize = adapter.storage.attempt_capacity;
     var offset: usize = 0;
-    for (offset < adapter.storage.attempt_capacity) {
-        val i: usize = (adapter.next_attempt + offset) % adapter.storage.attempt_capacity;
+    for (offset < lent) {
+        val i: usize = (adapter.next_attempt + offset) % lent;
         if (adapter.storage.attempts[i].state == ATTEMPT_FREE) { ret i; }
         offset = offset + 1;
     }
-    ret adapter.storage.attempt_capacity;
+    ret lent + adapter.next_attempt;
+}
+
+# the attempt at a free index, or nil when there is no storage for it
+fun claim_attempt(adapter: *Adapter, index: usize) *Attempt {
+    val lent: usize = adapter.storage.attempt_capacity;
+    if (index < lent) {
+        adapter.next_attempt = adapter.next_attempt + 1;
+        ret ?adapter.storage.attempts[index];
+    }
+    val key:  u64           = (index - lent)::u64;
+    var from: ranges.Source = source(adapter, supply.SEND);
+    if (!flight.make_room[Attempt](?adapter.more_attempts, ?from, key)) { ret nil; }
+    adapter.next_attempt = adapter.next_attempt + 1;
+    var empty: Attempt;
+    ret flight.put[Attempt](?adapter.more_attempts, key, empty);
 }
 
 # the end of the live attempt at `level` covering `offset`, or `offset`
 fun inflight_end(adapter: *Adapter, level: Level, offset: u64) u64 {
-    var i: usize = 0;
-    for (i < adapter.storage.attempt_capacity) {
-        val attempt: *Attempt = ?adapter.storage.attempts[i];
-        if (attempt.state != ATTEMPT_FREE && attempt.level == level &&
-            attempt.length > 0 && attempt.offset <= offset &&
+    var i: usize = live_attempt(adapter, 0);
+    for (i != NO_ATTEMPT) {
+        val attempt: *Attempt = attempt_at(adapter, i);
+        if (attempt.level == level && attempt.length > 0 && attempt.offset <= offset &&
             offset < attempt.offset + attempt.length::u64) {
             ret attempt.offset + attempt.length::u64;
         }
-        i = i + 1;
+        i = live_attempt(adapter, i + 1);
     }
     ret offset;
 }
@@ -2133,14 +2285,12 @@ fun inflight_end(adapter: *Adapter, level: Level, offset: u64) u64 {
 # the nearest start of a live attempt at `level` after `offset`, capped at `limit`
 fun next_inflight_start(adapter: *Adapter, level: Level, offset: u64, limit: u64) u64 {
     var nearest: u64   = limit;
-    var i:       usize = 0;
-    for (i < adapter.storage.attempt_capacity) {
-        val attempt: *Attempt = ?adapter.storage.attempts[i];
-        if (attempt.state != ATTEMPT_FREE && attempt.level == level &&
-            attempt.length > 0 && attempt.offset > offset && attempt.offset < nearest) {
-            nearest = attempt.offset;
-        }
-        i = i + 1;
+    var i:       usize = live_attempt(adapter, 0);
+    for (i != NO_ATTEMPT) {
+        val attempt: *Attempt = attempt_at(adapter, i);
+        if (attempt.level == level && attempt.length > 0 && attempt.offset > offset &&
+            attempt.offset < nearest) { nearest = attempt.offset; }
+        i = live_attempt(adapter, i + 1);
     }
     ret nearest;
 }
@@ -2163,12 +2313,10 @@ fun select_attempt(adapter: *Adapter, level: Level, maximum: usize,
     val length: u64         = state.send_length;
     var cursor: u64         = ranges.gap_start(?state.acked, state.send_acked, length);
     if (!probe) {
-        var hops: usize = 0;
-        for (cursor < length && hops <= adapter.storage.attempt_capacity) {
+        for (cursor < length) {
             val covered: u64 = inflight_end(adapter, level, cursor);
             if (covered == cursor) { brk; }
             cursor = ranges.gap_start(?state.acked, covered, length);
-            hops   = hops + 1;
         }
     }
     if (cursor >= length) {
@@ -2186,15 +2334,14 @@ fun select_attempt(adapter: *Adapter, level: Level, maximum: usize,
         ret result;
     }
     @index = free_attempt(adapter);
-    if (@index == adapter.storage.attempt_capacity) {
-        result.status = STATUS_BLOCKED;
-        result.error  = ERROR_LIMIT;
-        ret result;
+    # one past those lent is new each time
+    var generation: u64 = 1;
+    if (@index < adapter.storage.attempt_capacity) {
+        generation = next_generation(adapter.storage.attempts[@index].generation);
     }
-    val attempt: *Attempt = ?adapter.storage.attempts[@index];
     result.status = STATUS_OK;
     result.token  = AttemptToken{source: adapter.config.source, index: @index,
-        generation: next_generation(attempt.generation)};
+        generation: generation};
     result.level  = level;
     result.offset = cursor;
     result.data   = View{data: ?slot.chunk.data[(cursor % supply.BYTES::u64)::usize],
@@ -2215,14 +2362,19 @@ fun prepare_attempt(adapter: *Adapter, level: Level, maximum: usize,
     if (result.status != STATUS_OK) { ret result; }
     val state:   *LevelState  = ?adapter.levels[level_index(level)];
     val slot:    *chunks.Slot = chunks.find(?state.send, chunks.number_of(result.offset));
-    val attempt: *Attempt     = ?adapter.storage.attempts[index];
-    adapter.next_attempt = (index + 1) % adapter.storage.attempt_capacity;
-    attempt.generation   = result.token.generation;
-    attempt.offset       = result.offset;
-    attempt.length       = result.data.length;
-    attempt.chunk        = slot.chunk.ref;
-    attempt.level        = level;
-    attempt.state        = ATTEMPT_PREPARED;
+    val attempt: *Attempt     = claim_attempt(adapter, index);
+    if (attempt == nil) {
+        var refused: Prepared;
+        refused.status = STATUS_BLOCKED;
+        refused.error  = ERROR_STORAGE;
+        ret refused;
+    }
+    attempt.generation = result.token.generation;
+    attempt.offset     = result.offset;
+    attempt.length     = result.data.length;
+    attempt.chunk      = slot.chunk.ref;
+    attempt.level      = level;
+    attempt.state      = ATTEMPT_PREPARED;
     ret result;
 }
 
@@ -2237,27 +2389,26 @@ pub fun prepare_probe(adapter: *Adapter, level: Level,
 
 fun attempt_for(adapter: *Adapter, token: AttemptToken) *Attempt {
     if (!adapter_valid(adapter) || adapter.transition_active ||
-        adapter.core_lease != 0 ||
-        token.source != adapter.config.source ||
-        token.index >= adapter.storage.attempt_capacity) { ret nil; }
-    val attempt: *Attempt = ?adapter.storage.attempts[token.index];
-    if (attempt.state == ATTEMPT_FREE || attempt.generation != token.generation) { ret nil; }
+        adapter.core_lease != 0 || token.source != adapter.config.source) { ret nil; }
+    val attempt: *Attempt = attempt_at(adapter, token.index);
+    if (attempt == nil || attempt.state == ATTEMPT_FREE ||
+        attempt.generation != token.generation) { ret nil; }
     ret attempt;
 }
 
 # frees an attempt, settling the chunk a published one retained. acknowledged
 # bytes above the acknowledged prefix are recorded, and a refused record only
 # means they are sent again
-fun release_attempt(adapter: *Adapter, attempt: *Attempt, acked: bool) {
-    val state: *LevelState = ?adapter.levels[level_index(attempt.level)];
+fun release_attempt(adapter: *Adapter, index: usize, acked: bool) {
+    val attempt: *Attempt    = attempt_at(adapter, index);
+    val state:   *LevelState = ?adapter.levels[level_index(attempt.level)];
     if (attempt.state == ATTEMPT_PUBLISHED && attempt.length > 0) {
         supply.settle(adapter.storage.chunks, attempt.chunk);
     }
     var start: u64 = attempt.offset;
     val end:   u64 = attempt.offset + attempt.length::u64;
     if (start < state.send_acked) { start = state.send_acked; }
-    attempt.state      = ATTEMPT_FREE;
-    attempt.generation = next_generation(attempt.generation);
+    free_attempt_at(adapter, index);
     if (!acked || start >= end) { ret; }
     var from: ranges.Source = source(adapter, supply.SEND);
     ranges.insert(?state.acked, start, end, ?from);
@@ -2271,7 +2422,7 @@ fun release_attempt(adapter: *Adapter, attempt: *Attempt, acked: bool) {
 pub fun cancel_prepared(adapter: *Adapter, token: AttemptToken) Result {
     val attempt: *Attempt = attempt_for(adapter, token);
     if (attempt == nil || attempt.state != ATTEMPT_PREPARED) { ret failed(ERROR_TOKEN); }
-    release_attempt(adapter, attempt, false);
+    release_attempt(adapter, token.index, false);
     ret adapter_result(STATUS_OK, ERROR_NONE, 0, 0);
 }
 
@@ -2300,23 +2451,22 @@ pub fun on_terminal(adapter: *Adapter, token: AttemptToken, terminal: u8) Result
         (terminal != TERMINAL_ACKED && terminal != TERMINAL_LOST)) {
         ret failed(ERROR_TOKEN);
     }
-    release_attempt(adapter, attempt, terminal == TERMINAL_ACKED);
+    release_attempt(adapter, token.index, terminal == TERMINAL_ACKED);
     ret adapter_result(STATUS_OK, ERROR_NONE, 0, 0);
 }
 
 # drops everything a level holds, settling what its live attempts retained
 fun clear_level(adapter: *Adapter, level: Level) {
-    var i: usize = 0;
-    for (i < adapter.storage.attempt_capacity) {
-        val attempt: *Attempt = ?adapter.storage.attempts[i];
-        if (attempt.state != ATTEMPT_FREE && attempt.level == level) {
+    var i: usize = live_attempt(adapter, 0);
+    for (i != NO_ATTEMPT) {
+        val attempt: *Attempt = attempt_at(adapter, i);
+        if (attempt.level == level) {
             if (attempt.state == ATTEMPT_PUBLISHED && attempt.length > 0) {
                 supply.settle(adapter.storage.chunks, attempt.chunk);
             }
-            attempt.state      = ATTEMPT_FREE;
-            attempt.generation = next_generation(attempt.generation);
+            free_attempt_at(adapter, i);
         }
-        i = i + 1;
+        i = live_attempt(adapter, i + 1);
     }
     release_level(adapter, level_index(level));
 }
@@ -2398,12 +2548,25 @@ pub fun on_version_negotiation(adapter: *Adapter, version: u32,
 pub fun poll(adapter: *Adapter, now_ns: u64) Result {
     if (!adapter_valid(adapter) || adapter.transition_active ||
         adapter.core_lease != 0 || !adapter.started || adapter.closing ||
-        adapter.event_active) { ret failed(ERROR_STATE); }
+        (adapter.event_active && !adapter.event_deferred)) { ret failed(ERROR_STATE); }
+    # the provider has nothing more to give before its event is taken whole, but
+    # the time it has does not stop
+    if (adapter.event_active) {
+        if (tls_bound(adapter) && !tls_time(adapter, now_ns)) {
+            adapter.closing = true;
+            ret provider_failed(adapter.tls_error);
+        }
+        ret adapter_result(STATUS_MORE, ERROR_NONE, 0, 0);
+    }
     var provider: ProviderResult;
     if (adapter.waiting) {
         provider = resume(adapter, now_ns);
         if (provider.status == STATUS_WAITING) {
             ret adapter_result(STATUS_WAITING, ERROR_NONE, 0, 0);
+        }
+        # it has events to take first, and is fed the rest after them
+        if (provider.status == STATUS_BLOCKED) {
+            ret adapter_result(STATUS_OK, ERROR_NONE, 0, 0);
         }
         if (provider.status != STATUS_OK) {
             adapter.closing = true;
@@ -2483,11 +2646,7 @@ pub fun destroy(adapter: *Adapter) bool {
         adapter.core_lease != 0 || adapter.destroyed || adapter.event_active) {
         ret false;
     }
-    var i: usize = 0;
-    for (i < adapter.storage.attempt_capacity) {
-        if (adapter.storage.attempts[i].state != ATTEMPT_FREE) { ret false; }
-        i = i + 1;
-    }
+    if (live_attempt(adapter, 0) != NO_ATTEMPT) { ret false; }
     var provider_destroyed: bool = false;
     if (tls_bound(adapter)) {
         provider_destroyed = tls_api_destroy(adapter);

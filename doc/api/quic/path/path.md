@@ -36,7 +36,9 @@ Uses types from [`quic.congestion.controller`](../congestion/controller.md), [`q
 | :--- | :--- |
 | [`ipv4`](#ipv4), [`ipv6`](#ipv6), [`address_equal`](#address_equal), [`same_address_without_port`](#same_address_without_port), [`endpoint_equal`](#endpoint_equal), [`default_config`](#default_config), [`initialize`](#initialize), [`selected`](#selected), [`lease_core`](#lease_core), [`release_core`](#release_core), [`find`](#find), [`confirm_handshake`](#confirm_handshake) | |
 | [`validate_address`](#validate_address) | receiving a handshake packet proves return routability on that path, and rfc 9000 14.1 pads the initials both ways, so it proves the base mtu too |
-| [`observe`](#observe), [`probe`](#probe), [`migrate`](#migrate), [`queue_challenge`](#queue_challenge), [`prepare_challenge`](#prepare_challenge), [`cancel_challenge`](#cancel_challenge), [`publish_challenge`](#publish_challenge), [`receive_response`](#receive_response), [`queue_response`](#queue_response), [`prepare_response`](#prepare_response), [`cancel_response`](#cancel_response), [`publish_response`](#publish_response) | |
+| [`observe`](#observe), [`probe`](#probe), [`migrate`](#migrate), [`queue_challenge`](#queue_challenge), [`prepare_challenge`](#prepare_challenge), [`cancel_challenge`](#cancel_challenge), [`publish_challenge`](#publish_challenge), [`receive_response`](#receive_response), [`queue_response`](#queue_response) | |
+| [`amplification_allowance`](#amplification_allowance) | the bytes a path may still send before its peer's address is proven, three times what came from it less what went to it (rfc 9000 8.1) |
+| [`prepare_response`](#prepare_response), [`cancel_response`](#cancel_response), [`publish_response`](#publish_response) | |
 | [`admit_send`](#admit_send) | whether a datagram of `bytes` may leave on `value` now |
 | [`on_packet_sent`](#on_packet_sent) | counts a datagram that leaves on `value` |
 | [`on_timeout`](#on_timeout) | |
@@ -619,6 +621,21 @@ pub fun receive_response(manager: *Manager, data: [8]u8, now_ns: u64) Validation
 ```mach
 pub fun queue_response(manager: *Manager, value: Handle, data: [8]u8) OperationResult
 ```
+
+### amplification_allowance
+
+```mach
+pub fun amplification_allowance(manager: *Manager, index: usize) u64
+```
+
+the bytes a path may still send before its peer's address is proven, three times
+what came from it less what went to it (rfc 9000 8.1)
+
+| Parameter | |
+| :--- | :--- |
+| `manager` | the paths |
+| `index` | the path's index |
+| **returns** | the bytes, all of a u64 for a client or once the address is proven, and zero for a failed path |
 
 ### prepare_response
 

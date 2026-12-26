@@ -961,6 +961,84 @@ test core__bad_certificate_reaches_connection_close_unflattened {
     ret 0;
 }
 
+# the provider hands over an event that breaks its contract while a packet is
+# being made. the close leaves in that same call, with the reason beside it
+test core__a_handshake_that_fails_in_generate_sends_its_close_in_that_call {
+    var fixture: Fixture;
+    if (!initialize(?fixture, transport.CLIENT, true, 1)) { ret 1; }
+    var output: [1200]u8;
+    if (core.generate(?fixture.engine, ?fixture.secrets, ?output[0], 1200,
+        2).status != transport.STATUS_OK) { ret 2; }
+    # crypto data at an offset that was sent already
+    var broken: Scripted = Scripted{kind: handshake.EVENT_CRYPTO,
+        level: handshake.INITIAL, disposition: 0};
+    fixture.provider.script       = ?broken;
+    fixture.provider.script_count = 1;
+    core.storage_ready(?fixture.engine);
+    if (!core.pending_output(?fixture.engine, ?fixture.secrets, 3)) { ret 3; }
+    val closed: transport.CoreDatagram = core.generate(?fixture.engine,
+        ?fixture.secrets, ?output[0], 1200, 3);
+    if (closed.status != transport.STATUS_OK || closed.count == 0 ||
+        closed.state != transport.CLOSING || closed.error != core.INTERNAL_ERROR ||
+        closed.provider_error != handshake.PROVIDER_BINDING_EVENT) { ret 4; }
+    val seen: core.Snapshot = core.snapshot(?fixture.engine);
+    if (!seen.closing || seen.close_error != core.INTERNAL_ERROR ||
+        seen.provider_error != handshake.PROVIDER_BINDING_EVENT ||
+        fixture.engine.close_transmissions != 1) { ret 5; }
+    if (core.generate(?fixture.engine, ?fixture.secrets, ?output[0], 1200,
+        4).status != transport.STATUS_CLOSED) { ret 6; }
+    ret 0;
+}
+
+# a client's initial packet with one byte of crypto data at `offset`, padded to
+# the 1200 bytes a server reads
+#[testing]
+fun receive_crypto(fixture: *Fixture, number: u64, offset: u64, now_ns: u64) transport.CoreResult {
+    var value: packet.Packet;
+    value.header.kind              = packet.PACKET_INITIAL;
+    value.header.version           = packet.VERSION_1;
+    value.header.destination       = fixture.engine.config.initial_secret_destination;
+    value.header.source            = connection_id(21);
+    value.header.packet_number     = number;
+    value.header.packet_number_len = 4;
+    var datagram: [1200]u8;
+    var builder:  binary.Builder               = binary.builder(?datagram[0], 1200, binary.BIG);
+    val header:   packet.ProtectedHeaderResult = packet.encode_protected_header(
+        ?builder, ?value, 1154 + 16, packet.default_limits());
+    memory.fill[u8](?datagram[header.count], 0, 1154);
+    var byte:   [1]u8;
+    var crypto: frame.Frame;
+    crypto.kind   = frame.CRYPTO;
+    crypto.offset = offset;
+    crypto.data   = packet.Span{data: ?byte[0], len: 1};
+    var frames: binary.Builder = binary.builder(?datagram[header.count], 1154, binary.BIG);
+    frame.encode(?frames, ?crypto, frame.default_limits());
+    val sealed: protection.Result = protection.seal_packet(
+        ?fixture.secrets.initial_keys.client, number,
+        contracts.Buffer{data: ?datagram[0], capacity: 1200}, header.count,
+        header.packet_number_offset, 1154);
+    var input: transport.CoreInput = transport.CoreInput{
+        local: fixture.engine.config.local, peer: fixture.engine.config.peer,
+        data:  ?datagram[0], length: sealed.written, received_at_ns: now_ns, ecn: 0
+    };
+    ret core.receive(?fixture.engine, ?fixture.secrets, ?input);
+}
+
+# the fixture's levels hold 64 bytes
+test core__crypto_past_what_a_level_buffers_closes_with_crypto_buffer_exceeded {
+    var fixture: Fixture;
+    if (!initialize(?fixture, transport.SERVER, true, 1))                 { ret 1; }
+    if (receive_crypto(?fixture, 0, 63, 2).status != transport.STATUS_OK) { ret 2; }
+    val refused: transport.CoreResult = receive_crypto(?fixture, 1, 64, 3);
+    if (refused.status != transport.STATUS_ERROR ||
+        refused.error != core.CRYPTO_BUFFER_EXCEEDED ||
+        core.snapshot(?fixture.engine).close_error != core.CRYPTO_BUFFER_EXCEEDED) { ret 3; }
+    var output: [1200]u8;
+    if (core.generate(?fixture.engine, ?fixture.secrets, ?output[0], 1200,
+        4).status != transport.STATUS_OK || fixture.engine.close_transmissions != 1) { ret 4; }
+    ret 0;
+}
+
 # leaves a frame full of non-zero words for the next call to reuse, so a field
 # an incomplete literal never named shows up as residue rather than zero
 #[testing]

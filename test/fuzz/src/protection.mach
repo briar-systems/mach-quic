@@ -50,6 +50,14 @@ fun setup() bool {
     ret true;
 }
 
+fun reveal(destination: *u8, source: *^u8, length: usize) {
+    var i: usize = 0;
+    for (i < length) {
+        destination[i] = source[i]:>u8;
+        i              = i + 1;
+    }
+}
+
 # open the packet, and when it opens, check what it published and seal it back
 fun open_one(keys: *protection.KeySet, expected: u64, data: *u8, len: usize, offset: usize,
     outcome: *u64) bool {
@@ -71,10 +79,15 @@ fun open_one(keys: *protection.KeySet, expected: u64, data: *u8, len: usize, off
         if (header[i] != data[i]) { ret false; }
         i = i + 1;
     }
+    i = 0;
+    for (i < header_len) {
+        sealed[i] = header[i];
+        i         = i + 1;
+    }
+    reveal(?sealed[header_len], ?plain[0], opened.written);
     val resealed: protection.Result = protection.seal_packet(keys, opened.packet_number,
-        contracts.Bytes{data: ?header[0], len: header_len}, offset,
-        contracts.SecretBytes{data: ?plain[0], len: opened.written},
-        contracts.Buffer{data: ?sealed[0], capacity: SCRATCH});
+        contracts.Buffer{data: ?sealed[0], capacity: SCRATCH}, header_len, offset,
+        opened.written);
     if (resealed.error != protection.OK || resealed.written != len) { ret false; }
     i = 0;
     for (i < len) {

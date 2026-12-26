@@ -490,7 +490,9 @@ handshake completion, and terminal alerts. Each borrowed event remains provider
 owned until `complete_event`. Each prepared CRYPTO range is cancelled or
 published, then remains recovery-owned until ACK, loss, key discard, Retry, or
 terminal connection drain. `poll` lets an asynchronous provider advance without
-inventing network input. Retry and Version Negotiation are explicit provider
+inventing network input. A CRYPTO event may be of any length. What of it finds no
+room yet is kept as the borrowed event, and goes on as the peer acknowledges the
+rest or as chunks come back. Retry and Version Negotiation are explicit provider
 restart events rather than implicit fallback behavior.
 
 `connection.handshake.initialize_tls_client` binds a caller-owned
@@ -547,6 +549,23 @@ ownership. A UDP or application driver owns the stable `Core` and `Secrets`
 records and serializes those calls. This direct split is intentional: the driver's protocol
 context is typed for exactly this reason, because a generic public context
 cannot erase secret-welded state.
+
+What the handshake holds has no size of its own to configure:
+
+- What this side sends, a certificate chain of any length above all, shares the
+  room for stream data: twice the congestion window, up to `Config.send_max_data`.
+  Each level may always hold 4 KiB of it, whatever the streams hold.
+- What the peer sends is bounded past the contiguous offset, by 4 KiB a level. Only
+  while its certificates are owed, to a client or to a server that asks for them,
+  does the Handshake level take as much more as the TLS engine takes for one
+  certificate message, within `Config.receive_max_data`. More closes the connection
+  with CRYPTO_BUFFER_EXCEEDED. What is contiguous goes to the TLS engine, whose
+  message limits bound the whole.
+
+A handshake that fails closes the connection, and the close is sent at every level
+the peer may have keys for (RFC 9000 10.2.3). `connection.core.snapshot` names the
+wire code in `close_error` and the TLS engine's own reason in `provider_error`. The
+`generate` call that sends the close carries both too.
 
 The adapter contract is covered by deterministic simulated providers and the real
 `mach-tls` client provider. Client CRYPTO ownership, loss, Retry, Version
@@ -618,7 +637,7 @@ handshake has handed everything over, the adapter moves tls's established
 core out of the engine and the engine holds no memory.
 
 Memory per connection is measured two ways, and tests pin the chunks it holds.
-The fixed records are `assembly.Storage` at 8,328 bytes and `Connection` at 12,272,
+The fixed records are `assembly.Storage` at 7,784 bytes and `Connection` at 8,824,
 which includes tls's established core and the expanded 1-RTT key contexts
 (2,288 bytes to send, 4,784 to receive). On a live connection that has gone
 idle, an established connection with no streams holds no chunks at all, and
@@ -647,9 +666,9 @@ while 64 KiB crosses it and the receiving end five (four on the send lane, one
 on the receive lane): a record block, the owner table, one packet history and
 the attempt block while packets are in flight, plus the data. A NEW_TOKEN holds a chunk only while it waits, on the server until it is
 acknowledged and on the client until the owner takes it. The scratch pair is paid once per
-pump, not per connection. During the handshake the dialer holds at most six
-send-lane chunks and 8,704 tls bytes after any call, and the listener seven and
-18,944. Those chunks include one secret chunk for each handshake level whose
+pump, not per connection. During a handshake with short certificate chains the dialer holds at most five
+send-lane chunks and 8,704 tls bytes after any call, and the listener eight and
+18,944. A longer chain takes chunks for its bytes in flight. Those chunks include one secret chunk for each handshake level whose
 keys are live, given back when that level's keys are discarded. The caller's
 `mach-tls` handshake record, 6,424 bytes for a client and 6,224 for a server, must stay put until `assembly.tls_released(c)`. From then
 the connection never refers to it again and it may be initialized for another

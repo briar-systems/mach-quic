@@ -52,7 +52,8 @@ Uses types from [`quic.connection.cid`](cid.md), [`quic.connection.core`](core.m
 | Name | Type | Value | |
 | :--- | :--- | :--- | :--- |
 | `MAX_UDP_PAYLOAD` | `usize` | `scratch_api.PAYLOAD` | the largest UDP payload a connection handles, which its scratch is sized for |
-| `CRYPTO_PER_LEVEL` | `usize` | `4096` | crypto bytes a level may carry, each level holding at most one chunk |
+| `CRYPTO_PER_LEVEL` | `usize` | `4096` | the crypto bytes a level holds whatever the rest of the connection holds, at most a chunk |
+| `CRYPTO_ATTEMPTS` | `usize` | `5` | the crypto packets in flight recorded in place |
 | `H3_CRITICAL_STREAMS_PER_PEER` | `usize` | `3` |  |
 | `H3_REQUEST_STREAMS` | `usize` | `8` |  |
 | `STREAM_CAPACITY` | `usize` | `(H3_REQUEST_STREAMS + H3_CRITICAL_STREAMS_PER_PEER) * 2` | the streams default_config lets a connection hold open at once, which is what it offers its peer and as many of its own, and the most Config.stream_capacity may be |
@@ -249,7 +250,7 @@ pub rec Storage {
     supported_versions:       [2]u32;
     close_reason:             [256]u8;
     ack_application:          [32]quic.recovery.ack.Range;
-    crypto_attempts:          [8]quic.connection.handshake.Attempt;
+    crypto_attempts:          [CRYPTO_ATTEMPTS]quic.connection.handshake.Attempt;
     local_cids:               [CONNECTION_ID_CAPACITY]quic.connection.cid.Entry;
     peer_cids:                [CONNECTION_ID_CAPACITY]quic.connection.cid.Entry;
     path_values:              [2]quic.path.path.Path;

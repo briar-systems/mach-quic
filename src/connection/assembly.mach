@@ -47,8 +47,11 @@ use std.types.size.usize;
 
 # the largest UDP payload a connection handles, which its scratch is sized for
 pub val MAX_UDP_PAYLOAD: usize = scratch_api.PAYLOAD;
-# crypto bytes a level may carry, each level holding at most one chunk
-pub val CRYPTO_PER_LEVEL:             usize = 4096;
+# the crypto bytes a level holds whatever the rest of the connection holds, at
+# most a chunk. a longer message goes further in the room for stream data
+pub val CRYPTO_PER_LEVEL: usize = 4096;
+# the crypto packets in flight recorded in place. more take a chunk
+pub val CRYPTO_ATTEMPTS:              usize = 5;
 pub val H3_CRITICAL_STREAMS_PER_PEER: usize = 3;
 pub val H3_REQUEST_STREAMS:           usize = 8;
 # the streams default_config lets a connection hold open at once, which is what
@@ -243,7 +246,7 @@ pub rec Storage {
     supported_versions:       [2]u32;
     close_reason:             [256]u8;
     ack_application:          [32]ack_api.Range;
-    crypto_attempts:          [8]handshake_api.Attempt;
+    crypto_attempts:          [CRYPTO_ATTEMPTS]handshake_api.Attempt;
     local_cids:               [CONNECTION_ID_CAPACITY]cid_api.Entry;
     peer_cids:                [CONNECTION_ID_CAPACITY]cid_api.Entry;
     path_values:              [2]path_api.Path;
@@ -630,7 +633,10 @@ val RECORDS_PER_CHUNK: usize = PACKETS_PER_CHUNK * 5 / 2;
 # a NEW_TOKEN waiting on either side holds one chunk in its direction
 val TOKEN_CHUNKS: usize = 1;
 
-# each of the four crypto levels holds its bytes and a range spill
+# each of the four crypto levels has its share of bytes and a range spill. early
+# data never carries any, so its two hold what a flight past its share takes
+# beside its bytes, which come out of send_max_data: the list of its chunks and
+# the table of its packets
 val CRYPTO_CHUNKS: usize = 4 * 2;
 
 fun chunks_for(bytes: u64) usize {
@@ -891,7 +897,7 @@ pub fun encode_parameters(config: *Config, role: transport_api.Role,
 
 fun crypto_storage(c: *Connection) handshake_api.Storage {
     ret handshake_api.Storage{attempts: ?c.storage.crypto_attempts[0],
-        attempt_capacity: 8, chunks: ?c.provider, account: ?c.account};
+        attempt_capacity: CRYPTO_ATTEMPTS, chunks: ?c.provider, account: ?c.account};
 }
 
 fun crypto_config(config: *Config) handshake_api.Config {

@@ -294,6 +294,9 @@ pub rec Snapshot {
     provider_error:         u64;
     closing:                bool;
     destroyed:              bool;
+    # what the connection closed with, this side's error or the peer's, once
+    # closing
+    close_error: u64;
 }
 ```
 
@@ -422,13 +425,15 @@ pub rec Core {
     timer_cache:            quic.transport.CoreTimer;
     initial_keys_discarded: bool;
     close_queued:           bool;
-    handshake_done_queued:  bool;
-    peer_close_received:    bool;
-    send_token_queued:      bool;
-    idle_timer_enabled:     bool;
-    initialized:            bool;
-    closing:                bool;
-    destroyed:              bool;
+    # the last level the queued close went out at, zero before the first
+    close_sent:            quic.connection.handshake.Level;
+    handshake_done_queued: bool;
+    peer_close_received:   bool;
+    send_token_queued:     bool;
+    idle_timer_enabled:    bool;
+    initialized:           bool;
+    closing:               bool;
+    destroyed:             bool;
     # owned_range for every OWNED_* index, kept current by the sites that move them
     owned: [OWNED_RANGES]quic.connection.ownership.Range;
 }
