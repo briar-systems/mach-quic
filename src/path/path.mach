@@ -93,7 +93,6 @@ pub rec Path {
     endpoint:                   Endpoint;
     received_bytes:             u64;
     sent_bytes:                 u64;
-    reserved_bytes:             u64;
     recovery_owners:            usize;
     recovery_bytes_in_flight:   u64;
     congestion:                 congestion_api.State;
@@ -107,7 +106,6 @@ pub rec Path {
     search_upper_mtu:           u16;
     mtu_probe_size:             u16;
     mtu_probe_generation:       u64;
-    mtu_datagram_generation:    u64;
     mtu_probe_losses:           u8;
     black_hole_losses:          u8;
     validation_purpose:         u8;
@@ -158,17 +156,6 @@ pub rec Response {
     valid:           bool;
 }
 
-pub rec SendReservation {
-    path_index:      usize;
-    path_generation: u64;
-    generation:      u64;
-    bytes:           u64;
-    mtu_generation:  u64;
-    mtu_probe:       bool;
-    non_probing:     bool;
-    valid:           bool;
-}
-
 pub rec Storage {
     paths:              *Path;
     path_capacity:      usize;
@@ -176,8 +163,6 @@ pub rec Storage {
     challenge_capacity: usize;
     responses:          *Response;
     response_capacity:  usize;
-    sends:              *SendReservation;
-    send_capacity:      usize;
 }
 
 pub rec Manager {
@@ -215,15 +200,6 @@ pub rec ResponseToken {
     generation:      u64;
     path_index:      usize;
     path_generation: u64;
-}
-
-pub rec SendToken {
-    source:          u64;
-    index:           usize;
-    generation:      u64;
-    path_index:      usize;
-    path_generation: u64;
-    bytes:           u64;
 }
 
 pub rec MtuToken {
@@ -294,7 +270,6 @@ pub rec PreparedResponse {
 pub rec SendResult {
     status:    u8;
     error:     u8;
-    token:     SendToken;
     allowance: u64;
 }
 
@@ -357,7 +332,6 @@ pub rec Snapshot {
     endpoint:                Endpoint;
     received_bytes:          u64;
     sent_bytes:              u64;
-    reserved_bytes:          u64;
     amplification_allowance: u64;
     current_mtu:             u16;
     next_probe_size:         u16;
@@ -477,7 +451,7 @@ fun valid_config(config: Config, storage: Storage, initial: Endpoint) bool {
         config.maximum_mtu > MAX_UDP_PAYLOAD || config.mtu_probe_step == 0) { ret false; }
     if (config.validation_timeout_factor < 3 || config.mtu_probe_attempts == 0 ||
         config.black_hole_threshold == 0) { ret false; }
-    var ranges: [4]ownership.Range;
+    var ranges: [3]ownership.Range;
     ranges[0] = ownership.array(storage.paths::*u8, storage.path_capacity,
         $size_of(Path), ownership.ZERO_FORBIDDEN);
     ranges[1] = ownership.array(storage.challenges::*u8,
@@ -486,9 +460,7 @@ fun valid_config(config: Config, storage: Storage, initial: Endpoint) bool {
     ranges[2] = ownership.array(storage.responses::*u8,
         storage.response_capacity, $size_of(Response),
         ownership.ZERO_FORBIDDEN);
-    ranges[3] = ownership.array(storage.sends::*u8, storage.send_capacity,
-        $size_of(SendReservation), ownership.ZERO_FORBIDDEN);
-    ret ownership.all_disjoint(?ranges[0], 4);
+    ret ownership.all_disjoint(?ranges[0], 3);
 }
 
 pub fun default_config(source: u64, role: u8, initial_address_validated: bool) Config {
@@ -510,7 +482,6 @@ pub fun default_config(source: u64, role: u8, initial_address_validated: bool) C
 fun reset_path(value: *Path, generation: u64) {
     value.received_bytes             = 0;
     value.sent_bytes                 = 0;
-    value.reserved_bytes             = 0;
     value.recovery_owners            = 0;
     value.recovery_bytes_in_flight   = 0;
     value.transport_valid            = false;
@@ -525,7 +496,6 @@ fun reset_path(value: *Path, generation: u64) {
     value.search_upper_mtu           = 0;
     value.mtu_probe_size             = 0;
     value.mtu_probe_generation       = 0;
-    value.mtu_datagram_generation    = 0;
     value.mtu_probe_losses           = 0;
     value.black_hole_losses          = 0;
     value.validation_purpose         = 0;
@@ -564,12 +534,6 @@ fun clear_storage(storage: Storage) {
         storage.responses[i].valid      = false;
         i                               = i + 1;
     }
-    i = 0;
-    for (i < storage.send_capacity) {
-        storage.sends[i].generation = 0;
-        storage.sends[i].valid      = false;
-        i                           = i + 1;
-    }
 }
 
 fun manager_record_valid(manager: *Manager) bool {
@@ -599,7 +563,7 @@ fun handle_valid(manager: *Manager, value: Handle) bool {
 pub fun initialize(manager: *Manager, config: Config, storage: Storage,
     initial: Endpoint) bool {
     if (manager == nil) { ret false; }
-    var ranges: [5]ownership.Range;
+    var ranges: [4]ownership.Range;
     ranges[0] = ownership.bytes((?manager.config)::*u8, $size_of(Manager),
         ownership.ZERO_FORBIDDEN);
     ranges[1] = ownership.array(storage.paths::*u8, storage.path_capacity,
@@ -610,9 +574,7 @@ pub fun initialize(manager: *Manager, config: Config, storage: Storage,
     ranges[3] = ownership.array(storage.responses::*u8,
         storage.response_capacity, $size_of(Response),
         ownership.ZERO_FORBIDDEN);
-    ranges[4] = ownership.array(storage.sends::*u8, storage.send_capacity,
-        $size_of(SendReservation), ownership.ZERO_FORBIDDEN);
-    if (!ownership.all_disjoint(?ranges[0], 5) || manager.valid ||
+    if (!ownership.all_disjoint(?ranges[0], 4) || manager.valid ||
         !valid_config(config, storage, initial)) { ret false; }
     clear_storage(storage);
     var candidate: Manager;
@@ -702,7 +664,7 @@ fun path_viable(path: *Path) bool {
 }
 
 # whether work prepared on the path at `index` is still owned: a prepared
-# challenge or response, a send reservation or an mtu probe. queued and
+# challenge or response or an mtu probe. queued and
 # unanswered challenges, queued responses and packets in flight are not, and
 # are abandoned with the path
 fun path_committed(manager: *Manager, index: usize) bool {
@@ -720,12 +682,6 @@ fun path_committed(manager: *Manager, index: usize) bool {
         if (manager.storage.responses[i].valid && manager.storage.responses[i].path_index == index &&
             manager.storage.responses[i].path_generation == path.generation &&
             manager.storage.responses[i].state == RESPONSE_PREPARED) { ret true; }
-        i = i + 1;
-    }
-    i = 0;
-    for (i < manager.storage.send_capacity) {
-        if (manager.storage.sends[i].valid && manager.storage.sends[i].path_index == index &&
-            manager.storage.sends[i].path_generation == path.generation) { ret true; }
         i = i + 1;
     }
     ret false;
@@ -1533,10 +1489,9 @@ fun amplification_allowance(manager: *Manager, index: usize) u64 {
     if (!checked_multiply(manager.storage.paths[index].received_bytes, 3, ?limit)) {
         limit = 0 - 1::u64;
     }
-    var used: u64 = 0;
-    if (!checked_add(manager.storage.paths[index].sent_bytes,
-        manager.storage.paths[index].reserved_bytes, ?used) || used >= limit) { ret 0; }
-    ret limit - used;
+    val sent: u64 = manager.storage.paths[index].sent_bytes;
+    if (sent >= limit) { ret 0; }
+    ret limit - sent;
 }
 
 # the queued response prepare_response would take on `value`, reported as it
@@ -1640,23 +1595,17 @@ pub fun publish_response(manager: *Manager, token: ResponseToken) OperationResul
     ret result;
 }
 
-fun free_send_index(manager: *Manager) usize {
-    var i: usize = 0;
-    for (i < manager.storage.send_capacity) {
-        if (!manager.storage.sends[i].valid) { ret i; }
-        i = i + 1;
-    }
-    ret invalid_index();
-}
-
-fun clear_send(manager: *Manager, index: usize) {
-    manager.storage.sends[index].valid = false;
-}
-
-# whether reserve_bounded would reserve `bytes` on `value`: STATUS_OK with the
-# free send slot in `index`, or the refusal it would give. it changes nothing
-fun check_reserve(manager: *Manager, value: Handle, bytes: u64,
-    non_probing: bool, maximum: u64, index: *usize) SendResult {
+# whether a datagram of `bytes` may leave on `value` now. it changes nothing:
+# on_packet_sent counts the datagram once it is made
+# ---
+# value:       the path
+# bytes:       the whole datagram
+# non_probing: whether it carries more than frames that probe a path
+# probe_size:  the size of the mtu probe it carries, or 0
+# ret:         STATUS_OK, or why it is refused. allowance is what the
+#              amplification limit leaves
+pub fun admit_send(manager: *Manager, value: Handle, bytes: u64, non_probing: bool,
+    probe_size: u16) SendResult {
     var result: SendResult;
     if (!handle_valid(manager, value) || manager.closing ||
         manager.storage.paths[value.index].state == PATH_FAILED) {
@@ -1664,21 +1613,15 @@ fun check_reserve(manager: *Manager, value: Handle, bytes: u64,
         result.error  = ERROR_TOKEN;
         ret result;
     }
-    if (bytes == 0) {
-        result.status = STATUS_ERROR;
-        result.error  = ERROR_MTU;
-        ret result;
-    }
-    val path: *Path = ?manager.storage.paths[value.index];
-    if (manager.config.role == ROLE_SERVER && non_probing && !path.peer_non_probing_received) {
+    val path:    *Path = ?manager.storage.paths[value.index];
+    var maximum: u16   = path.current_mtu;
+    if (probe_size != 0) { maximum = probe_size; }
+    if (non_probing && (!path.selected ||
+        (manager.config.role == ROLE_SERVER && !path.peer_non_probing_received))) {
         result.status = STATUS_BLOCKED;
         ret result;
     }
-    if (non_probing && !path.selected) {
-        result.status = STATUS_BLOCKED;
-        ret result;
-    }
-    if (bytes > maximum) {
+    if (bytes == 0 || bytes > maximum::u64) {
         result.status = STATUS_ERROR;
         result.error  = ERROR_MTU;
         ret result;
@@ -1689,16 +1632,7 @@ fun check_reserve(manager: *Manager, value: Handle, bytes: u64,
         result.error  = ERROR_AMPLIFICATION;
         ret result;
     }
-    @index = free_send_index(manager);
-    if (@index == invalid_index()) {
-        result.status = STATUS_ERROR;
-        result.error  = ERROR_CAPACITY;
-        ret result;
-    }
-    var reserved:  u64 = 0;
-    var committed: u64 = 0;
-    if (!checked_add(path.reserved_bytes, bytes, ?reserved) ||
-        !checked_add(path.sent_bytes, reserved, ?committed)) {
+    if (bytes > (0 - 1::u64) - path.sent_bytes) {
         result.status = STATUS_ERROR;
         result.error  = ERROR_OVERFLOW;
         ret result;
@@ -1707,123 +1641,29 @@ fun check_reserve(manager: *Manager, value: Handle, bytes: u64,
     ret result;
 }
 
-fun reserve_bounded(manager: *Manager, value: Handle, bytes: u64,
-    non_probing: bool, maximum: u64,
-    mtu_probe: bool, mtu_generation: u64) SendResult {
-    var index:  usize      = 0;
-    var result: SendResult = check_reserve(manager, value, bytes, non_probing,
-        maximum, ?index);
-    if (result.status != STATUS_OK) { ret result; }
-    val path:        *Path = ?manager.storage.paths[value.index];
-    val generation:  u64   = next_generation(manager.storage.sends[index].generation);
-    var reservation: SendReservation;
-    reservation.path_index       = value.index;
-    reservation.path_generation  = value.generation;
-    reservation.generation       = generation;
-    reservation.bytes            = bytes;
-    reservation.mtu_generation   = mtu_generation;
-    reservation.mtu_probe        = mtu_probe;
-    reservation.non_probing      = non_probing;
-    reservation.valid            = true;
-    manager.storage.sends[index] = reservation;
-    path.reserved_bytes          = path.reserved_bytes + bytes;
-    result.token.source          = manager.config.source;
-    result.token.index           = index;
-    result.token.generation      = generation;
-    result.token.path_index      = value.index;
-    result.token.path_generation = value.generation;
-    result.token.bytes           = bytes;
-    ret result;
-}
-
-pub fun reserve_send(manager: *Manager, value: Handle, bytes: u64,
-    non_probing: bool) SendResult {
-    if (!handle_valid(manager, value) || manager.core_lease != 0) {
-        var result: SendResult;
-        result.status = STATUS_ERROR;
-        result.error  = ERROR_TOKEN;
-        ret result;
+# counts a datagram that leaves on `value`
+# ---
+# value:   the path
+# bytes:   the whole datagram, which admit_send admitted
+# tracked: whether recovery follows it, so on_packet_settled is told of its end
+pub fun on_packet_sent(manager: *Manager, value: Handle, bytes: u64,
+    tracked: bool) OperationResult {
+    if (!handle_valid(manager, value) || manager.core_lease != 0 || bytes == 0) {
+        ret operation_error(ERROR_TOKEN);
     }
-    ret reserve_bounded(manager, value, bytes, non_probing,
-        manager.storage.paths[value.index].current_mtu::u64, false, 0);
-}
-
-pub fun reserve_mtu_send(manager: *Manager, value: Handle, bytes: u64,
-    non_probing: bool, token: MtuToken) SendResult {
-    var result: SendResult;
-    if (!handle_valid(manager, value) || manager.core_lease != 0 ||
-        !mtu_token_valid(manager, token) ||
-        token.path_index != value.index || token.path_generation != value.generation ||
-        !manager.storage.paths[value.index].mtu_probe_prepared ||
-        manager.storage.paths[value.index].mtu_probe_active ||
-        manager.storage.paths[value.index].mtu_datagram_generation == token.generation ||
-        mtu_send_reserved(manager, token) || bytes != token.size::u64) {
-        result.status = STATUS_ERROR;
-        result.error  = ERROR_TOKEN;
-        ret result;
-    }
-    ret reserve_bounded(manager, value, bytes, non_probing, token.size::u64,
-        true, token.generation);
-}
-
-fun send_token_valid(manager: *Manager, token: SendToken) bool {
-    ret manager_record_valid(manager) && manager.valid && token.source == manager.config.source &&
-        token.index < manager.storage.send_capacity && manager.storage.sends[token.index].valid &&
-        manager.storage.sends[token.index].generation == token.generation &&
-        manager.storage.sends[token.index].path_index == token.path_index &&
-        manager.storage.sends[token.index].path_generation == token.path_generation &&
-        manager.storage.sends[token.index].bytes == token.bytes;
-}
-
-pub fun cancel_send(manager: *Manager, token: SendToken) OperationResult {
-    if (!manager_record_valid(manager) || manager.core_lease != 0 ||
-        !send_token_valid(manager, token)) {
-        var stale: OperationResult;
-        stale.status = STATUS_STALE;
-        ret stale;
-    }
-    if (token.path_index < manager.storage.path_capacity &&
-        manager.storage.paths[token.path_index].valid &&
-        manager.storage.paths[token.path_index].generation == token.path_generation) {
-        if (manager.storage.paths[token.path_index].reserved_bytes < token.bytes) {
-            ret operation_error(ERROR_STATE);
+    val path:   *Path = ?manager.storage.paths[value.index];
+    var sent:   u64   = 0;
+    var flight: u64   = path.recovery_bytes_in_flight;
+    if (!checked_add(path.sent_bytes, bytes, ?sent)) { ret operation_error(ERROR_OVERFLOW); }
+    if (tracked) {
+        if (!path.transport_valid) { ret operation_error(ERROR_STATE); }
+        if (path.recovery_owners == 0 - 1::usize || !checked_add(flight, bytes, ?flight)) {
+            ret operation_error(ERROR_OVERFLOW);
         }
-        manager.storage.paths[token.path_index].reserved_bytes =
-            manager.storage.paths[token.path_index].reserved_bytes - token.bytes;
+        path.recovery_owners = path.recovery_owners + 1;
     }
-    clear_send(manager, token.index);
-    var result: OperationResult;
-    result.status = STATUS_OK;
-    ret result;
-}
-
-pub fun publish_send(manager: *Manager, token: SendToken) OperationResult {
-    if (!manager_record_valid(manager) || manager.core_lease != 0 ||
-        !send_token_valid(manager, token)) {
-        var stale: OperationResult;
-        stale.status = STATUS_STALE;
-        ret stale;
-    }
-    if (token.path_index >= manager.storage.path_capacity ||
-        !manager.storage.paths[token.path_index].valid ||
-        manager.storage.paths[token.path_index].generation != token.path_generation) {
-        clear_send(manager, token.index);
-        var stale: OperationResult;
-        stale.status = STATUS_STALE;
-        ret stale;
-    }
-    val path: *Path = ?manager.storage.paths[token.path_index];
-    if (path.reserved_bytes < token.bytes) { ret operation_error(ERROR_STATE); }
-    var sent: u64 = 0;
-    if (!checked_add(path.sent_bytes, token.bytes, ?sent)) {
-        ret operation_error(ERROR_OVERFLOW);
-    }
-    path.reserved_bytes = path.reserved_bytes - token.bytes;
-    path.sent_bytes     = sent;
-    if (manager.storage.sends[token.index].mtu_probe) {
-        path.mtu_datagram_generation = manager.storage.sends[token.index].mtu_generation;
-    }
-    clear_send(manager, token.index);
+    path.sent_bytes               = sent;
+    path.recovery_bytes_in_flight = flight;
     var result: OperationResult;
     result.status = STATUS_OK;
     ret result;
@@ -2012,18 +1852,6 @@ fun mtu_token_valid(manager: *Manager, token: MtuToken) bool {
         manager.storage.paths[token.path_index].mtu_probe_size == token.size;
 }
 
-fun mtu_send_reserved(manager: *Manager, token: MtuToken) bool {
-    var i: usize = 0;
-    for (i < manager.storage.send_capacity) {
-        if (manager.storage.sends[i].valid && manager.storage.sends[i].mtu_probe &&
-            manager.storage.sends[i].path_index == token.path_index &&
-            manager.storage.sends[i].path_generation == token.path_generation &&
-            manager.storage.sends[i].mtu_generation == token.generation) { ret true; }
-        i = i + 1;
-    }
-    ret false;
-}
-
 pub fun cancel_mtu_probe(manager: *Manager, token: MtuToken) OperationResult {
     if (!manager_record_valid(manager) || manager.core_lease != 0 ||
         !mtu_token_valid(manager, token)) {
@@ -2033,14 +1861,6 @@ pub fun cancel_mtu_probe(manager: *Manager, token: MtuToken) OperationResult {
     }
     val path: *Path = ?manager.storage.paths[token.path_index];
     if (!path.mtu_probe_prepared || path.mtu_probe_active) { ret operation_error(ERROR_TOKEN); }
-    if (mtu_send_reserved(manager, token)) {
-        var blocked: OperationResult;
-        blocked.status = STATUS_BLOCKED;
-        ret blocked;
-    }
-    if (path.mtu_datagram_generation == token.generation) {
-        ret operation_error(ERROR_STATE);
-    }
     path.mtu_probe_prepared = false;
     path.mtu_probe_size     = 0;
     var result: OperationResult;
@@ -2056,18 +1876,13 @@ pub fun publish_mtu_probe(manager: *Manager, token: MtuToken) OperationResult {
         ret stale;
     }
     val path: *Path = ?manager.storage.paths[token.path_index];
-    if (path.state == PATH_FAILED && path.mtu_probe_prepared && !path.mtu_probe_active &&
-        path.mtu_datagram_generation == token.generation && !mtu_send_reserved(manager, token)) {
-        path.mtu_probe_prepared      = false;
-        path.mtu_probe_size          = 0;
-        path.mtu_datagram_generation = 0;
+    if (!path.mtu_probe_prepared || path.mtu_probe_active) { ret operation_error(ERROR_TOKEN); }
+    if (path.state == PATH_FAILED) {
+        path.mtu_probe_prepared = false;
+        path.mtu_probe_size     = 0;
         var stale: OperationResult;
         stale.status = STATUS_STALE;
         ret stale;
-    }
-    if (!path.mtu_probe_prepared || path.mtu_probe_active ||
-        path.mtu_datagram_generation != token.generation || mtu_send_reserved(manager, token)) {
-        ret operation_error(ERROR_TOKEN);
     }
     path.mtu_probe_prepared = false;
     path.mtu_probe_active   = true;
@@ -2090,16 +1905,14 @@ pub fun on_mtu_terminal(manager: *Manager, token: MtuToken, terminal: u8) MtuRes
         ret result;
     }
     if (path.state == PATH_FAILED) {
-        path.mtu_probe_active        = false;
-        path.mtu_probe_size          = 0;
-        path.mtu_datagram_generation = 0;
-        result.status                = STATUS_STALE;
+        path.mtu_probe_active = false;
+        path.mtu_probe_size   = 0;
+        result.status         = STATUS_STALE;
         ret result;
     }
-    path.mtu_probe_active        = false;
-    path.mtu_datagram_generation = 0;
-    result.status                = STATUS_OK;
-    result.handle                = handle_at(manager, token.path_index);
+    path.mtu_probe_active = false;
+    result.status         = STATUS_OK;
+    result.handle         = handle_at(manager, token.path_index);
     if (terminal == MTU_TERMINAL_ACKED) {
         path.current_mtu              = token.size;
         path.mtu_probe_losses         = 0;
@@ -2156,13 +1969,23 @@ pub fun on_large_packet_lost(manager: *Manager, value: Handle, packet_size: u16)
     ret result;
 }
 
-pub fun on_packet_acked(manager: *Manager, value: Handle, packet_size: u16) OperationResult {
+# settles a datagram on_packet_sent counted as tracked. its bytes leave the
+# path's flight. the path no longer waits for it even when `bytes` is refused
+# ---
+# value: the path it left on
+# bytes: the whole datagram
+# acked: whether the peer acknowledged it, which shows the path takes its size
+pub fun on_packet_settled(manager: *Manager, value: Handle, bytes: u64,
+    acked: bool) OperationResult {
     if (!handle_valid(manager, value) || manager.core_lease != 0) {
         ret operation_error(ERROR_TOKEN);
     }
-    if (packet_size >= manager.storage.paths[value.index].current_mtu) {
-        manager.storage.paths[value.index].black_hole_losses = 0;
-    }
+    val path: *Path = ?manager.storage.paths[value.index];
+    if (path.recovery_owners == 0) { ret operation_error(ERROR_STATE); }
+    path.recovery_owners = path.recovery_owners - 1;
+    if (bytes == 0 || bytes > path.recovery_bytes_in_flight) { ret operation_error(ERROR_STATE); }
+    path.recovery_bytes_in_flight = path.recovery_bytes_in_flight - bytes;
+    if (acked && bytes >= path.current_mtu::u64) { path.black_hole_losses = 0; }
     var result: OperationResult;
     result.status = STATUS_OK;
     ret result;
@@ -2214,7 +2037,6 @@ pub fun snapshot(manager: *Manager, value: Handle) Snapshot {
     result.endpoint                = path.endpoint;
     result.received_bytes          = path.received_bytes;
     result.sent_bytes              = path.sent_bytes;
-    result.reserved_bytes          = path.reserved_bytes;
     result.amplification_allowance = amplification_allowance(manager, value.index);
     result.current_mtu             = path.current_mtu;
     result.next_probe_size         = next_probe(path, manager.config);
@@ -2224,20 +2046,6 @@ pub fun snapshot(manager: *Manager, value: Handle) Snapshot {
     result.port_rebinding          = path.port_rebinding;
     result.address_validated       = path.address_validated;
     result.mtu_validated           = path.mtu_validated;
-    ret result;
-}
-
-pub fun retain_recovery(manager: *Manager, value: Handle) OperationResult {
-    if (!handle_valid(manager, value) || manager.core_lease != 0) {
-        ret operation_error(ERROR_TOKEN);
-    }
-    val path: *Path = ?manager.storage.paths[value.index];
-    if (path.recovery_owners == 0 - 1::usize) {
-        ret operation_error(ERROR_OVERFLOW);
-    }
-    path.recovery_owners = path.recovery_owners + 1;
-    var result: OperationResult;
-    result.status = STATUS_OK;
     ret result;
 }
 
@@ -2308,47 +2116,6 @@ pub fun unconfigure_transport(manager: *Manager, value: Handle) OperationResult 
     ret result;
 }
 
-pub fun recovery_sent(manager: *Manager, value: Handle,
-    bytes: u64) OperationResult {
-    if (!handle_valid(manager, value) || manager.core_lease != 0 ||
-        !manager.storage.paths[value.index].transport_valid || bytes == 0 ||
-        bytes > (0 - 1::u64) -
-        manager.storage.paths[value.index].recovery_bytes_in_flight) {
-        ret operation_error(ERROR_OVERFLOW);
-    }
-    manager.storage.paths[value.index].recovery_bytes_in_flight =
-        manager.storage.paths[value.index].recovery_bytes_in_flight + bytes;
-    var result: OperationResult;
-    result.status = STATUS_OK;
-    ret result;
-}
-
-pub fun recovery_terminal(manager: *Manager, value: Handle,
-    bytes: u64) OperationResult {
-    if (!handle_valid(manager, value) || manager.core_lease != 0 ||
-        !manager.storage.paths[value.index].transport_valid || bytes == 0 ||
-        bytes > manager.storage.paths[value.index].recovery_bytes_in_flight) {
-        ret operation_error(ERROR_STATE);
-    }
-    manager.storage.paths[value.index].recovery_bytes_in_flight =
-        manager.storage.paths[value.index].recovery_bytes_in_flight - bytes;
-    var result: OperationResult;
-    result.status = STATUS_OK;
-    ret result;
-}
-
-pub fun release_recovery(manager: *Manager, value: Handle) OperationResult {
-    if (!handle_valid(manager, value) || manager.core_lease != 0 ||
-        manager.storage.paths[value.index].recovery_owners == 0) {
-        ret operation_error(ERROR_TOKEN);
-    }
-    manager.storage.paths[value.index].recovery_owners =
-        manager.storage.paths[value.index].recovery_owners - 1;
-    var result: OperationResult;
-    result.status = STATUS_OK;
-    ret result;
-}
-
 fun path_has_owners(manager: *Manager, index: usize, generation: u64) bool {
     if (manager.storage.paths[index].recovery_owners != 0) { ret true; }
     var i: usize = 0;
@@ -2361,12 +2128,6 @@ fun path_has_owners(manager: *Manager, index: usize, generation: u64) bool {
     for (i < manager.storage.response_capacity) {
         if (manager.storage.responses[i].valid && manager.storage.responses[i].path_index == index &&
             manager.storage.responses[i].path_generation == generation) { ret true; }
-        i = i + 1;
-    }
-    i = 0;
-    for (i < manager.storage.send_capacity) {
-        if (manager.storage.sends[i].valid && manager.storage.sends[i].path_index == index &&
-            manager.storage.sends[i].path_generation == generation) { ret true; }
         i = i + 1;
     }
     ret manager.storage.paths[index].mtu_probe_prepared || manager.storage.paths[index].mtu_probe_active;
@@ -2647,50 +2408,6 @@ pub fun publish_response_scoped(manager: *Manager, source: u64,
     ret result;
 }
 
-pub fun reserve_send_scoped(manager: *Manager, source: u64, value: Handle,
-    bytes: u64, non_probing: bool) SendResult {
-    if (!enter_core_scope(manager, source)) {
-        var failed: SendResult;
-        failed.status = STATUS_ERROR;
-        failed.error  = ERROR_STATE;
-        ret failed;
-    }
-    val result: SendResult = reserve_send(manager, value, bytes, non_probing);
-    leave_core_scope(manager, source);
-    ret result;
-}
-
-pub fun reserve_mtu_send_scoped(manager: *Manager, source: u64, value: Handle,
-    bytes: u64, non_probing: bool,
-    token: MtuToken) SendResult {
-    if (!enter_core_scope(manager, source)) {
-        var failed: SendResult;
-        failed.status = STATUS_ERROR;
-        failed.error  = ERROR_STATE;
-        ret failed;
-    }
-    val result: SendResult = reserve_mtu_send(manager, value, bytes,
-        non_probing, token);
-    leave_core_scope(manager, source);
-    ret result;
-}
-
-pub fun cancel_send_scoped(manager: *Manager, source: u64,
-    token: SendToken) OperationResult {
-    if (!enter_core_scope(manager, source)) { ret operation_error(ERROR_STATE); }
-    val result: OperationResult = cancel_send(manager, token);
-    leave_core_scope(manager, source);
-    ret result;
-}
-
-pub fun publish_send_scoped(manager: *Manager, source: u64,
-    token: SendToken) OperationResult {
-    if (!enter_core_scope(manager, source)) { ret operation_error(ERROR_STATE); }
-    val result: OperationResult = publish_send(manager, token);
-    leave_core_scope(manager, source);
-    ret result;
-}
-
 pub fun on_timeout_scoped(manager: *Manager, source: u64,
     now_ns: u64) TimeoutResult {
     if (!enter_core_scope(manager, source)) {
@@ -2752,39 +2469,23 @@ pub fun peek_mtu_probe_scoped(manager: *Manager, source: u64,
     ret select_mtu_probe(manager, value);
 }
 
-# whether reserve_send_scoped would reserve `bytes` on `value`, and what it
-# would refuse with, with nothing changed. the token is left empty
-pub fun peek_send_scoped(manager: *Manager, source: u64, value: Handle,
-    bytes: u64, non_probing: bool) SendResult {
-    var index: usize = 0;
+pub fun admit_send_scoped(manager: *Manager, source: u64, value: Handle,
+    bytes: u64, non_probing: bool, probe_size: u16) SendResult {
     if (!in_core_scope(manager, source)) {
         var failed: SendResult;
         failed.status = STATUS_ERROR;
         failed.error  = ERROR_STATE;
         ret failed;
     }
-    if (!handle_valid(manager, value)) {
-        var stale: SendResult;
-        stale.status = STATUS_ERROR;
-        stale.error  = ERROR_TOKEN;
-        ret stale;
-    }
-    ret check_reserve(manager, value, bytes, non_probing,
-        manager.storage.paths[value.index].current_mtu::u64, ?index);
+    ret admit_send(manager, value, bytes, non_probing, probe_size);
 }
 
-# whether an MTU probe of `bytes` that prepare_mtu_probe_scoped would issue
-# could then be reserved, with nothing changed
-pub fun peek_mtu_send_scoped(manager: *Manager, source: u64, value: Handle,
-    bytes: u64, non_probing: bool, size: u16) SendResult {
-    var index: usize = 0;
-    if (!in_core_scope(manager, source) || bytes != size::u64) {
-        var failed: SendResult;
-        failed.status = STATUS_ERROR;
-        failed.error  = ERROR_STATE;
-        ret failed;
-    }
-    ret check_reserve(manager, value, bytes, non_probing, size::u64, ?index);
+pub fun on_packet_sent_scoped(manager: *Manager, source: u64, value: Handle,
+    bytes: u64, tracked: bool) OperationResult {
+    if (!enter_core_scope(manager, source)) { ret operation_error(ERROR_STATE); }
+    val result: OperationResult = on_packet_sent(manager, value, bytes, tracked);
+    leave_core_scope(manager, source);
+    ret result;
 }
 
 pub fun prepare_mtu_probe_scoped(manager: *Manager, source: u64,
@@ -2843,10 +2544,10 @@ pub fun on_large_packet_lost_scoped(manager: *Manager, source: u64,
     ret result;
 }
 
-pub fun on_packet_acked_scoped(manager: *Manager, source: u64, value: Handle,
-    packet_size: u16) OperationResult {
+pub fun on_packet_settled_scoped(manager: *Manager, source: u64, value: Handle,
+    bytes: u64, acked: bool) OperationResult {
     if (!enter_core_scope(manager, source)) { ret operation_error(ERROR_STATE); }
-    val result: OperationResult = on_packet_acked(manager, value, packet_size);
+    val result: OperationResult = on_packet_settled(manager, value, bytes, acked);
     leave_core_scope(manager, source);
     ret result;
 }
@@ -2862,14 +2563,6 @@ pub fun on_packet_too_big_scoped(manager: *Manager, source: u64,
     }
     val result: MtuResult = on_packet_too_big(manager, value, reported_mtu,
         quote_authenticated);
-    leave_core_scope(manager, source);
-    ret result;
-}
-
-pub fun retain_recovery_scoped(manager: *Manager, source: u64,
-    value: Handle) OperationResult {
-    if (!enter_core_scope(manager, source)) { ret operation_error(ERROR_STATE); }
-    val result: OperationResult = retain_recovery(manager, value);
     leave_core_scope(manager, source);
     ret result;
 }
@@ -2901,30 +2594,6 @@ pub fun unconfigure_transport_scoped(manager: *Manager, source: u64,
     ret result;
 }
 
-pub fun recovery_sent_scoped(manager: *Manager, source: u64, value: Handle,
-    bytes: u64) OperationResult {
-    if (!enter_core_scope(manager, source)) { ret operation_error(ERROR_STATE); }
-    val result: OperationResult = recovery_sent(manager, value, bytes);
-    leave_core_scope(manager, source);
-    ret result;
-}
-
-pub fun recovery_terminal_scoped(manager: *Manager, source: u64, value: Handle,
-    bytes: u64) OperationResult {
-    if (!enter_core_scope(manager, source)) { ret operation_error(ERROR_STATE); }
-    val result: OperationResult = recovery_terminal(manager, value, bytes);
-    leave_core_scope(manager, source);
-    ret result;
-}
-
-pub fun release_recovery_scoped(manager: *Manager, source: u64,
-    value: Handle) OperationResult {
-    if (!enter_core_scope(manager, source)) { ret operation_error(ERROR_STATE); }
-    val result: OperationResult = release_recovery(manager, value);
-    leave_core_scope(manager, source);
-    ret result;
-}
-
 pub fun begin_close_scoped(manager: *Manager, source: u64) OperationResult {
     if (!enter_core_scope(manager, source)) { ret operation_error(ERROR_STATE); }
     val result: OperationResult = begin_close(manager);
@@ -2951,7 +2620,6 @@ test path__owned_regions_reject_maximum_address_descriptors {
     var paths:      [1]Path;
     var challenges: [1]Challenge;
     var responses:  [1]Response;
-    var sends:      [1]SendReservation;
     var endpoint:   Endpoint;
     endpoint.local.family   = ADDRESS_IPV4;
     endpoint.local.bytes[0] = 1;
@@ -2964,25 +2632,21 @@ test path__owned_regions_reject_maximum_address_descriptors {
     if (initialize(maximum::*Manager, default_config(90, ROLE_CLIENT, true),
         Storage{paths: ?paths[0], path_capacity: 1,
         challenges: ?challenges[0], challenge_capacity: 1,
-        responses:  ?responses[0], response_capacity: 1,
-        sends:      ?sends[0], send_capacity: 1}, endpoint) ||
+        responses:  ?responses[0], response_capacity: 1}, endpoint) ||
         initialize((?paths[0])::*Manager,
         default_config(90, ROLE_CLIENT, true),
         Storage{paths: ?paths[0], path_capacity: 1,
         challenges: ?challenges[0], challenge_capacity: 1,
-        responses:  ?responses[0], response_capacity: 1,
-        sends:      ?sends[0], send_capacity: 1}, endpoint)) { ret 1; }
+        responses:  ?responses[0], response_capacity: 1}, endpoint)) { ret 1; }
     val hostile: Manager = initialized_for_test(default_config(91, ROLE_CLIENT, true), Storage{
         paths:      maximum::*Path, path_capacity: 1,
         challenges: ?challenges[0], challenge_capacity: 1,
-        responses:  ?responses[0], response_capacity: 1,
-        sends:      ?sends[0], send_capacity: 1
+        responses:  ?responses[0], response_capacity: 1
     }, endpoint);
     val overflowed: Manager = initialized_for_test(default_config(92, ROLE_CLIENT, true),
         Storage{paths: ?paths[0], path_capacity: maximum,
         challenges: ?challenges[0], challenge_capacity: 1,
-        responses:  ?responses[0], response_capacity: 1,
-        sends:      ?sends[0], send_capacity: 1}, endpoint);
+        responses:  ?responses[0], response_capacity: 1}, endpoint);
     if (hostile.valid || overflowed.valid || output.valid) { ret 1; }
     ret 0;
 }

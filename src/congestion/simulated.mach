@@ -160,26 +160,23 @@ test congestion__repeated_ecn_signals_reduce_once_per_recovery_epoch {
 }
 
 test congestion__pacing_responds_to_rtt_and_caps_a_post_loss_burst {
-    var fast:   pacer.State    = pacer.init(pacer.default_config(1200, 1200), 1200, 50000000, 0);
-    var slow:   pacer.State    = pacer.init(pacer.default_config(1200, 1200), 1200, 100000000, 0);
-    var queued: pacer.Schedule = pacer.schedule(?fast, 0, 1200, 50000000, 1200, false);
-    pacer.publish(?fast, queued, 0, 1200, 50000000);
-    queued = pacer.schedule(?slow, 0, 1200, 100000000, 1200, false);
-    pacer.publish(?slow, queued, 0, 1200, 100000000);
-    val fast_next: pacer.Schedule = pacer.schedule(?fast, 0, 1200, 50000000, 1200, false);
-    val slow_next: pacer.Schedule = pacer.schedule(?slow, 0, 1200, 100000000, 1200, false);
+    var fast: pacer.State = pacer.init(pacer.default_config(1200, 1200), 1200, 50000000, 0);
+    var slow: pacer.State = pacer.init(pacer.default_config(1200, 1200), 1200, 100000000, 0);
+    pacer.on_packet_sent(?fast, 0, 1200, 50000000, 1200);
+    pacer.on_packet_sent(?slow, 0, 1200, 100000000, 1200);
+    val fast_next: pacer.Readiness = pacer.readiness(?fast, 0, 1200, 50000000, 1200);
+    val slow_next: pacer.Readiness = pacer.readiness(?slow, 0, 1200, 100000000, 1200);
     if (slow_next.ready_at_ns < fast_next.ready_at_ns * 2 ||
         slow_next.ready_at_ns > fast_next.ready_at_ns * 2 + 1) { ret 1; }
 
     var burst: pacer.State = pacer.init(pacer.default_config(1200, 12000), 12000, 100000000, 0);
     var i:     u8          = 0;
     for (i < 5) {
-        queued = pacer.schedule(?burst, 0, 12000, 100000000, 1200, false);
-        pacer.publish(?burst, queued, 0, 12000, 100000000);
+        pacer.on_packet_sent(?burst, 0, 12000, 100000000, 1200);
         i = i + 1;
     }
-    queued = pacer.schedule(?burst, 0, 6000, 100000000, 1200, false);
-    if (!queued.ready || burst.budget > 6000.0) { ret 1; }
+    if (!pacer.readiness(?burst, 0, 6000, 100000000, 1200).ready ||
+        !pacer.sync(?burst, 0, 6000, 100000000).ok || burst.budget > 6000.0) { ret 1; }
     ret 0;
 }
 
@@ -189,9 +186,8 @@ fun burst_of(config: pacer.Config, window: u64, smoothed_rtt_ns: u64) usize {
     var state: pacer.State = pacer.init(config, window, smoothed_rtt_ns, 0);
     var count: usize       = 0;
     for (count < 1024) {
-        val next: pacer.Schedule = pacer.schedule(?state, 0, window, smoothed_rtt_ns, 1200, false);
-        if (!next.ready) { ret count; }
-        pacer.publish(?state, next, 0, window, smoothed_rtt_ns);
+        if (!pacer.readiness(?state, 0, window, smoothed_rtt_ns, 1200).ready) { ret count; }
+        pacer.on_packet_sent(?state, 0, window, smoothed_rtt_ns, 1200);
         count = count + 1;
     }
     ret count;
@@ -209,20 +205,17 @@ test congestion__a_burst_is_a_millisecond_of_the_rate_within_the_window {
     if (burst_of(held, 960000, 10000000) != 10) { ret 4; }
 
     # a burst follows the window down as soon as the window shrinks
-    var state: pacer.State    = pacer.init(config, 960000, 10000000, 0);
-    val sunk:  pacer.Schedule = pacer.schedule(?state, 0, 12000, 10000000, 1200, false);
-    if (!sunk.ready || state.budget != 12000.0) { ret 5; }
+    var state: pacer.State = pacer.init(config, 960000, 10000000, 0);
+    if (!pacer.sync(?state, 0, 12000, 10000000).ok || state.budget != 12000.0) { ret 5; }
     ret 0;
 }
 
 test congestion__pacing_deadline_overflow_is_transactional {
     var state: pacer.State = pacer.init(pacer.default_config(1200, 1200), 1200, 100000000,
         0 - 2::u64);
-    val first: pacer.Schedule = pacer.schedule(?state, 0 - 2::u64, 1200, 100000000, 1200, false);
-    if (pacer.publish(?state, first, 0 - 2::u64, 1200, 100000000).status != pacer.PUBLISH_OK) { ret 1; }
-    val generation: u64            = state.generation;
-    val rejected:   pacer.Schedule = pacer.schedule(?state, 0 - 2::u64, 1200, 100000000, 1200, false);
-    if (rejected.ok || rejected.error != pacer.ERROR_OVERFLOW || state.generation != generation ||
+    if (!pacer.on_packet_sent(?state, 0 - 2::u64, 1200, 100000000, 1200).ok) { ret 1; }
+    val rejected: pacer.Readiness = pacer.readiness(?state, 0 - 2::u64, 1200, 100000000, 1200);
+    if (rejected.ok || rejected.error != pacer.ERROR_OVERFLOW || state.budget != 0.0 ||
         state.last_update_ns != 0 - 2::u64) { ret 1; }
     ret 0;
 }

@@ -58,6 +58,9 @@ pub rec ConnectionId {
     len:  u8;
 }
 
+# length_len: the bytes a long header's Length takes, or 0 for the fewest that
+#             hold it. a width set ahead makes the header's size independent
+#             of its payload's
 pub rec Header {
     kind:                    u8;
     version:                 u32;
@@ -66,6 +69,7 @@ pub rec Header {
     packet_number:           u64;
     truncated_packet_number: u32;
     packet_number_len:       u8;
+    length_len:              u8;
     spin:                    bool;
     key_phase:               bool;
     retry_bits:              u8;
@@ -653,10 +657,12 @@ pub fun protected_header_size(value: *Packet, ciphertext_length: usize,
             }
             count = count + token_width::usize + value.token.len;
         }
-        val length_width: u8 = varint.width(value.header.packet_number_len::u64 +
+        val fewest: u8 = varint.width(value.header.packet_number_len::u64 +
             ciphertext_length::u64);
+        var length_width: u8 = value.header.length_len;
+        if (length_width == 0) { length_width = fewest; }
         if (ciphertext_length > limits.max_packet_size -
-            value.header.packet_number_len::usize || length_width == 0) {
+            value.header.packet_number_len::usize || fewest == 0 || length_width < fewest) {
             result.error = ERROR_PACKET_LENGTH;
             ret result;
         }
@@ -736,7 +742,8 @@ pub fun encode_protected_header(b: *binary.Builder, value: *Packet,
         if (ciphertext_length > limits.max_packet_size -
             value.header.packet_number_len::usize ||
             !varint_ok(varint.write(b,
-            value.header.packet_number_len::u64 + ciphertext_length::u64, 0))) {
+            value.header.packet_number_len::u64 + ciphertext_length::u64,
+            value.header.length_len))) {
             b.len        = start;
             result.error = ERROR_PACKET_LENGTH;
             ret result;

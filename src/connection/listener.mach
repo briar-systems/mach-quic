@@ -899,13 +899,7 @@ pub fun refuse(listener: *Listener, request: *Request, error_code: u64) Result {
         result.detail = header.error::u64;
         ret result;
     }
-    # the seal takes its plaintext on the secret lane, so the frame crosses once
-    var plaintext: [REFUSAL_FRAME_CAPACITY]^u8;
-    var i:         usize = 0;
-    for (i < frame_encoded.count) {
-        plaintext[i] = encoded_close[i];
-        i            = i + 1;
-    }
+    memory.copy[u8](?request.output[header.count], ?encoded_close[0], frame_encoded.count);
     var keys:    protection.InitialKeys;
     val derived: protection.Error = protection.derive_initial(?keys, initial.version,
         contracts.Bytes{data: ?initial.destination.data[0],
@@ -913,13 +907,10 @@ pub fun refuse(listener: *Listener, request: *Request, error_code: u64) Result {
     var sealed: protection.Result;
     if (derived == protection.OK) {
         sealed = protection.seal_packet(?keys.server, 0,
-            contracts.Bytes{data: request.output, len: header.count},
-            header.packet_number_offset,
-            contracts.SecretBytes{data: ?plaintext[0], len: frame_encoded.count},
-            contracts.Buffer{data: request.output, capacity: request.output_capacity});
+            contracts.Buffer{data: request.output, capacity: request.output_capacity},
+            header.count, header.packet_number_offset, frame_encoded.count);
     }
     protection.destroy_initial(?keys);
-    ct.zeroize(?plaintext[0], REFUSAL_FRAME_CAPACITY);
     if (derived != protection.OK || sealed.error != protection.OK ||
         sealed.written != packet_size) {
         result.action = ACTION_ERROR;

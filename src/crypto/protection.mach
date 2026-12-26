@@ -604,8 +604,15 @@ pub fun make_nonce(value: *KeySet, packet_number: u64,
     ret OK;
 }
 
+# encrypts a packet's payload
+# ---
+# value:         the keys
+# packet_number: the packet's number, whole
+# aad:           its header, with the packet number in the clear
+# plaintext:     its frames, which may lie where the output goes
+# output:        takes the ciphertext and its tag
 pub fun seal(value: *KeySet, packet_number: u64, aad: contracts.Bytes,
-    plaintext: contracts.SecretBytes, output: contracts.Buffer) Result {
+    plaintext: contracts.Bytes, output: contracts.Buffer) Result {
     if (value == nil || value.state != STATE_ACTIVE) { ret failed(KEYS_DISCARDED); }
     if (packet_number > packet.MAX_PACKET_NUMBER)    { ret failed(PACKET_NUMBER_ERROR); }
     if ((aad.len != 0 && aad.data == nil) || (plaintext.len != 0 && plaintext.data == nil)) {
@@ -615,21 +622,20 @@ pub fun seal(value: *KeySet, packet_number: u64, aad: contracts.Bytes,
     val nonce_error: Error = make_nonce(value, packet_number,
         contracts.Buffer{data: ?nonce[0], capacity: IV_SIZE});
     if (nonce_error != OK) { ret failed(nonce_error); }
+    val none:      contracts.Bytes = contracts.Bytes{data: nil, len: 0};
+    val nonces:    contracts.Bytes = contracts.Bytes{data: ?nonce[0], len: IV_SIZE};
     var operation: contracts.Operation;
     if (uses_aes(value) && value.aead == nil) {
         count_expansion();
-        operation = aes_gcm.seal(key_bytes(value),
-            contracts.Bytes{data: ?nonce[0], len: IV_SIZE}, aad, plaintext, output);
+        operation = aes_gcm.seal_public(key_bytes(value), nonces, aad, plaintext, none, output);
     }
     or (uses_aes(value)) {
         val ready: Error = ready_aead(value);
         if (ready != OK) { ret failed(ready); }
-        operation = aes_gcm.seal_with(value.aead,
-            contracts.Bytes{data: ?nonce[0], len: IV_SIZE}, aad, plaintext, output);
+        operation = aes_gcm.seal_public_with(value.aead, nonces, aad, plaintext, none, output);
     }
     or (value.algorithm == CHACHA20_POLY1305_SHA256) {
-        operation = chacha20_poly1305.seal(key_bytes(value),
-            contracts.Bytes{data: ?nonce[0], len: IV_SIZE}, aad, plaintext, output);
+        operation = chacha20_poly1305.seal_public(key_bytes(value), nonces, aad, plaintext, none, output);
     }
     or { ret failed(UNSUPPORTED_ALGORITHM); }
     ret Result{error: map_crypto(operation.error), written: operation.written};
@@ -817,32 +823,42 @@ fun read_truncated(data: *u8, offset: usize, width: u8) u32 {
     ret value;
 }
 
-pub fun seal_packet(value: *KeySet, packet_number: u64, header: contracts.Bytes,
-    packet_number_offset: usize, plaintext: contracts.SecretBytes,
-    output: contracts.Buffer) Result {
+# seals a packet where it lies: encrypts its payload, writes the tag behind it
+# and protects the header
+# ---
+# value:                the keys
+# packet_number:        the packet's number, whole
+# data:                 the packet in the clear, its header first and its frames
+#                       right behind it, with room for the tag
+# header_len:           the bytes of its header, which ends in its packet number
+# packet_number_offset: where the packet number starts
+# payload_len:          the bytes of its frames
+# ret:                  the bytes of the packet sealed. a refusal changes
+#                       nothing
+pub fun seal_packet(value: *KeySet, packet_number: u64, data: contracts.Buffer,
+    header_len: usize, packet_number_offset: usize, payload_len: usize) Result {
     if (value == nil || value.state != STATE_ACTIVE) { ret failed(KEYS_DISCARDED); }
-    if (header.data == nil || header.len == 0 || packet_number_offset >= header.len
-        || (plaintext.len != 0 && plaintext.data == nil)) { ret failed(INVALID_INPUT); }
-    val packet_number_len: u8 = (header.data[0] & 0x03) + 1;
-    if (packet_number_offset + packet_number_len::usize != header.len) {
+    if (data.data == nil || header_len == 0 || packet_number_offset >= header_len) {
         ret failed(INVALID_INPUT);
     }
-    if (plaintext.len > (0 - 1::usize) - TAG_SIZE
-        || header.len > (0 - 1::usize) - plaintext.len - TAG_SIZE) {
+    val packet_number_len: u8 = (data.data[0] & 0x03) + 1;
+    if (packet_number_offset + packet_number_len::usize != header_len) {
         ret failed(INVALID_INPUT);
     }
-    val required: usize = header.len + plaintext.len + TAG_SIZE;
-    if (output.data == nil || output.capacity < required) { ret failed(OUTPUT_TOO_SMALL); }
-    if (!sample_fits(required, packet_number_offset))     { ret failed(SAMPLE_ERROR); }
-    var i: usize = 0;
-    for (i < header.len) {
-        output.data[i] = header.data[i];
-        i              = i + 1;
+    if (payload_len > (0 - 1::usize) - TAG_SIZE
+        || header_len > (0 - 1::usize) - payload_len - TAG_SIZE) {
+        ret failed(INVALID_INPUT);
     }
-    val encrypted: Result = seal(value, packet_number, header, plaintext,
-        contracts.Buffer{data: ?output.data[header.len], capacity: output.capacity - header.len});
+    val required: usize = header_len + payload_len + TAG_SIZE;
+    if (data.capacity < required)                     { ret failed(OUTPUT_TOO_SMALL); }
+    if (!sample_fits(required, packet_number_offset)) { ret failed(SAMPLE_ERROR); }
+    val payload:   *u8    = ?data.data[header_len];
+    val encrypted: Result = seal(value, packet_number,
+        contracts.Bytes{data: data.data, len: header_len},
+        contracts.Bytes{data: payload, len: payload_len},
+        contracts.Buffer{data: payload, capacity: data.capacity - header_len});
     if (encrypted.error != OK) { ret encrypted; }
-    val protected: Error = protect_header(value, output.data, required,
+    val protected: Error = protect_header(value, data.data, required,
         packet_number_offset, packet_number_len);
     if (protected != OK) { ret failed(protected); }
     ret Result{error: OK, written: required};
@@ -1156,20 +1172,21 @@ fun commit_received(value: *ReceiveKeys, send_generation: u64, used: *KeySet,
     ret OK;
 }
 
-pub fun seal_send_packet(value: *SendKeys, packet_number: u64,
-    header: contracts.Bytes, packet_number_offset: usize,
-    plaintext: contracts.SecretBytes, output: contracts.Buffer) Result {
+# seals a 1-RTT packet with the keys of the phase this side sends in, as
+# seal_packet does. a number not above the last one sealed is refused
+pub fun seal_send_packet(value: *SendKeys, packet_number: u64, data: contracts.Buffer,
+    header_len: usize, packet_number_offset: usize, payload_len: usize) Result {
     if (value == nil || value.state != STATE_ACTIVE) { ret failed(KEYS_DISCARDED); }
-    if (header.data == nil || header.len == 0 || (header.data[0] & 0x80) != 0
-        || (((header.data[0] & 0x04) != 0) != value.phase)) {
+    if (data.data == nil || header_len == 0 || (data.data[0] & 0x80) != 0
+        || (((data.data[0] & 0x04) != 0) != value.phase)) {
         ret failed(KEY_UPDATE_ERROR);
     }
     if (packet_number > packet.MAX_PACKET_NUMBER
         || (value.have_sent && packet_number <= value.largest_sent)) {
         ret failed(PACKET_NUMBER_ERROR);
     }
-    val result: Result = seal_packet(?value.current, packet_number, header,
-        packet_number_offset, plaintext, output);
+    val result: Result = seal_packet(?value.current, packet_number, data, header_len,
+        packet_number_offset, payload_len);
     if (result.error != OK) { ret result; }
     val noted: Error = note_sent(value, packet_number);
     if (noted != OK) { ret failed(noted); }
