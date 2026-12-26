@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Sending costs less: a packet is planned and built once, in the buffer it leaves in, and is sealed there. What is admitted, when it may leave and what is charged are as before (#361).
+- **Breaking:** the path and the pacer hand out no send tokens. `path.admit_send` answers whether a packet may be sent, and the path is told with `on_packet_sent` and `on_packet_settled`. `path.Storage` has no `sends`, the core's storage no `send_plaintext`, and `protection`'s sealing works in place (#361).
+- A stream that filled its own share of the send buffer is reported writable once half of it is free, not for every packet acknowledged (#361).
+
 ## [0.34.1] - 2026-12-25
 
 ### Fixed
