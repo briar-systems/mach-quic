@@ -413,6 +413,7 @@ pub rec Snapshot {
     error:              u8;
     id:                 u64;
     send_offset:        u64;
+    send_acknowledged:  u64;
     receive_offset:     u64;
     final_size:         u64;
     send_error:         u64;
@@ -425,6 +426,11 @@ pub rec Snapshot {
     receive_uncredited: u64;
 }
 ```
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `send_offset` | `u64` | how much was written to it |
+| `send_acknowledged` | `u64` | how much of that the peer has acknowledged from the start on. what it acknowledged behind a gap does not count until the gap is closed. once the peer has acknowledged a reset, all that was written |
 
 ## Functions
 
