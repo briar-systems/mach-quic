@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `StreamSnapshot.send_acknowledged`, and the same in the stream manager's `Snapshot`: how much of what was written to a stream the peer has acknowledged from the start on, so a host can tell what a client has taken (#368). `send_offset` says only what was written.
+
 ## [0.35.1] - 2026-12-26
 
 ### Added

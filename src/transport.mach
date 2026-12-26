@@ -235,11 +235,17 @@ pub rec ReadResult {
     fin:                     bool;
 }
 
+# ---
+# send_offset:       how much was written to it
+# send_acknowledged: how much of that the peer has acknowledged from the start on. what it
+#                    acknowledged behind a gap does not count until the gap is closed.
+#                    once the peer has acknowledged a reset, all that was written
 pub rec StreamSnapshot {
     status:             Status;
     error:              Error;
     id:                 u64;
     send_offset:        u64;
+    send_acknowledged:  u64;
     receive_offset:     u64;
     final_size:         u64;
     send_error:         u64;
@@ -1407,6 +1413,7 @@ pub fun stream_snapshot[T](driver: *Driver[T], value: Stream) StreamSnapshot {
         result.status             = STATUS_OK;
         result.id                 = current.id;
         result.send_offset        = current.send_offset;
+        result.send_acknowledged  = current.send_acknowledged;
         result.receive_offset     = current.receive_offset;
         result.final_size         = current.final_size;
         result.send_error         = current.send_error;

@@ -1076,6 +1076,41 @@ test stream__a_full_share_is_writable_again_once_half_is_free {
     ret 0;
 }
 
+test snapshot__acknowledged_stops_at_the_first_gap {
+    var chunks:  supply.TestPool;
+    var account: supply.Account;
+    var manager: stream.Manager;
+    if (!window_manager(?chunks, ?account, 40, 0, ?manager)) { ret 1; }
+    val a: stream.CreateResult = stream.open(?manager, stream.DIRECTION_BIDIRECTIONAL);
+    if (stream.write(?manager, a.handle, ?stream_bytes[0], 4096).count != 4096) { ret 2; }
+    var tokens: [3]stream.AttemptToken;
+    var i:      usize = 0;
+    for (i < 3) {
+        tokens[i] = send_next(?manager, a.handle, 1024, 1024 * i::u64);
+        if (tokens[i].source == 0) { ret 3; }
+        i = i + 1;
+    }
+    var seen: stream.Snapshot = stream.snapshot(?manager, a.handle);
+    if (seen.send_offset != 4096 || seen.send_acknowledged != 0) { ret 4; }
+
+    # the second packet's bytes wait for the first's, and the third's are still out
+    if (stream.on_terminal(?manager, tokens[1], stream.TERMINAL_ACKED).status != stream.STATUS_OK
+        || stream.snapshot(?manager, a.handle).send_acknowledged != 0) { ret 5; }
+    if (stream.on_terminal(?manager, tokens[0], stream.TERMINAL_ACKED).status != stream.STATUS_OK
+        || stream.snapshot(?manager, a.handle).send_acknowledged != 2048) { ret 6; }
+
+    # once the peer knows of a reset nothing more is waited for
+    if (stream.on_terminal(?manager, tokens[2], stream.TERMINAL_LOST).status != stream.STATUS_OK
+        || stream.cancel_send(?manager, a.handle, 1).status != stream.STATUS_OK
+        || stream.snapshot(?manager, a.handle).send_acknowledged != 2048) { ret 7; }
+    val reset: stream.Prepared = stream.prepare(?manager, a.handle, 1024, false);
+    if (reset.kind != stream.SEND_RESET || stream.publish(?manager, reset).status != stream.STATUS_OK
+        || stream.on_terminal(?manager, reset.token, stream.TERMINAL_ACKED).status != stream.STATUS_OK) { ret 8; }
+    seen = stream.snapshot(?manager, a.handle);
+    if (seen.send_acknowledged != seen.send_offset) { ret 9; }
+    ret 0;
+}
+
 test stream__a_peer_stream_with_no_record_chunk_is_refused_unchanged {
     var chunks:  supply.TestPool;
     var account: supply.Account;
