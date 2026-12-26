@@ -6,7 +6,7 @@ production-shaped tls handshake adapter for quic crypto streams
 
 Source: [`src/connection/handshake.mach`](../../../../src/connection/handshake.mach)
 
-Uses types from [`quic.connection.ownership`](ownership.md), [`quic.crypto.protection`](../crypto/protection.md), [`quic.storage.chunks`](../storage/chunks.md), [`quic.storage.ranges`](../storage/ranges.md), [`quic.storage.source`](../storage/source.md).
+Uses types from [`quic.connection.ownership`](ownership.md), [`quic.crypto.protection`](../crypto/protection.md), [`quic.storage.chunks`](../storage/chunks.md), [`quic.storage.flight`](../storage/flight.md), [`quic.storage.ranges`](../storage/ranges.md), [`quic.storage.source`](../storage/source.md).
 
 | Type | | |
 | :--- | :--- | :--- |
@@ -32,7 +32,7 @@ Uses types from [`quic.connection.ownership`](ownership.md), [`quic.crypto.prote
 | [`LevelState`](#levelstate) | `rec` | receive_contiguous: bytes handed to the provider, whose chunks are released send_acked:         the acknowledged prefix, whose chunks are released discarded:          keys are gone, so the level stores nothing more |
 | [`Attempt`](#attempt) | `rec` |  |
 | [`Storage`](#storage) | `rec` | chunks:  where every level's crypto bytes come from account: whose budget they count against |
-| [`Config`](#config) | `rec` |  |
+| [`Config`](#config) | `rec` | max_crypto_per_level: crypto bytes a level holds whatever the rest hold: what                       is sent and unacknowledged, and what came past a gap |
 | [`Adapter`](#adapter) | `rec` |  |
 | [`EventToken`](#eventtoken) | `rec` |  |
 | [`Event`](#event) | `rec` |  |
@@ -48,7 +48,11 @@ Uses types from [`quic.connection.ownership`](ownership.md), [`quic.crypto.prote
 | [`abandon_initialization`](#abandon_initialization) | detaches an unexposed adapter |
 | [`initialize_tls_client`](#initialize_tls_client), [`initialize_tls_server`](#initialize_tls_server) | |
 | [`provider_ranges`](#provider_ranges) | the adapter owns which provider is bound, so it answers every question about that provider's memory itself; no caller reaches through to the binding |
-| [`provider_secrets_disjoint`](#provider_secrets_disjoint), [`start`](#start-1), [`receive`](#receive), [`next_event`](#next_event), [`complete_event`](#complete_event), [`prepare`](#prepare), [`prepare_probe`](#prepare_probe), [`cancel_prepared`](#cancel_prepared), [`publish`](#publish), [`on_terminal`](#on_terminal) | |
+| [`provider_secrets_disjoint`](#provider_secrets_disjoint), [`start`](#start-1), [`receive`](#receive), [`next_event`](#next_event) | |
+| [`allow_scoped`](#allow_scoped) | lets crypto bytes go past max_crypto_per_level at a level, as far as the connection has room for them |
+| [`send_shared`](#send_shared) | the unacknowledged crypto bytes held in the room allow_scoped gives |
+| [`attempt_ready`](#attempt_ready) | whether the next attempt has a place without storage taken for it |
+| [`complete_event`](#complete_event), [`prepare`](#prepare), [`prepare_probe`](#prepare_probe), [`cancel_prepared`](#cancel_prepared), [`publish`](#publish), [`on_terminal`](#on_terminal) | |
 | [`discard`](#discard) | releases a level's crypto storage once its keys are gone (rfc 9001 4.9) |
 | [`restart`](#restart), [`on_retry`](#on_retry), [`on_version_negotiation`](#on_version_negotiation), [`poll`](#poll) | |
 | [`settle`](#settle) | retires the handshake once it has nothing left to hand over, so only the established core and none of the handshake's memory remains |
@@ -335,6 +339,16 @@ pub rec Config {
 }
 ```
 
+max_crypto_per_level: crypto bytes a level holds whatever the rest hold: what
+                      is sent and unacknowledged, and what came past a gap. no
+                      less than 4096 past a gap serves rfc 9000 7.5. a longer
+                      message goes further, see allow_scoped, so it bounds no
+                      flight
+max_event_data:       bytes of transport parameters, this side's or the peer's
+max_peer_identity:    bytes a provider may name the authenticated peer with.
+                      mach-tls names none, and keeps the peer's certificates
+                      to its own limits
+
 ### Adapter
 
 ```mach
@@ -376,7 +390,8 @@ pub rec Adapter {
     # zero until a real mach-tls provider is bound, then CLIENT or SERVER
     tls_role:          Role;
     transition_active: bool;
-    # a crypto event whose bytes found no storage, offered again by next_event
+    # a crypto event whose bytes are not all stored, offered again by next_event.
+    # the level's send_length says how far it came
     event_deferred: bool;
     # received crypto frames refused for storage before acknowledgement
     receive_storage_refusals: u64;
@@ -393,6 +408,12 @@ pub rec Adapter {
     tls_started: bool;
     # the lent attempt range, fixed from init_base on
     owned_attempts: quic.connection.ownership.Range;
+    # the crypto frames in flight past the lent attempts, for a long flight. the
+    # one under key k has index attempt_capacity + k
+    more_attempts: quic.storage.flight.Flight[Attempt];
+    # see allow_scoped
+    send_window:    u64;
+    receive_window: u64;
 }
 ```
 
@@ -573,6 +594,46 @@ pub fun receive(adapter: *Adapter, level: Level, offset: u64, data: *u8,
 ```mach
 pub fun next_event(adapter: *Adapter) Event
 ```
+
+### allow_scoped
+
+```mach
+pub fun allow_scoped(adapter: *Adapter, source: u64, send: u64, receive: u64) bool
+```
+
+lets crypto bytes go past max_crypto_per_level at a level, as far as the
+connection has room for them. none do until this is called
+
+| Parameter | |
+| :--- | :--- |
+| `source` | the core that holds the adapter |
+| `send` | bytes all levels together may hold unacknowledged past their own share. what a flight has past that waits in the provider, and is taken up as the peer acknowledges what went before |
+| `receive` | bytes a level may hold past a gap, beside its own share, of a message the tls engine is owed |
+| **returns** | whether a flight that waited has room to go on |
+
+### send_shared
+
+```mach
+pub fun send_shared(adapter: *Adapter) u64
+```
+
+the unacknowledged crypto bytes held in the room allow_scoped gives
+
+| Parameter | |
+| :--- | :--- |
+| **returns** | the bytes past each level's own share, summed over the levels |
+
+### attempt_ready
+
+```mach
+pub fun attempt_ready(adapter: *Adapter) bool
+```
+
+whether the next attempt has a place without storage taken for it
+
+| Parameter | |
+| :--- | :--- |
+| **returns** | false where preparing one has to take a chunk first |
 
 ### complete_event
 

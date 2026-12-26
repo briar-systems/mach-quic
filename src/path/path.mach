@@ -1480,7 +1480,14 @@ fun response_token_valid(manager: *Manager, token: ResponseToken) bool {
         manager.storage.responses[token.index].path_generation == token.path_generation;
 }
 
-fun amplification_allowance(manager: *Manager, index: usize) u64 {
+# the bytes a path may still send before its peer's address is proven, three times
+# what came from it less what went to it (rfc 9000 8.1)
+# ---
+# manager: the paths
+# index:   the path's index
+# ret:     the bytes, all of a u64 for a client or once the address is proven, and
+#          zero for a failed path
+pub fun amplification_allowance(manager: *Manager, index: usize) u64 {
     if (manager.storage.paths[index].state == PATH_FAILED) { ret 0; }
     if (manager.config.role == ROLE_CLIENT || manager.storage.paths[index].address_validated) {
         ret 0 - 1::u64;

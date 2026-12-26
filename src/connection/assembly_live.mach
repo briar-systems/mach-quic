@@ -256,6 +256,73 @@ var refusing: bool;
 var reset_token_advertised: bool;
 #[testing]
 val REFUSAL_CLOSED:         i32 = 98;
+# what to do once the listener has the dialer's hello and nothing has gone back
+#[testing]
+var answering:       u8;
+#[testing]
+val ANSWER_CLOSED:   u8  = 1;
+#[testing]
+val ANSWER_MEASURED: u8  = 2;
+#[testing]
+val ANSWERED:        i32 = 97;
+
+# a close reaches a dialer that has no handshake keys yet, and one that has
+# them: it goes out in every packet type the listener has keys for
+#[testing]
+fun closed_answer(clock: *u64) i32 {
+    clock[0] = clock[0] + 1000;
+    if (transport.begin_close[binding.Binding](?listener.driver, 7, "why"::*u8, 3,
+        instants.instant(clock[0])).status != transport.STATUS_OK) { ret 50; }
+    val levels: [3]u8 = [3]u8{0, 2, 0};
+    var i:      usize = 0;
+    for (i < 3) {
+        val said: transport.Generated = checked_generate(?listener, ?listener_scope,
+            ?wire[0], 1500, instants.instant(clock[0]));
+        if (said.status != transport.STATUS_OK) { ret 51; }
+        # the long header names the packet type, and the last has a short one
+        if (((wire[0] & 0x80) != 0) != (i < 2))         { ret 52; }
+        if (i < 2 && ((wire[0] >> 4) & 3) != levels[i]) { ret 53; }
+        if (i == 0 && !deliver(?dialer, dialer_endpoint(), listener_endpoint(), ?wire[0],
+            said.count, clock[0])) { ret 54; }
+        i = i + 1;
+    }
+    if (checked_generate(?listener, ?listener_scope, ?wire[0], 1500,
+        instants.instant(clock[0])).status != transport.STATUS_CLOSED) { ret 55; }
+    # an initial packet does not say what the application closed with
+    val told: core.Snapshot = core.snapshot(?dialer.storage.core);
+    if (told.state != transport.DRAINING || told.close_error != core.APPLICATION_ERROR ||
+        core.snapshot(?listener.storage.core).close_error != 7) { ret 56; }
+    ret ANSWERED;
+}
+
+# whether `c` takes a byte `past` the crypto bytes it has had at `level`, and
+# refuses the one after it
+#[testing]
+fun buffers_to(c: *assembly.Connection, level: handshake.Level, past: u64, now_ns: u64) bool {
+    var byte:   [1]u8;
+    val source: u64 = c.storage.core.config.source;
+    val had:    u64 = c.handshake.levels[(level - 1)::usize].receive_contiguous;
+    ret handshake.receive_scoped(?c.handshake, source, level, had + past, ?byte[0], 1,
+        now_ns).error == handshake.ERROR_LIMIT &&
+        handshake.receive_scoped(?c.handshake, source, level, had + past - 1, ?byte[0], 1,
+        now_ns).status == handshake.STATUS_MORE;
+}
+
+# rfc 9000 7.5: 4096 bytes past a gap, and a message longer than that only
+# where the tls engine is owed the peer's certificates
+#[testing]
+fun measured_answer(clock: *u64) i32 {
+    val least: u64 = assembly.CRYPTO_PER_LEVEL::u64;
+    val chain: u64 = least +
+        config.certificate_message_bytes(dialer_tls.config.limits)::u64;
+    if (!buffers_to(?listener, handshake.INITIAL, least, clock[0]) ||
+        !buffers_to(?dialer, handshake.INITIAL, least, clock[0])) { ret 50; }
+    var served: u64 = least;
+    if (dialer_chain != nil) { served = chain; }
+    if (!buffers_to(?listener, handshake.HANDSHAKE, served, clock[0]) ||
+        !buffers_to(?dialer, handshake.HANDSHAKE, chain, clock[0])) { ret 51; }
+    ret ANSWERED;
+}
 
 # the front listener answers the dialer's Initial the way a busy server would,
 # then the dialer must be draining on CONNECTION_REFUSED with nothing else
@@ -517,6 +584,17 @@ var datagram_frame_size: usize;
 #[testing]
 var listener_unvalidated: bool;
 
+# when set, both ends hold these chains instead of the small one the other
+# tests use. a client that holds one is asked for it
+#[testing]
+var listener_chain: *Issued;
+#[testing]
+var dialer_chain:   *Issued;
+
+# when set, the handshake crosses a link that drops and reorders as it says
+#[testing]
+var handshake_link: *Lossy;
+
 # when set, both ends advertise the default windows instead of one chunk a
 # stream
 #[testing]
@@ -580,6 +658,10 @@ fun connection_config(role: transport.Role) assembly.Config {
     value.max_datagram_frame_size = datagram_frame_size;
     if (handshake_deadline_ns != 0) {
         value.tls_deadline = opt[time.Instant].some{instants.instant(handshake_deadline_ns)};
+    }
+    # room for a long chain each way, and for what it grows into
+    if (listener_chain != nil || dialer_chain != nil) {
+        value.tls_budget = 4 * ISSUED_CAPACITY;
     }
     ret value;
 }
@@ -883,7 +965,8 @@ test assembly__production_h3_capacity_routing_and_close_share_one_binding {
     val core_scope: *cancel.Scope = embedded_scope(
         ?pump_scratch.receive_header[0], assembly.MAX_UDP_PAYLOAD);
     val handshake_scope: *cancel.Scope = embedded_scope(
-        (?dialer_storage.crypto_attempts[0])::*u8, 8 * $size_of(handshake.Attempt));
+        (?dialer_storage.crypto_attempts[0])::*u8,
+        assembly.CRYPTO_ATTEMPTS * $size_of(handshake.Attempt));
     val cid_scope: *cancel.Scope = embedded_scope(
         (?dialer_storage.local_cids[0])::*u8,
         assembly.CONNECTION_ID_CAPACITY * $size_of(cid_api.Entry));
@@ -1511,6 +1594,50 @@ var response_bytes: [1400]u8;
 #[testing]
 var reply_bytes:    [1400]u8;
 
+#[testing]
+val ISSUED_CAPACITY: usize = 32768;
+
+# a chain made for a test, each certificate as large as it asks
+#[testing]
+rec Issued {
+    der:          [32768]u8;
+    certificates: [2]cert.Certificate;
+    count:        usize;
+    bytes:        usize;
+}
+
+#[testing]
+var issued_by_listener: Issued;
+#[testing]
+var issued_by_dialer:   Issued;
+
+# a chain of `count` certificates with `padding` bytes in each
+#[testing]
+fun issue_chain(output: *Issued, count: usize, padding: usize) bool {
+    output.count = count;
+    output.bytes = 0;
+    var i: usize = 0;
+    for (i < count) {
+        val length: usize = test_credentials.issue(i::u8 + 2, padding,
+            contracts.Buffer{data: ?output.der[output.bytes],
+            capacity: ISSUED_CAPACITY - output.bytes});
+        if (length == 0) { ret false; }
+        output.certificates[i] = cert.Certificate{der: ?output.der[output.bytes],
+            der_len: length};
+        output.bytes = output.bytes + length;
+        i            = i + 1;
+    }
+    ret true;
+}
+
+# the limits of an engine that takes and sends the chains a test issues
+#[testing]
+fun long_chain_limits(limits: *config.Limits) {
+    limits.max_client_flight_bytes = 2 * ISSUED_CAPACITY;
+    limits.max_server_flight_bytes = 2 * ISSUED_CAPACITY;
+    limits.max_chain_bytes         = ISSUED_CAPACITY;
+}
+
 # a direct server acceptance with no retry, so the test drives only the path
 # under scrutiny
 #[testing]
@@ -1522,9 +1649,22 @@ fun establish_direct(dialer_payload: usize, listener_payload: usize,
     var identity:      credentials.Identity;
     if (!test_credentials.load_credentials(?identity, ?chain_storage[0], ?key,
         ?owner)) { ret 1; }
+    var issuer:          cert.Certificate     = test_credentials.issuer();
+    var issued_trust:    cert.TrustStore      = cert.TrustStore{anchors: ?issuer, len: 1};
+    var dialer_identity: credentials.Identity = identity;
+    if (listener_chain != nil) {
+        identity.chain = cert.Chain{certificates: ?listener_chain.certificates[0],
+            len: listener_chain.count};
+    }
+    if (dialer_chain != nil) {
+        dialer_identity.chain = cert.Chain{certificates: ?dialer_chain.certificates[0],
+            len: dialer_chain.count};
+    }
+    var client_trust: *cert.TrustStore = nil;
+    if (dialer_chain != nil) { client_trust = ?issued_trust; }
     var generation: credentials.Generation = credentials.empty_generation();
-    if (credentials.initialize(?generation, ?identity, 1, 0, nil,
-        false) != contracts.OK) { ret 2; }
+    if (credentials.initialize(?generation, ?identity, 1, 0, client_trust,
+        client_trust != nil) != contracts.OK) { ret 2; }
     var store: credentials.Store = credentials.empty_store();
     if (credentials.initialize_store(?store, ?generation) != contracts.OK) {
         ret 3;
@@ -1574,10 +1714,14 @@ fun establish_direct(dialer_payload: usize, listener_payload: usize,
     listener_tls_config.limits.max_server_flight_bytes  = 8192;
     listener_tls_config.limits.max_chain_bytes          = 4096;
     listener_tls_config.limits.max_ticket_bytes         = 4096;
-    var anchor:         cert.Certificate = test_credentials.anchor();
-    var trust:          cert.TrustStore  = cert.TrustStore{anchors: ?anchor, len: 1};
-    var dialer_counter: u8               = 91;
-    var dialer_entropy: secret.Entropy   = secret.Entropy{
+    if (listener_chain != nil || dialer_chain != nil) {
+        long_chain_limits(?listener_tls_config.limits);
+    }
+    var anchor: cert.Certificate = test_credentials.anchor();
+    if (listener_chain != nil) { anchor = issuer; }
+    var trust:          cert.TrustStore = cert.TrustStore{anchors: ?anchor, len: 1};
+    var dialer_counter: u8              = 91;
+    var dialer_entropy: secret.Entropy  = secret.Entropy{
         context: ?dialer_counter, secret_context: nil,
         fn_fill: test_credentials.deterministic_entropy, initialized: true
     };
@@ -1605,6 +1749,10 @@ fun establish_direct(dialer_payload: usize, listener_payload: usize,
     dialer_tls_config.limits.max_client_flight_bytes  = 8192;
     dialer_tls_config.limits.max_chain_bytes          = 4096;
     dialer_tls_config.limits.max_ticket_bytes         = 4096;
+    if (dialer_chain != nil) { dialer_tls_config.client_identity = ?dialer_identity; }
+    if (listener_chain != nil || dialer_chain != nil) {
+        long_chain_limits(?dialer_tls_config.limits);
+    }
     val engine_ready: bool = client.init(?dialer_tls, ?dialer_tls_config,
         dialer_engine_lease(),
         client.ExtraExtension{kind: client.QUIC_TRANSPORT_PARAMETERS,
@@ -1691,7 +1839,13 @@ fun establish_direct(dialer_payload: usize, listener_payload: usize,
     initial.received_at = instants.instant(clock[0]);
     if (transport.receive_datagram[binding.Binding](?listener.driver,
         ?initial).status != transport.STATUS_OK) { ret 12; }
-    if (exchange(clock, moved, 24) != 0) { ret refusal(); }
+    if (answering == ANSWER_CLOSED)   { ret closed_answer(clock); }
+    if (answering == ANSWER_MEASURED) { ret measured_answer(clock); }
+    if (handshake_link != nil) {
+        val crossed: i32 = cross_link(clock, first.count);
+        if (crossed != 0) { ret crossed; }
+    }
+    or (exchange(clock, moved, 24) != 0) { ret refusal(); }
     if (dialer.storage.handshake_block.data != nil || listener.storage.handshake_block.data != nil ||
         dialer.storage.core.storage.handshake_block != nil ||
         listener.storage.core.storage.negotiation.retry_token != nil ||
@@ -2995,6 +3149,9 @@ rec Lossy {
     held_at:     u64;
     dropped:     usize;
     reordered:   usize;
+    # bytes the source sent, and those of them the sink got
+    sent:      usize;
+    delivered: usize;
 }
 
 #[testing]
@@ -3030,6 +3187,7 @@ fun lossy_carry(source: *assembly.Connection, sink: *assembly.Connection,
         if (generated.status == transport.STATUS_EMPTY ||
             generated.status == transport.STATUS_BLOCKED) { brk; }
         if (generated.status != transport.STATUS_OK) { ret false; }
+        lossy.sent = lossy.sent + generated.count;
         val roll: u64 = lossy_roll(lossy);
         if (roll < lossy.loss) {
             lossy.dropped = lossy.dropped + 1;
@@ -3043,9 +3201,11 @@ fun lossy_carry(source: *assembly.Connection, sink: *assembly.Connection,
             if (!deliver(sink, sink_local, sink_peer, ?wire[0], generated.count, now_ns)) {
                 ret false;
             }
+            lossy.delivered = lossy.delivered + generated.count;
             if (lossy.held_length > 0) {
                 if (!deliver(sink, sink_local, sink_peer, ?lossy.held[0],
                     lossy.held_length, now_ns)) { ret false; }
+                lossy.delivered   = lossy.delivered + lossy.held_length;
                 lossy.held_length = 0;
             }
         }
@@ -3060,6 +3220,39 @@ fun fire_due(c: *assembly.Connection, now_ns: u64) bool {
     if (!due.armed || instants.nanos(due.deadline) > now_ns) { ret true; }
     ret transport.on_timeout[binding.Binding](?c.driver, due, instants.instant(now_ns)).status !=
         transport.STATUS_ERROR;
+}
+
+# carries the rest of a handshake over handshake_link, firing both ends' timers.
+# `arrived` is what the listener has had already. no address is proven until a
+# handshake packet comes from it, and until then the listener sends it no more
+# than three times what it got (rfc 9000 8.1)
+#[testing]
+fun cross_link(clock: *u64, arrived: usize) i32 {
+    var forward:  Lossy = @handshake_link;
+    var backward: Lossy = @handshake_link;
+    backward.seed     = forward.seed * 31 + 7;
+    forward.delivered = arrived;
+    var round: usize = 0;
+    for (round < 4096) {
+        clock[0] = next_deadline(clock[0]);
+        if (!fire_due(?dialer, clock[0]) || !fire_due(?listener, clock[0])) { ret 60; }
+        val unproven: bool = !listener.storage.path_values[0].address_validated;
+        if (!lossy_carry(?listener, ?dialer, ?listener_scope, dialer_endpoint(),
+            listener_endpoint(), clock[0], ?backward)) { ret 61; }
+        if (unproven && backward.sent > 3 * forward.delivered) { ret 62; }
+        if (!lossy_carry(?dialer, ?listener, ?dialer_scope, listener_endpoint(),
+            dialer_endpoint(), clock[0], ?forward)) { ret 63; }
+        if (dialer.storage.handshake_block.data == nil &&
+            listener.storage.handshake_block.data == nil) {
+            handshake_link.dropped   = forward.dropped + backward.dropped;
+            handshake_link.reordered = forward.reordered + backward.reordered;
+            handshake_link.sent      = backward.sent;
+            handshake_link.delivered = forward.delivered;
+            ret 0;
+        }
+        round = round + 1;
+    }
+    ret 64;
 }
 
 #[testing]
@@ -4068,9 +4261,9 @@ test assembly__a_connection_copied_after_its_lease_was_taken_is_refused {
 # bytes. a failure means that cost moved. decide it deliberately, and update
 # these numbers and the readme together
 #[testing]
-val GUARD_HANDSHAKE_DIALER_SEND:   usize = 6;
+val GUARD_HANDSHAKE_DIALER_SEND:   usize = 5;
 #[testing]
-val GUARD_HANDSHAKE_LISTENER_SEND: usize = 7;
+val GUARD_HANDSHAKE_LISTENER_SEND: usize = 8;
 #[testing]
 val GUARD_HANDSHAKE_DIALER_TLS:    usize = 8704;
 #[testing]
@@ -4519,4 +4712,131 @@ test assembly__a_hundred_requests_run_at_once_twice_over_and_one_more_ends_the_c
     if (listener.storage.core.state == transport.ACTIVE ||
         listener.storage.core.close_error != core.STREAM_LIMIT_ERROR) { ret 28; }
     ret 0;
+}
+
+# establishes over a link of `loss` in a thousand, the server with a chain of
+# `served` certificates and the client with one of `dialed`, `padding` bytes in
+# each. the listener has not proven the client's address
+#[testing]
+fun cross_issued(served: usize, dialed: usize, padding: usize, loss: u64, seed: u64,
+    clock: *u64, moved: *usize) i32 {
+    listener_chain = nil;
+    dialer_chain   = nil;
+    if (served > 0) {
+        if (!issue_chain(?issued_by_listener, served, padding)) { ret 50; }
+        listener_chain = ?issued_by_listener;
+    }
+    if (dialed > 0) {
+        if (!issue_chain(?issued_by_dialer, dialed, padding)) { ret 51; }
+        dialer_chain = ?issued_by_dialer;
+    }
+    var link: Lossy;
+    link.loss            = loss;
+    link.seed            = seed;
+    handshake_link       = ?link;
+    listener_unvalidated = true;
+    val established: i32 = establish_direct(1500, 1500, 8, clock, moved);
+    handshake_link       = nil;
+    listener_unvalidated = false;
+    if (established != 0) { ret established; }
+
+    # nothing of the handshake is held once the last packet lost is answered for
+    var waits: usize = 0;
+    for (waits < 32 && (!holds(?dialer, GUARD_IDLE_CHUNKS, GUARD_IDLE_CHUNKS) ||
+        !holds(?listener, GUARD_IDLE_CHUNKS, GUARD_IDLE_CHUNKS))) {
+        if (settle(clock, moved) != 0) { ret 52; }
+        waits = waits + 1;
+    }
+    if (waits == 32)                                                             { ret 53; }
+    if (dialed > 0 && !core.snapshot(?listener.storage.core).peer_authenticated) { ret 54; }
+    ret 0;
+}
+
+# the same over a link that loses nothing, and then a stream across it
+#[testing]
+fun establish_issued(served: usize, dialed: usize, padding: usize) i32 {
+    var clock:   u64   = 1000;
+    var moved:   usize = 0;
+    val crossed: i32   = cross_issued(served, dialed, padding, 0, 1, ?clock, ?moved);
+    if (crossed != 0) { ret crossed; }
+    var peak: Peak;
+    ret active_transfer(8192, ?peak, ?clock, ?moved);
+}
+
+# ends both ends of establish_direct at once, so the next one finds them unused
+#[testing]
+fun release_direct() bool {
+    ret transport.cancel_connection[binding.Binding](?dialer.driver) &&
+        transport.cancel_connection[binding.Binding](?listener.driver) &&
+        transport.finish_close[binding.Binding](?dialer.driver).status == transport.STATUS_OK &&
+        transport.finish_close[binding.Binding](?listener.driver).status == transport.STATUS_OK &&
+        assembly.release_closed(?dialer) && assembly.release_closed(?listener) &&
+        operation_ok(cancel.dnit(?dialer_scope)) && operation_ok(cancel.dnit(?listener_scope));
+}
+
+test assembly__a_server_with_a_chain_of_5_kb_completes_the_handshake {
+    val established: i32 = establish_issued(2, 0, 2200);
+    if (established != 0)                                                   { ret established; }
+    if (issued_by_listener.bytes < 5000 || issued_by_listener.bytes > 6000) { ret 2; }
+    ret 0;
+}
+
+test assembly__a_server_with_a_chain_of_20_kb_completes_the_handshake {
+    val established: i32 = establish_issued(2, 0, 9800);
+    if (established != 0)                 { ret established; }
+    if (issued_by_listener.bytes < 20000) { ret 2; }
+    ret 0;
+}
+
+test assembly__a_client_certificate_over_4_kb_completes_the_handshake {
+    val established: i32 = establish_issued(0, 1, 4200);
+    if (established != 0)              { ret established; }
+    if (issued_by_dialer.bytes < 4500) { ret 2; }
+    ret 0;
+}
+
+# one packet in five is lost each way, and one in ten comes late
+test assembly__long_chains_cross_a_link_that_drops_and_reorders {
+    var seed: u64 = 1;
+    for (seed <= 24) {
+        var clock:       u64   = 1000;
+        var moved:       usize = 0;
+        val established: i32   = cross_issued(2, 2, 9800, 200, seed, ?clock, ?moved);
+        if (established != 0) {
+            val dialed: core.Snapshot = core.snapshot(?dialer.storage.core);
+            val served: core.Snapshot = core.snapshot(?listener.storage.core);
+            print.eprintlnf("seed {} ended with {}, dialer closed for {} of {}, listener for {} of {}",
+                seed, established::i64, dialed.close_error, dialed.provider_error,
+                served.close_error, served.provider_error);
+            ret 1;
+        }
+        if (!release_direct()) { ret 2; }
+        seed = seed + 1;
+    }
+    ret 0;
+}
+
+test assembly__a_close_before_the_client_has_the_handshake_keys_reaches_it {
+    var clock: u64   = 1000;
+    var moved: usize = 0;
+    answering = ANSWER_CLOSED;
+    ret establish_direct(1500, 1500, 8, ?clock, ?moved) - ANSWERED;
+}
+
+test assembly__a_server_not_owed_a_certificate_buffers_no_more_than_the_least {
+    var clock: u64   = 1000;
+    var moved: usize = 0;
+    answering = ANSWER_MEASURED;
+    if (!issue_chain(?issued_by_listener, 2, 2200)) { ret 50; }
+    listener_chain = ?issued_by_listener;
+    ret establish_direct(1500, 1500, 8, ?clock, ?moved) - ANSWERED;
+}
+
+test assembly__a_server_owed_a_certificate_buffers_as_long_a_one_as_tls_takes {
+    var clock: u64   = 1000;
+    var moved: usize = 0;
+    answering = ANSWER_MEASURED;
+    if (!issue_chain(?issued_by_dialer, 2, 2200)) { ret 50; }
+    dialer_chain = ?issued_by_dialer;
+    ret establish_direct(1500, 1500, 8, ?clock, ?moved) - ANSWERED;
 }
