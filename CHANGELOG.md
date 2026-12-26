@@ -15,6 +15,7 @@
 - A client keeps its probe timer until the server has validated its address, and a server arms none while the anti-amplification limit holds it back (RFC 9002 6.2.2.1). Both sides could wait for each other (#365).
 - A lost Handshake packet is sent again even where 1-RTT packets fill the congestion window, which the peer cannot acknowledge before it has the handshake (#365).
 - Path MTU probes wait until the handshake is confirmed (RFC 9000 14.3) (#365).
+- `test/fuzz` builds again. It still sealed packets the way 0.34 did.
 
 ## [0.35.0] - 2026-12-26
 
