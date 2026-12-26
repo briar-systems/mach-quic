@@ -44,6 +44,7 @@ pub rec State {
     cubic_epoch_window:        u64;
     cubic_epoch_started_at_ns: u64;
     cubic_paused_ns:           u64;
+    cubic_k:                   f64;
     cubic_estimate:            f64;
     cubic_accumulator:         u64;
     mode:                      u8;
@@ -324,6 +325,11 @@ fun start_cubic_epoch(state: *State, now_ns: u64) {
     state.cubic_epoch_window        = state.congestion_window;
     state.cubic_estimate            = state.congestion_window::f64;
     state.cubic_accumulator         = 0;
+
+    # rfc 9438 4.2: K, which holds for the whole epoch
+    val mds:   f64 = state.config.max_datagram_size::f64;
+    val short: f64 = state.cubic_window_max::f64 / mds - state.cubic_epoch_window::f64 / mds;
+    state.cubic_k = cube_root(short / 0.4);
 }
 
 fun cubic_elapsed_ns(state: *State, now_ns: u64) u64 {
@@ -339,14 +345,11 @@ fun cubic_elapsed_ns(state: *State, now_ns: u64) u64 {
 }
 
 fun cubic_target(state: *State, now_ns: u64, rtt_ns: u64) u64 {
-    val mds:          f64 = state.config.max_datagram_size::f64;
-    val origin:       f64 = state.cubic_window_max::f64 / mds;
-    val epoch_window: f64 = state.cubic_epoch_window::f64 / mds;
-    var k:            f64 = 0.0;
-    if (origin > epoch_window) { k = cube_root((origin - epoch_window) / 0.4); }
+    val mds:     f64 = state.config.max_datagram_size::f64;
+    val origin:  f64 = state.cubic_window_max::f64 / mds;
     val elapsed: f64 = cubic_elapsed_ns(state, now_ns)::f64 / 1000000000.0;
     val rtt:     f64 = rtt_ns::f64 / 1000000000.0;
-    val offset:  f64 = elapsed + rtt - k;
+    val offset:  f64 = elapsed + rtt - state.cubic_k;
     var target:  f64 = origin + 0.4 * offset * offset * offset;
     if (target < 0.0) { target = 0.0; }
     if (target >= state.config.maximum_window::f64 / mds) {
@@ -471,26 +474,25 @@ pub fun on_recovery(state: *State, signals: Signals) UpdateResult {
         ret update_error(ERROR_EVENTS, state);
     }
 
-    var next_state: State = state[0];
-    var result:     UpdateResult;
+    var result: UpdateResult;
     if (has_retry || signals.retry) {
-        next_state   = init(next_state.config, signals.now_ns);
+        @state       = init(state.config, signals.now_ns);
         result.reset = true;
     }
     or {
-        val old_recovery_start: u64  = next_state.recovery_start_ns;
+        val old_recovery_start: u64  = state.recovery_start_ns;
         var new_congestion:     bool = signals.ecn_congestion &&
-            (!next_state.has_recovery_start || signals.ecn_sent_at_ns > old_recovery_start);
-        if (has_loss && (!next_state.has_recovery_start || latest_lost_sent_at > old_recovery_start)) {
+            (!state.has_recovery_start || signals.ecn_sent_at_ns > old_recovery_start);
+        if (has_loss && (!state.has_recovery_start || latest_lost_sent_at > old_recovery_start)) {
             new_congestion = true;
         }
         if (signals.persistent_congestion) {
-            enter_recovery(?next_state, signals.bytes_in_flight_before, signals.now_ns);
-            persistent_collapse(?next_state, signals.now_ns);
+            enter_recovery(state, signals.bytes_in_flight_before, signals.now_ns);
+            persistent_collapse(state, signals.now_ns);
             result.reduced = true;
         }
         or (new_congestion) {
-            enter_recovery(?next_state, signals.bytes_in_flight_before, signals.now_ns);
+            enter_recovery(state, signals.bytes_in_flight_before, signals.now_ns);
             result.reduced = true;
         }
         or {
@@ -498,21 +500,20 @@ pub fun on_recovery(state: *State, signals: Signals) UpdateResult {
             for (i < signals.event_count) {
                 val event: recovery.Event = signals.events[i];
                 if (event.kind == recovery.EVENT_ACKED && event.in_flight) {
-                    if (next_state.in_recovery && event.sent_at_ns > next_state.recovery_start_ns) {
-                        next_state.in_recovery = false;
-                        update_mode(?next_state);
+                    if (state.in_recovery && event.sent_at_ns > state.recovery_start_ns) {
+                        state.in_recovery = false;
+                        update_mode(state);
                     }
-                    if (!next_state.in_recovery && signals.growth_permitted &&
-                        !next_state.application_limited && !next_state.flow_control_limited) {
-                        grow(?next_state, event.bytes::u64, signals.now_ns, signals.smoothed_rtt_ns);
+                    if (!state.in_recovery && signals.growth_permitted &&
+                        !state.application_limited && !state.flow_control_limited) {
+                        grow(state, event.bytes::u64, signals.now_ns, signals.smoothed_rtt_ns);
                     }
                 }
                 i = i + 1;
             }
         }
-        next_state.last_event_at_ns = signals.now_ns;
+        state.last_event_at_ns = signals.now_ns;
     }
-    state[0]                  = next_state;
     result.ok                 = true;
     result.acknowledged_bytes = acknowledged;
     result.lost_bytes         = lost;

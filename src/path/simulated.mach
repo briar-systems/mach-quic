@@ -65,11 +65,9 @@ test path__unauthenticated_duplicate_and_pre_handshake_peer_changes_publish_noth
     var paths:      [3]path.Path;
     var challenges: [4]path.Challenge;
     var responses:  [4]path.Response;
-    var sends:      [4]path.SendReservation;
     val storage:    path.Storage = path.Storage{paths: ?paths[0], path_capacity: 3,
         challenges: ?challenges[0], challenge_capacity: 4,
-        responses:  ?responses[0], response_capacity: 4,
-        sends:      ?sends[0], send_capacity: 4};
+        responses:  ?responses[0], response_capacity: 4};
     val original: path.Endpoint = endpoint(1, 4433, 1, 55000);
     val changed:  path.Endpoint = endpoint(1, 4433, 1, 55001);
     var manager:  path.Manager  = initialize_manager(config(101, path.ROLE_SERVER, true), storage, original);
@@ -88,11 +86,9 @@ test path__nat_rebinding_selects_preserves_policy_state_and_enforces_amplificati
     var paths:      [4]path.Path;
     var challenges: [8]path.Challenge;
     var responses:  [4]path.Response;
-    var sends:      [4]path.SendReservation;
     val storage:    path.Storage = path.Storage{paths: ?paths[0], path_capacity: 4,
         challenges: ?challenges[0], challenge_capacity: 8,
-        responses:  ?responses[0], response_capacity: 4,
-        sends:      ?sends[0], send_capacity: 4};
+        responses:  ?responses[0], response_capacity: 4};
     val original: path.Endpoint = endpoint(1, 4433, 1, 55000);
     val rebound:  path.Endpoint = endpoint(1, 4433, 1, 55001);
     var manager:  path.Manager  = initialize_manager(config(102, path.ROLE_SERVER, true), storage, original);
@@ -115,12 +111,12 @@ test path__nat_rebinding_selects_preserves_policy_state_and_enforces_amplificati
         100, 80, true, path.VALIDATION_PATH);
     if (duplicate_challenge.error != path.ERROR_DUPLICATE) { ret 1; }
     val prepared: path.PreparedChallenge = path.prepare_challenge(?manager, moved.handle);
-    val reserved: path.SendResult        = path.reserve_send(?manager, moved.handle, 1200, true);
+    val admitted: path.SendResult        = path.admit_send(?manager, moved.handle, 1200, true, 0);
     if (prepared.status != path.STATUS_OK || prepared.minimum_datagram_size != 1200 ||
-        prepared.maximum_datagram_size != 1200 || reserved.status != path.STATUS_OK ||
-        path.publish_send(?manager, reserved.token).status != path.STATUS_OK ||
+        prepared.maximum_datagram_size != 1200 || admitted.status != path.STATUS_OK ||
+        path.on_packet_sent(?manager, moved.handle, 1200, false).status != path.STATUS_OK ||
         path.publish_challenge(?manager, prepared.token, 20).status != path.STATUS_OK ||
-        path.reserve_send(?manager, moved.handle, 1, true).status != path.STATUS_BLOCKED ||
+        path.admit_send(?manager, moved.handle, 1, true, 0).status != path.STATUS_BLOCKED ||
         path.receive_response(?manager, challenge(30), 30).status != path.STATUS_DROPPED) { ret 1; }
     val validated: path.ValidationResult = path.receive_response(?manager, data, 30);
     current = path.snapshot(?manager, moved.handle);
@@ -161,11 +157,9 @@ test path__disabled_migration_still_permits_rebinding_and_preferred_addresses {
     var paths:      [5]path.Path;
     var challenges: [6]path.Challenge;
     var responses:  [4]path.Response;
-    var sends:      [4]path.SendReservation;
     val storage:    path.Storage = path.Storage{paths: ?paths[0], path_capacity: 5,
         challenges: ?challenges[0], challenge_capacity: 6,
-        responses:  ?responses[0], response_capacity: 4,
-        sends:      ?sends[0], send_capacity: 4};
+        responses:  ?responses[0], response_capacity: 4};
     val original:      path.Endpoint = endpoint(1, 4433, 1, 55000);
     var server_config: path.Config   = config(103, path.ROLE_SERVER, true);
     server_config.allow_peer_active_migration = false;
@@ -180,11 +174,9 @@ test path__disabled_migration_still_permits_rebinding_and_preferred_addresses {
     var client_paths:      [4]path.Path;
     var client_challenges: [4]path.Challenge;
     var client_responses:  [2]path.Response;
-    var client_sends:      [2]path.SendReservation;
     val client_storage:    path.Storage = path.Storage{paths: ?client_paths[0], path_capacity: 4,
         challenges: ?client_challenges[0], challenge_capacity: 4,
-        responses:  ?client_responses[0], response_capacity: 2,
-        sends:      ?client_sends[0], send_capacity: 2};
+        responses:  ?client_responses[0], response_capacity: 2};
     var client_config: path.Config = config(104, path.ROLE_CLIENT, true);
     client_config.peer_disabled_active_migration = true;
     var client: path.Manager = initialize_manager(client_config, client_storage, original);
@@ -214,9 +206,9 @@ test path__disabled_migration_still_permits_rebinding_and_preferred_addresses {
         !migrated.reset_congestion || !migrated.reset_rtt || !migrated.reset_ecn ||
         !migrated.rotate_connection_id ||
         client_paths[preferred.handle.index].congestion.congestion_window == 5000 ||
-        path.retain_recovery(?client, migrated.previous).status != path.STATUS_OK ||
+        path.on_packet_sent(?client, migrated.previous, 1200, true).status != path.STATUS_OK ||
         path.release(?client, migrated.previous).status != path.STATUS_BLOCKED ||
-        path.release_recovery(?client, migrated.previous).status != path.STATUS_OK ||
+        path.on_packet_settled(?client, migrated.previous, 1200, true).status != path.STATUS_OK ||
         path.release(?client, migrated.previous).status != path.STATUS_OK) {
         ret 1;
     }
@@ -227,18 +219,15 @@ test path__packet_number_ordering_prevents_migration_rollback {
     var paths:      [4]path.Path;
     var challenges: [4]path.Challenge;
     var responses:  [4]path.Response;
-    var sends:      [4]path.SendReservation;
     val storage:    path.Storage = path.Storage{paths: ?paths[0], path_capacity: 4,
         challenges: ?challenges[0], challenge_capacity: 4,
-        responses:  ?responses[0], response_capacity: 4,
-        sends:      ?sends[0], send_capacity: 4};
+        responses:  ?responses[0], response_capacity: 4};
     val original:          path.Endpoint = endpoint(1, 4433, 1, 55000);
     val migrated_endpoint: path.Endpoint = endpoint(1, 4433, 2, 55000);
     var manager:           path.Manager  = initialize_manager(config(105, path.ROLE_SERVER, true), storage, original);
     path.confirm_handshake(?manager);
     path.observe(?manager, original, 100, 100, true, true, true, true, 1);
     val old_handle:       path.Handle      = path.selected(?manager).handle;
-    val queued_old:       path.SendResult  = path.reserve_send(?manager, old_handle, 100, true);
     val no_connection_id: path.Observation = path.observe(?manager, migrated_endpoint, 101, 100,
         true, true, true, false, 2);
     if (no_connection_id.status != path.STATUS_BLOCKED || !no_connection_id.created ||
@@ -246,12 +235,9 @@ test path__packet_number_ordering_prevents_migration_rollback {
     val migrated: path.Observation = path.observe(?manager, migrated_endpoint, 102, 100,
         true, true, true, true, 3);
     if (!migrated.selected || migrated.migration != path.MIGRATION_PEER) { ret 1; }
-    val completed_send: path.OperationResult = path.publish_send(?manager, queued_old.token);
-    if (completed_send.status != path.STATUS_OK ||
-        path.snapshot(?manager, old_handle).reserved_bytes != 0 ||
-        path.snapshot(?manager, old_handle).sent_bytes != 100) {
-        ret 1;
-    }
+    # a path given up still counts what leaves on it
+    if (path.on_packet_sent(?manager, old_handle, 100, false).status != path.STATUS_OK ||
+        path.snapshot(?manager, old_handle).sent_bytes != 100) { ret 1; }
     val reordered: path.Observation = path.observe(?manager, original, 99, 100,
         true, true, true, true, 4);
     if (reordered.selected || path.selected(?manager).handle.index != migrated.handle.index) { ret 1; }
@@ -268,11 +254,9 @@ test path__challenge_and_response_ownership_rejects_stale_generations {
     var paths:      [3]path.Path;
     var challenges: [1]path.Challenge;
     var responses:  [1]path.Response;
-    var sends:      [1]path.SendReservation;
     val storage:    path.Storage = path.Storage{paths: ?paths[0], path_capacity: 3,
         challenges: ?challenges[0], challenge_capacity: 1,
-        responses:  ?responses[0], response_capacity: 1,
-        sends:      ?sends[0], send_capacity: 1};
+        responses:  ?responses[0], response_capacity: 1};
     val original: path.Endpoint = endpoint(1, 4433, 1, 55000);
     var manager:  path.Manager  = initialize_manager(config(106, path.ROLE_CLIENT, true), storage, original);
     path.confirm_handshake(?manager);
@@ -305,11 +289,9 @@ test path__path_response_queuing_is_exact_and_amplification_aware {
     var paths:      [2]path.Path;
     var challenges: [2]path.Challenge;
     var responses:  [2]path.Response;
-    var sends:      [2]path.SendReservation;
     val storage:    path.Storage = path.Storage{paths: ?paths[0], path_capacity: 2,
         challenges: ?challenges[0], challenge_capacity: 2,
-        responses:  ?responses[0], response_capacity: 2,
-        sends:      ?sends[0], send_capacity: 2};
+        responses:  ?responses[0], response_capacity: 2};
     val initial:      path.Endpoint        = endpoint(1, 4433, 1, 55000);
     var manager:      path.Manager         = initialize_manager(config(107, path.ROLE_SERVER, false), storage, initial);
     val handle:       path.Handle          = path.selected(?manager).handle;
@@ -339,11 +321,9 @@ test path__validation_timeout_reverts_and_preserves_prepared_token_ownership {
     var paths:      [4]path.Path;
     var challenges: [3]path.Challenge;
     var responses:  [2]path.Response;
-    var sends:      [2]path.SendReservation;
     val storage:    path.Storage = path.Storage{paths: ?paths[0], path_capacity: 4,
         challenges: ?challenges[0], challenge_capacity: 3,
-        responses:  ?responses[0], response_capacity: 2,
-        sends:      ?sends[0], send_capacity: 2};
+        responses:  ?responses[0], response_capacity: 2};
     val original:  path.Endpoint = endpoint(1, 4433, 1, 55000);
     val alternate: path.Endpoint = endpoint(1, 4433, 2, 55000);
     var manager:   path.Manager  = initialize_manager(config(108, path.ROLE_SERVER, true), storage, original);
@@ -379,11 +359,9 @@ test path__a_failed_mtu_validation_fails_the_path {
     var paths:      [2]path.Path;
     var challenges: [2]path.Challenge;
     var responses:  [1]path.Response;
-    var sends:      [1]path.SendReservation;
     val storage:    path.Storage = path.Storage{paths: ?paths[0], path_capacity: 2,
         challenges: ?challenges[0], challenge_capacity: 2,
-        responses:  ?responses[0], response_capacity: 1,
-        sends:      ?sends[0], send_capacity: 1};
+        responses:  ?responses[0], response_capacity: 1};
     val initial: path.Endpoint = endpoint(1, 4433, 1, 55000);
     var manager: path.Manager  = initialize_manager(config(109, path.ROLE_CLIENT, true), storage, initial);
     val handle:  path.Handle   = path.selected(?manager).handle;
@@ -401,38 +379,37 @@ test path__a_failed_mtu_validation_fails_the_path {
     ret 0;
 }
 
-test path__send_reservations_cannot_overspend_or_alias_a_reused_slot {
+test path__sends_spend_the_amplification_limit_and_settle_once {
     var paths:      [2]path.Path;
     var challenges: [1]path.Challenge;
     var responses:  [1]path.Response;
-    var sends:      [2]path.SendReservation;
     val storage:    path.Storage = path.Storage{paths: ?paths[0], path_capacity: 2,
         challenges: ?challenges[0], challenge_capacity: 1,
-        responses:  ?responses[0], response_capacity: 1,
-        sends:      ?sends[0], send_capacity: 2};
+        responses:  ?responses[0], response_capacity: 1};
     val initial: path.Endpoint = endpoint(1, 4433, 1, 55000);
     var manager: path.Manager  = initialize_manager(config(110, path.ROLE_SERVER, false), storage, initial);
     path.confirm_handshake(?manager);
     val handle: path.Handle = path.selected(?manager).handle;
     path.observe(?manager, initial, 1, 800, false, true, true, true, 1);
-    val cancelled: path.SendResult = path.reserve_send(?manager, handle, 1200, true);
-    if (path.cancel_send(?manager, cancelled.token).status != path.STATUS_OK) { ret 1; }
-    val published: path.SendResult = path.reserve_send(?manager, handle, 1200, true);
-    if (published.token.generation == cancelled.token.generation ||
-        path.publish_send(?manager, cancelled.token).status != path.STATUS_STALE ||
-        path.publish_send(?manager, published.token).status != path.STATUS_OK) { ret 1; }
-    val first:  path.SendResult = path.reserve_send(?manager, handle, 600, true);
-    val second: path.SendResult = path.reserve_send(?manager, handle, 600, true);
-    if (first.status != path.STATUS_OK || second.status != path.STATUS_OK ||
-        path.reserve_send(?manager, handle, 1, true).status != path.STATUS_BLOCKED ||
-        path.cancel_send(?manager, first.token).status != path.STATUS_OK ||
-        path.publish_send(?manager, second.token).status != path.STATUS_OK ||
-        path.snapshot(?manager, handle).sent_bytes != 1800) { ret 1; }
-    val overflow: path.SendResult = path.reserve_send(?manager, handle, 1, true);
+    # asking spends nothing, and 800 bytes received allow 2400
+    if (path.admit_send(?manager, handle, 1200, true, 0).allowance != 2400 ||
+        path.admit_send(?manager, handle, 1200, true, 0).allowance != 2400 ||
+        path.admit_send(?manager, handle, 1201, true, 0).error != path.ERROR_MTU) { ret 1; }
+    # recovery tracks a packet only under the path's transport state
+    if (path.on_packet_sent(?manager, handle, 1200, true).error != path.ERROR_STATE ||
+        path.configure_transport(?manager, handle, 333000000, 0).status != path.STATUS_OK ||
+        path.on_packet_sent(?manager, handle, 1200, true).status != path.STATUS_OK ||
+        path.on_packet_sent(?manager, handle, 600, false).status != path.STATUS_OK ||
+        path.admit_send(?manager, handle, 601, true, 0).error != path.ERROR_AMPLIFICATION ||
+        path.admit_send(?manager, handle, 600, true, 0).status != path.STATUS_OK ||
+        paths[0].sent_bytes != 1800 || paths[0].recovery_bytes_in_flight != 1200) { ret 2; }
+    if (path.on_packet_settled(?manager, handle, 1200, true).status != path.STATUS_OK ||
+        path.on_packet_settled(?manager, handle, 1200, true).error != path.ERROR_STATE ||
+        paths[0].recovery_bytes_in_flight != 0 || paths[0].recovery_owners != 0) { ret 3; }
+    # a count that would overflow is refused whole
     paths[0].sent_bytes = 0 - 1::u64;
-    if (overflow.status != path.STATUS_OK || path.publish_send(?manager, overflow.token).error != path.ERROR_OVERFLOW ||
-        paths[0].sent_bytes != 0 - 1::u64 || paths[0].reserved_bytes != 1 ||
-        path.cancel_send(?manager, overflow.token).status != path.STATUS_OK) { ret 1; }
+    if (path.on_packet_sent(?manager, handle, 1, true).error != path.ERROR_OVERFLOW ||
+        paths[0].sent_bytes != 0 - 1::u64 || paths[0].recovery_owners != 0) { ret 4; }
     ret 0;
 }
 
@@ -440,50 +417,42 @@ test path__dplpmtud_retries_black_hole_fallback_and_ptb_hints_are_bounded {
     var paths:      [2]path.Path;
     var challenges: [1]path.Challenge;
     var responses:  [1]path.Response;
-    var sends:      [2]path.SendReservation;
     val storage:    path.Storage = path.Storage{paths: ?paths[0], path_capacity: 2,
         challenges: ?challenges[0], challenge_capacity: 1,
-        responses:  ?responses[0], response_capacity: 1,
-        sends:      ?sends[0], send_capacity: 2};
+        responses:  ?responses[0], response_capacity: 1};
     val initial: path.Endpoint    = endpoint(1, 4433, 1, 55000);
     var manager: path.Manager     = initialize_manager(config(111, path.ROLE_CLIENT, true), storage, initial);
     val handle:  path.Handle      = path.selected(?manager).handle;
     var probe:   path.MtuPrepared = path.prepare_mtu_probe(?manager, handle);
     if (probe.status != path.STATUS_OK || probe.size != 1400 ||
-        path.reserve_mtu_send(?manager, handle, 1401, true, probe.token).error != path.ERROR_TOKEN ||
-        path.publish_mtu_probe(?manager, probe.token).error != path.ERROR_TOKEN ||
-        path.cancel_mtu_probe(?manager, probe.token).status != path.STATUS_OK) { ret 1; }
+        path.admit_send(?manager, handle, 1400, true, 0).error != path.ERROR_MTU ||
+        path.admit_send(?manager, handle, 1401, true, probe.size).error != path.ERROR_MTU ||
+        path.admit_send(?manager, handle, 1400, true, probe.size).status != path.STATUS_OK ||
+        path.cancel_mtu_probe(?manager, probe.token).status != path.STATUS_OK ||
+        path.publish_mtu_probe(?manager, probe.token).status != path.STATUS_STALE) { ret 1; }
     probe = path.prepare_mtu_probe(?manager, handle);
-    val first_datagram: path.SendResult = path.reserve_mtu_send(?manager, handle, 1400, true, probe.token);
-    if (first_datagram.status != path.STATUS_OK ||
-        path.reserve_mtu_send(?manager, handle, 1400, true, probe.token).error != path.ERROR_TOKEN ||
-        path.cancel_mtu_probe(?manager, probe.token).status != path.STATUS_BLOCKED ||
-        path.publish_send(?manager, first_datagram.token).status != path.STATUS_OK ||
-        path.cancel_mtu_probe(?manager, probe.token).error != path.ERROR_STATE ||
-        path.publish_mtu_probe(?manager, probe.token).status != path.STATUS_OK ||
+    if (path.publish_mtu_probe(?manager, probe.token).status != path.STATUS_OK ||
+        path.publish_mtu_probe(?manager, probe.token).error != path.ERROR_TOKEN ||
+        path.cancel_mtu_probe(?manager, probe.token).error != path.ERROR_TOKEN ||
         !path.on_mtu_terminal(?manager, probe.token, path.MTU_TERMINAL_LOST).retry) { ret 1; }
     probe = path.prepare_mtu_probe(?manager, handle);
-    val second_datagram: path.SendResult = path.reserve_mtu_send(?manager, handle, 1400, true, probe.token);
-    path.publish_send(?manager, second_datagram.token);
     path.publish_mtu_probe(?manager, probe.token);
     if (!path.on_mtu_terminal(?manager, probe.token, path.MTU_TERMINAL_LOST).retry) { ret 1; }
     probe = path.prepare_mtu_probe(?manager, handle);
-    val third_datagram: path.SendResult = path.reserve_mtu_send(?manager, handle, 1400, true, probe.token);
-    path.publish_send(?manager, third_datagram.token);
     path.publish_mtu_probe(?manager, probe.token);
     val bounded: path.MtuResult = path.on_mtu_terminal(?manager, probe.token, path.MTU_TERMINAL_LOST);
     if (bounded.retry || bounded.next_probe_size != 1399 || bounded.current_mtu != 1200) { ret 1; }
     probe = path.prepare_mtu_probe(?manager, handle);
-    if (probe.size != 1399) { ret 1; }
-    val reserved: path.SendResult = path.reserve_mtu_send(?manager, handle, 1399, true, probe.token);
-    if (reserved.status != path.STATUS_OK || path.publish_send(?manager, reserved.token).status != path.STATUS_OK ||
+    if (probe.size != 1399 ||
         path.publish_mtu_probe(?manager, probe.token).status != path.STATUS_OK) { ret 1; }
     val raised: path.MtuResult = path.on_mtu_terminal(?manager, probe.token, path.MTU_TERMINAL_ACKED);
     if (!raised.changed || raised.current_mtu != 1399 || !raised.reconfigure_congestion ||
         !raised.reconfigure_pacer) { ret 1; }
     path.on_large_packet_lost(?manager, handle, 1399);
     path.on_large_packet_lost(?manager, handle, 1399);
-    path.on_packet_acked(?manager, handle, 1399);
+    if (path.configure_transport(?manager, handle, 333000000, 0).status != path.STATUS_OK ||
+        path.on_packet_sent(?manager, handle, 1399, true).status != path.STATUS_OK ||
+        path.on_packet_settled(?manager, handle, 1399, true).status != path.STATUS_OK) { ret 1; }
     if (path.on_large_packet_lost(?manager, handle, 1399).changed) { ret 1; }
     path.on_large_packet_lost(?manager, handle, 1399);
     val black_hole: path.MtuResult = path.on_large_packet_lost(?manager, handle, 1399);
@@ -501,11 +470,9 @@ test path__duplicate_paths_and_capacity_failure_are_transactional {
     var paths:      [2]path.Path;
     var challenges: [1]path.Challenge;
     var responses:  [1]path.Response;
-    var sends:      [1]path.SendReservation;
     val storage:    path.Storage = path.Storage{paths: ?paths[0], path_capacity: 2,
         challenges: ?challenges[0], challenge_capacity: 1,
-        responses:  ?responses[0], response_capacity: 1,
-        sends:      ?sends[0], send_capacity: 1};
+        responses:  ?responses[0], response_capacity: 1};
     val initial: path.Endpoint = endpoint(1, 4433, 1, 55000);
     var manager: path.Manager  = initialize_manager(config(112, path.ROLE_CLIENT, true), storage, initial);
     path.confirm_handshake(?manager);
@@ -527,11 +494,9 @@ test path__multi_path_validation_faults_revert_to_the_last_validated_path {
     var paths:      [4]path.Path;
     var challenges: [4]path.Challenge;
     var responses:  [2]path.Response;
-    var sends:      [2]path.SendReservation;
     val storage:    path.Storage = path.Storage{paths: ?paths[0], path_capacity: 4,
         challenges: ?challenges[0], challenge_capacity: 4,
-        responses:  ?responses[0], response_capacity: 2,
-        sends:      ?sends[0], send_capacity: 2};
+        responses:  ?responses[0], response_capacity: 2};
     val initial: path.Endpoint = endpoint(1, 4433, 1, 55000);
     var manager: path.Manager  = initialize_manager(config(113, path.ROLE_SERVER, true), storage, initial);
     path.confirm_handshake(?manager);
@@ -563,11 +528,9 @@ test path__two_phase_close_drains_every_external_owner {
     var paths:      [2]path.Path;
     var challenges: [2]path.Challenge;
     var responses:  [2]path.Response;
-    var sends:      [2]path.SendReservation;
     val storage:    path.Storage = path.Storage{paths: ?paths[0], path_capacity: 2,
         challenges: ?challenges[0], challenge_capacity: 2,
-        responses:  ?responses[0], response_capacity: 2,
-        sends:      ?sends[0], send_capacity: 2};
+        responses:  ?responses[0], response_capacity: 2};
     val initial: path.Endpoint = endpoint(1, 4433, 1, 55000);
     var manager: path.Manager  = initialize_manager(config(114, path.ROLE_CLIENT, true), storage, initial);
     val handle:  path.Handle   = path.selected(?manager).handle;
@@ -576,14 +539,10 @@ test path__two_phase_close_drains_every_external_owner {
     path.queue_response(?manager, handle, challenge(2));
     val response_owner: path.PreparedResponse = path.prepare_response(?manager, handle);
     val mtu_owner:      path.MtuPrepared      = path.prepare_mtu_probe(?manager, handle);
-    val send_owner:     path.SendResult       = path.reserve_mtu_send(?manager, handle,
-        mtu_owner.size::u64, true, mtu_owner.token);
     if (path.begin_close(?manager).status != path.STATUS_OK ||
         path.finish_close(?manager).status != path.STATUS_BLOCKED) { ret 1; }
     if (path.cancel_challenge(?manager, challenge_owner.token).status != path.STATUS_OK ||
         path.publish_response(?manager, response_owner.token).status != path.STATUS_STALE ||
-        path.cancel_mtu_probe(?manager, mtu_owner.token).status != path.STATUS_BLOCKED ||
-        path.cancel_send(?manager, send_owner.token).status != path.STATUS_OK ||
         path.cancel_mtu_probe(?manager, mtu_owner.token).status != path.STATUS_OK ||
         path.finish_close(?manager).status != path.STATUS_OK || manager.valid) { ret 1; }
     ret 0;
@@ -593,11 +552,9 @@ test path__probing_paths_cannot_carry_non_probing_server_traffic_early {
     var paths:      [3]path.Path;
     var challenges: [2]path.Challenge;
     var responses:  [2]path.Response;
-    var sends:      [2]path.SendReservation;
     val storage:    path.Storage = path.Storage{paths: ?paths[0], path_capacity: 3,
         challenges: ?challenges[0], challenge_capacity: 2,
-        responses:  ?responses[0], response_capacity: 2,
-        sends:      ?sends[0], send_capacity: 2};
+        responses:  ?responses[0], response_capacity: 2};
     val initial:   path.Endpoint = endpoint(1, 4433, 1, 55000);
     val candidate: path.Endpoint = endpoint(1, 4433, 2, 55000);
     var manager:   path.Manager  = initialize_manager(config(115, path.ROLE_SERVER, true), storage, initial);
@@ -605,13 +562,10 @@ test path__probing_paths_cannot_carry_non_probing_server_traffic_early {
     val probing: path.Observation = path.observe(?manager, candidate, 1, 400,
         false, true, true, true, 10);
     if (!probing.created || probing.selected || probing.status != path.STATUS_OK ||
-        path.reserve_send(?manager, probing.handle, 100, true).status != path.STATUS_BLOCKED) {
+        path.admit_send(?manager, probing.handle, 100, true, 0).status != path.STATUS_BLOCKED) {
         ret 1;
     }
-    val allowed: path.SendResult = path.reserve_send(?manager, probing.handle, 100, false);
-    if (allowed.status != path.STATUS_OK || path.cancel_send(?manager, allowed.token).status != path.STATUS_OK) {
-        ret 1;
-    }
+    if (path.admit_send(?manager, probing.handle, 100, false, 0).status != path.STATUS_OK) { ret 1; }
     val data: [8]u8 = challenge(100);
     path.queue_response(?manager, probing.handle, data);
     val probing_response: path.PreparedResponse = path.prepare_response(?manager, probing.handle);
@@ -634,11 +588,9 @@ test path__failed_prior_path_revalidation_defeats_forwarding_attacks {
     var paths:      [3]path.Path;
     var challenges: [3]path.Challenge;
     var responses:  [1]path.Response;
-    var sends:      [1]path.SendReservation;
     val storage:    path.Storage = path.Storage{paths: ?paths[0], path_capacity: 3,
         challenges: ?challenges[0], challenge_capacity: 3,
-        responses:  ?responses[0], response_capacity: 1,
-        sends:      ?sends[0], send_capacity: 1};
+        responses:  ?responses[0], response_capacity: 1};
     val initial:   path.Endpoint = endpoint(1, 4433, 1, 55000);
     val candidate: path.Endpoint = endpoint(1, 4433, 2, 55000);
     var manager:   path.Manager  = initialize_manager(config(116, path.ROLE_SERVER, true), storage, initial);
@@ -686,7 +638,6 @@ rec Held {
     paths:      [2]path.Path;
     challenges: [2]path.Challenge;
     responses:  [2]path.Response;
-    sends:      [2]path.SendReservation;
 }
 
 #[testing]
@@ -699,17 +650,16 @@ test path__a_peek_answers_what_the_prepare_after_it_does_and_changes_nothing {
     var before:  Held;
     val storage: path.Storage = path.Storage{paths: ?held.paths[0], path_capacity: 2,
         challenges: ?held.challenges[0], challenge_capacity: 2,
-        responses:  ?held.responses[0], response_capacity: 2,
-        sends:      ?held.sends[0], send_capacity: 2};
+        responses:  ?held.responses[0], response_capacity: 2};
     val initial: path.Endpoint = endpoint(1, 4433, 1, 55000);
     held.manager = initialize_manager(config(113, path.ROLE_SERVER, false), storage, initial);
     val handle: path.Handle = path.selected(?held.manager).handle;
     if (!path.lease_core(?held.manager, 113)) { ret 1; }
-    # nothing queued, and a reservation the amplification limit refuses
+    # nothing queued, and a send the amplification limit refuses
     before = held;
     if (path.peek_response_scoped(?held.manager, 113, handle).status != path.STATUS_EMPTY ||
         path.peek_challenge_scoped(?held.manager, 113, handle).status != path.STATUS_EMPTY ||
-        path.peek_send_scoped(?held.manager, 113, handle, 1200, false).error !=
+        path.admit_send_scoped(?held.manager, 113, handle, 1200, false, 0).error !=
         path.ERROR_AMPLIFICATION || !same(?held, ?before)) { ret 2; }
     if (path.peek_response_scoped(?held.manager, 114, handle).error != path.ERROR_STATE) { ret 3; }
     if (path.queue_response_scoped(?held.manager, 113, handle, challenge(5)).status !=
@@ -723,7 +673,7 @@ test path__a_peek_answers_what_the_prepare_after_it_does_and_changes_nothing {
     path.observe_scoped(?held.manager, 113, initial, 1, 500, false, true, true, true, 1);
     before = held;
     val peeked:  path.PreparedResponse = path.peek_response_scoped(?held.manager, 113, handle);
-    val allowed: path.SendResult       = path.peek_send_scoped(?held.manager, 113, handle, 1200, false);
+    val allowed: path.SendResult       = path.admit_send_scoped(?held.manager, 113, handle, 1200, false, 0);
     if (peeked.status != path.STATUS_OK || allowed.status != path.STATUS_OK ||
         allowed.allowance != 1500 || !same(?held, ?before)) { ret 6; }
     val taken: path.PreparedResponse = path.prepare_response_scoped(?held.manager, 113, handle);
@@ -732,11 +682,8 @@ test path__a_peek_answers_what_the_prepare_after_it_does_and_changes_nothing {
         taken.maximum_datagram_size != peeked.maximum_datagram_size ||
         taken.minimum_datagram_size != peeked.minimum_datagram_size ||
         path.peek_response_scoped(?held.manager, 113, handle).status != path.STATUS_EMPTY) { ret 7; }
-    val reserved: path.SendResult = path.reserve_send_scoped(?held.manager, 113, handle, 1200, false);
-    if (reserved.status != path.STATUS_OK || reserved.allowance != allowed.allowance ||
-        path.peek_send_scoped(?held.manager, 113, handle, 301, false).status !=
-        path.STATUS_BLOCKED ||
-        path.reserve_send_scoped(?held.manager, 113, handle, 301, false).status !=
+    if (path.on_packet_sent_scoped(?held.manager, 113, handle, 1200, false).status != path.STATUS_OK ||
+        path.admit_send_scoped(?held.manager, 113, handle, 301, false, 0).status !=
         path.STATUS_BLOCKED) { ret 8; }
     # a challenge on the same path
     path.confirm_handshake_scoped(?held.manager, 113);
@@ -756,8 +703,7 @@ test path__an_mtu_probe_peek_names_the_probe_the_prepare_after_it_takes {
     var before:  Held;
     val storage: path.Storage = path.Storage{paths: ?held.paths[0], path_capacity: 2,
         challenges: ?held.challenges[0], challenge_capacity: 2,
-        responses:  ?held.responses[0], response_capacity: 2,
-        sends:      ?held.sends[0], send_capacity: 2};
+        responses:  ?held.responses[0], response_capacity: 2};
     held.manager = initialize_manager(config(115, path.ROLE_CLIENT, true), storage,
         endpoint(1, 4433, 1, 55000));
     val handle: path.Handle = path.selected(?held.manager).handle;
@@ -765,13 +711,11 @@ test path__an_mtu_probe_peek_names_the_probe_the_prepare_after_it_takes {
     before = held;
     val peeked: path.MtuPrepared = path.peek_mtu_probe_scoped(?held.manager, 115, handle);
     if (peeked.status != path.STATUS_OK || peeked.size != 1400 ||
-        path.peek_mtu_send_scoped(?held.manager, 115, handle, 1400, true, peeked.size).status !=
+        path.admit_send_scoped(?held.manager, 115, handle, 1400, true, peeked.size).status !=
         path.STATUS_OK || !same(?held, ?before)) { ret 2; }
     val probe: path.MtuPrepared = path.prepare_mtu_probe_scoped(?held.manager, 115, handle);
     if (probe.status != path.STATUS_OK || probe.size != peeked.size ||
-        probe.token.generation != peeked.token.generation ||
-        path.reserve_mtu_send_scoped(?held.manager, 115, handle, 1400, true,
-        probe.token).status != path.STATUS_OK) { ret 3; }
+        probe.token.generation != peeked.token.generation) { ret 3; }
     # a prepared probe blocks the next, in the peek as in the prepare
     if (path.peek_mtu_probe_scoped(?held.manager, 115, handle).status != path.STATUS_BLOCKED) { ret 4; }
     ret 0;

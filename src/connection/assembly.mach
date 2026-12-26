@@ -249,7 +249,6 @@ pub rec Storage {
     path_values:              [2]path_api.Path;
     path_challenges:          [4]path_api.Challenge;
     path_responses:           [4]path_api.Response;
-    path_sends:               [8]path_api.SendReservation;
     datagram_send_entries:    [DATAGRAM_CAPACITY]datagram_api.Entry;
     datagram_receive_entries: [DATAGRAM_CAPACITY]datagram_api.Entry;
     source:                   u64;
@@ -483,8 +482,6 @@ fun public_core_storage(c: *Connection) core_api.Storage {
         receive_header_capacity:  MAX_UDP_PAYLOAD,
         receive_decoded:          ?work.receive_decoded[0],
         receive_decoded_capacity: MAX_UDP_PAYLOAD,
-        send_plaintext:           ?work.send_plaintext[0],
-        send_plaintext_capacity:  MAX_UDP_PAYLOAD,
         close_reason:             ?storage.close_reason[0], close_reason_capacity: 256,
         frame_ack_ranges:         ?work.frame_ack_ranges[0],
         frame_ack_capacity:       scratch_api.ACK_RANGES,
@@ -525,8 +522,7 @@ fun public_cid_storage(storage: *Storage) cid_api.Storage {
 fun public_path_storage(storage: *Storage) path_api.Storage {
     ret path_api.Storage{paths: ?storage.path_values[0], path_capacity: 2,
         challenges: ?storage.path_challenges[0], challenge_capacity: 4,
-        responses:  ?storage.path_responses[0], response_capacity: 4,
-        sends:      ?storage.path_sends[0], send_capacity: 8};
+        responses:  ?storage.path_responses[0], response_capacity: 4};
 }
 
 fun public_stream_storage(c: *Connection, config: *Config) stream_api.Storage {
@@ -553,8 +549,6 @@ fun private_core_storage(c: *Connection) core_api.SecretStorage {
     ret core_api.SecretStorage{
         receive_plaintext:          ?c.secret_scratch.receive_plaintext[0],
         receive_plaintext_capacity: MAX_UDP_PAYLOAD,
-        send_plaintext:             ?c.secret_scratch.send_plaintext[0],
-        send_plaintext_capacity:    MAX_UDP_PAYLOAD,
         context_chunks:             ?c.secret_provider
     };
 }

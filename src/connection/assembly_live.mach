@@ -127,9 +127,7 @@ fun secret_storage_deallocate(context: ptr, secret_context: *^u8,
     var i:      usize = 0;
     for (i < count) {
         if (data[i].holder != 0 || data[i].receive_plaintext[0]:>u8 != 0 ||
-            data[i].receive_plaintext[assembly.MAX_UDP_PAYLOAD - 1]:>u8 != 0 ||
-            data[i].send_plaintext[0]:>u8 != 0 ||
-            data[i].send_plaintext[assembly.MAX_UDP_PAYLOAD - 1]:>u8 != 0) {
+            data[i].receive_plaintext[assembly.MAX_UDP_PAYLOAD - 1]:>u8 != 0) {
             zeroed = false;
         }
         i = i + 1;
@@ -1482,11 +1480,11 @@ test assembly__typed_secret_pools_retain_wiped_deallocation_for_retry {
     val storage_data: *assembly.SecretScratch =
         secret.array_data[assembly.SecretScratch](?storage);
     if (control_data == nil || storage_data == nil) { ret 2; }
-    control_data[0].local_parameter_length                       = 77;
-    control_data[0].secrets.initial_keys.client.secret[0]        = 0xA5;
-    storage_data[0].holder                                       = 41;
-    storage_data[0].receive_plaintext[0]                         = 0x5A;
-    storage_data[1].send_plaintext[assembly.MAX_UDP_PAYLOAD - 1] = 0xC3;
+    control_data[0].local_parameter_length                          = 77;
+    control_data[0].secrets.initial_keys.client.secret[0]           = 0xA5;
+    storage_data[0].holder                                          = 41;
+    storage_data[0].receive_plaintext[0]                            = 0x5A;
+    storage_data[1].receive_plaintext[assembly.MAX_UDP_PAYLOAD - 1] = 0xC3;
     if (secret.array_dnit[assembly.Connection](?controls) != contracts.OK ||
         secret.array_dnit[assembly.SecretScratch](?storage) !=
         contracts.DEALLOCATION_FAILED ||
@@ -2077,8 +2075,7 @@ test assembly__connections_sharing_a_scratch_pair_cannot_run_at_once {
     if (pump(?clock, ?moved, 4) != 0) { ret refusal(); }
     # both ends used the pair for the whole handshake and left nothing in it
     if (!scratch.idle(?pump_scratch, ?pump_secret) ||
-        !secret_clear(?pump_secret.receive_plaintext[0], assembly.MAX_UDP_PAYLOAD) ||
-        !secret_clear(?pump_secret.send_plaintext[0], assembly.MAX_UDP_PAYLOAD)) {
+        !secret_clear(?pump_secret.receive_plaintext[0], assembly.MAX_UDP_PAYLOAD)) {
         ret 20;
     }
     val opened: transport.OpenResult = transport.open_stream[binding.Binding](

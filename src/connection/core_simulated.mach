@@ -23,6 +23,7 @@ use quic.transport_parameters;
 use crypto.contracts;
 use std.crypto.ct;
 use std.encoding.binary;
+use std.memory;
 use std.memory.buffers;
 use std.net.ip;
 use std.types.bool.bool;
@@ -80,7 +81,6 @@ rec Fixture {
     path_values:     [2]path.Path;
     path_challenges: [4]path.Challenge;
     path_responses:  [4]path.Response;
-    path_sends:      [8]path.SendReservation;
     paths:           path.Manager;
 
     streams_values: [2]stream.Stream;
@@ -91,10 +91,8 @@ rec Fixture {
 
     receive_header:        [1200]u8;
     receive_decoded:       [1200]u8;
-    send_plaintext:        [1200]u8;
     close_reason:          [64]u8;
     secret_receive:        [1200]^u8;
-    secret_send:           [1200]^u8;
     frame_ranges:          [8]frame.AckRange;
     ack_initial:           [8]ack.Range;
     ack_handshake:         [8]ack.Range;
@@ -300,7 +298,7 @@ val FAULT_PROVIDER_START:     u8 = 7;
 #[testing]
 val FAULT_RECEIVE_KEYS:       u8 = 8;
 #[testing]
-val FAULT_SEND_KEYS:          u8 = 9;
+val FAULT_NEXT_KEYS:          u8 = 9;
 
 #[testing]
 fun initialize_with_fault(fixture: *Fixture, role: u8, validated: bool,
@@ -347,8 +345,7 @@ fun initialize_with_fault(fixture: *Fixture, role: u8, validated: bool,
     if (!path.initialize(?fixture.paths, path_config, path.Storage{
         paths:      ?fixture.path_values[0], path_capacity: 2,
         challenges: ?fixture.path_challenges[0], challenge_capacity: 4,
-        responses:  ?fixture.path_responses[0], response_capacity: 4,
-        sends:      ?fixture.path_sends[0], send_capacity: 8
+        responses:  ?fixture.path_responses[0], response_capacity: 4
     },
         path_endpoint(local, peer))) { ret false; }
 
@@ -429,7 +426,6 @@ fun initialize_with_fault(fixture: *Fixture, role: u8, validated: bool,
     var storage: core.Storage = core.Storage{
         receive_header:                ?fixture.receive_header[0], receive_header_capacity: 1200,
         receive_decoded:               ?fixture.receive_decoded[0], receive_decoded_capacity: 1200,
-        send_plaintext:                ?fixture.send_plaintext[0], send_plaintext_capacity: 1200,
         close_reason:                  ?fixture.close_reason[0], close_reason_capacity: 64,
         frame_ack_ranges:              ?fixture.frame_ranges[0], frame_ack_capacity: 8,
         ack_initial:                   ack.SpaceStorage{ranges: ?fixture.ack_initial[0], capacity: 8},
@@ -451,8 +447,6 @@ fun initialize_with_fault(fixture: *Fixture, role: u8, validated: bool,
     var secret_storage: core.SecretStorage = core.SecretStorage{
         receive_plaintext:          ?fixture.secret_receive[0],
         receive_plaintext_capacity: 1200,
-        send_plaintext:             ?fixture.secret_send[0],
-        send_plaintext_capacity:    1200,
         context_chunks:             ?fixture.chunk_pool.secret
     };
     if (fault == FAULT_STORAGE_CAPACITY) { storage.close_reason_capacity = 0; }
@@ -460,7 +454,7 @@ fun initialize_with_fault(fixture: *Fixture, role: u8, validated: bool,
         storage.close_reason = ?fixture.receive_header[0];
     }
     if (fault == FAULT_STORAGE_BORROWED) {
-        config.alpn = core.View{data: ?fixture.send_plaintext[0], length: 2};
+        config.alpn = core.View{data: ?fixture.receive_decoded[0], length: 2};
     }
     if (fault == FAULT_COMPONENT_OVERLAP) {
         fixture.streams.storage.streams = (?fixture.receive_header[0])::*stream.Stream;
@@ -475,8 +469,8 @@ fun initialize_with_fault(fixture: *Fixture, role: u8, validated: bool,
         secret_storage.receive_plaintext =
             ?fixture.secrets.initial_keys.client.secret[0];
     }
-    if (fault == FAULT_SEND_KEYS) {
-        secret_storage.send_plaintext =
+    if (fault == FAULT_NEXT_KEYS) {
+        secret_storage.receive_plaintext =
             ?fixture.secrets.application_receive.next.hp[0];
     }
     if (role == transport.CLIENT) {
@@ -519,7 +513,7 @@ test core__an_initial_is_padded_sent_once_and_sent_again_by_its_probe {
     if (generated.status != transport.STATUS_OK || generated.count != 1200 ||
         fixture.adapter_attempts[0].state != handshake.ATTEMPT_PUBLISHED ||
         fixture.engine.recovery_state.spaces[0].len != 1) { ret 40 + generated.error::i32; }
-    if (!secret_clear(?fixture.secret_send[0], 1200)) { ret 2; }
+    if (!secret_clear(?fixture.secret_receive[0], 1200)) { ret 2; }
     # the flight is sent, so there is nothing more until its probe is due. a
     # datagram the socket dropped comes back by that same probe
     if (core.generate(?fixture.engine, ?fixture.secrets, ?output[0], 1200,
@@ -792,7 +786,7 @@ test core__initialization_rejects_cross_component_ownership_overlap {
     if (fixture.init_result.reason != core.INIT_COMPONENT_RANGES ||
         fixture.init_result.reason_kind != ownership.OVERLAP_PAIR ||
         fixture.init_result.reason_first != 2 ||
-        fixture.init_result.reason_second != 28) { ret 2; }
+        fixture.init_result.reason_second != 26) { ret 2; }
     ret 0;
 }
 
@@ -802,22 +796,22 @@ test core__a_refused_initialization_names_the_check_that_rejected {
         FAULT_STORAGE_CAPACITY) ||
         capacity.init_result.error != core.INTERNAL_ERROR ||
         capacity.init_result.reason != core.INIT_STORAGE_CAPACITY) { ret 1; }
-    # close_reason was aliased onto the receive header, ranges 5 and 2
+    # close_reason was aliased onto the receive header, ranges 4 and 2
     var owned: Fixture;
     if (initialize_with_fault(?owned, transport.CLIENT, true, 1,
         FAULT_STORAGE_OVERLAP) ||
         owned.init_result.reason != core.INIT_STORAGE_RANGES ||
         owned.init_result.reason_kind != ownership.OVERLAP_PAIR ||
         owned.init_result.reason_first != 2 ||
-        owned.init_result.reason_second != 5) { ret 2; }
-    # the borrowed ALPN was pointed into the send plaintext buffer, range 4
+        owned.init_result.reason_second != 4) { ret 2; }
+    # the borrowed ALPN was pointed into the buffer packets are decoded in, range 3
     var lent: Fixture;
     if (initialize_with_fault(?lent, transport.CLIENT, true, 1,
         FAULT_STORAGE_BORROWED) ||
         lent.init_result.reason != core.INIT_STORAGE_BORROWED ||
         lent.init_result.reason_kind != ownership.OVERLAP_PAIR ||
         lent.init_result.reason_first != 0 ||
-        lent.init_result.reason_second != 4) { ret 3; }
+        lent.init_result.reason_second != 3) { ret 3; }
     # the same borrowed range aimed at a component record, the stream records
     var component_lent: Fixture;
     if (initialize_with_fault(?component_lent, transport.CLIENT, true, 1,
@@ -825,7 +819,7 @@ test core__a_refused_initialization_names_the_check_that_rejected {
         component_lent.init_result.reason != core.INIT_COMPONENT_BORROWED ||
         component_lent.init_result.reason_kind != ownership.OVERLAP_PAIR ||
         component_lent.init_result.reason_first != 0 ||
-        component_lent.init_result.reason_second != 28) { ret 4; }
+        component_lent.init_result.reason_second != 26) { ret 4; }
     var secrets: Fixture;
     if (initialize_with_fault(?secrets, transport.CLIENT, true, 1,
         FAULT_PROVIDER_SECRETS) ||
@@ -845,11 +839,11 @@ test core__external_plaintext_cannot_alias_welded_keys {
         FAULT_RECEIVE_KEYS) ||
         receive.init_result.reason != core.INIT_STORAGE_SECRETS ||
         receive.engine.initialized || receive.secrets.initialized) { ret 1; }
-    var send: Fixture;
-    if (initialize_with_fault(?send, transport.CLIENT, true, 1,
-        FAULT_SEND_KEYS) ||
-        send.init_result.reason != core.INIT_STORAGE_SECRETS ||
-        send.engine.initialized || send.secrets.initialized) { ret 2; }
+    var next: Fixture;
+    if (initialize_with_fault(?next, transport.CLIENT, true, 1,
+        FAULT_NEXT_KEYS) ||
+        next.init_result.reason != core.INIT_STORAGE_SECRETS ||
+        next.engine.initialized || next.secrets.initialized) { ret 2; }
     ret 0;
 }
 
@@ -1150,8 +1144,6 @@ test core__asking_whether_output_is_pending_changes_nothing_generate_sends {
 #[testing]
 fun ping_packet(fixture: *Fixture, keys: *protection.KeySet,
     application: *protection.SendKeys, number: u64, output: *u8) usize {
-    var plaintext: [20]^u8;
-    plaintext[0] = frame.PING::u8;
     var value: packet.Packet;
     value.header.kind              = packet.PACKET_ONE_RTT;
     value.header.version           = packet.VERSION_1;
@@ -1164,18 +1156,18 @@ fun ping_packet(fixture: *Fixture, keys: *protection.KeySet,
     val header:  packet.ProtectedHeaderResult = packet.encode_protected_header(
         ?builder, ?value, 20 + 16, packet.default_limits());
     if (!header.ok) { ret 0; }
+    val frames: *u8 = ?output[header.count];
+    memory.fill[u8](frames, 0, 20);
+    frames[0] = frame.PING::u8;
+    val data:   contracts.Buffer = contracts.Buffer{data: output, capacity: 1200};
     var sealed: protection.Result;
     if (keys != nil) {
-        sealed = protection.seal_packet(keys, number,
-            contracts.Bytes{data: output, len: header.count}, header.packet_number_offset,
-            contracts.SecretBytes{data: ?plaintext[0], len: 20},
-            contracts.Buffer{data: output, capacity: 1200});
+        sealed = protection.seal_packet(keys, number, data, header.count,
+            header.packet_number_offset, 20);
     }
     or {
-        sealed = protection.seal_send_packet(application, number,
-            contracts.Bytes{data: output, len: header.count}, header.packet_number_offset,
-            contracts.SecretBytes{data: ?plaintext[0], len: 20},
-            contracts.Buffer{data: output, capacity: 1200});
+        sealed = protection.seal_send_packet(application, number, data, header.count,
+            header.packet_number_offset, 20);
     }
     if (sealed.error != protection.OK) { ret 0; }
     ret sealed.written;

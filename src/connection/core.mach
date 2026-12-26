@@ -35,7 +35,6 @@ use std.types.bool.false;
 use std.types.bool.true;
 use std.types.error.err;
 use std.types.size.usize;
-use tls.secret_copy;
 
 pub val NO_ERROR:                  u64 = 0x00;
 pub val INTERNAL_ERROR:            u64 = 0x01;
@@ -163,8 +162,6 @@ val FRAMES: usize = 16;
 rec Sending {
     owner:                 Owner;
     frames:                [FRAMES]Carried;
-    path_send:             path_api.SendToken;
-    pacer:                 pacer_api.Schedule;
     ack_generation:        u64;
     send_generation:       u64;
     ack_update_generation: u64;
@@ -181,8 +178,6 @@ pub rec Storage {
     receive_header_capacity:       usize;
     receive_decoded:               *u8;
     receive_decoded_capacity:      usize;
-    send_plaintext:                *u8;
-    send_plaintext_capacity:       usize;
     close_reason:                  *u8;
     close_reason_capacity:         usize;
     frame_ack_ranges:              *frame.AckRange;
@@ -211,8 +206,6 @@ pub rec Storage {
 pub rec SecretStorage {
     receive_plaintext:          *^u8;
     receive_plaintext_capacity: usize;
-    send_plaintext:             *^u8;
-    send_plaintext_capacity:    usize;
     # where the core takes one secret chunk per handshake level for that
     # level's expanded contexts, charged to the chunk source's account on the
     # send lane. it must bind typed views
@@ -581,21 +574,20 @@ fun secret_record_valid(secrets: *Secrets) bool {
 # the core takes or gives their chunk, and each such site refreshes its entry
 val OWNED_RECEIVE_HEADER:        usize = 0;
 val OWNED_RECEIVE_DECODED:       usize = 1;
-val OWNED_SEND_PLAINTEXT:        usize = 2;
-val OWNED_CLOSE_REASON:          usize = 3;
-val OWNED_FRAME_ACKS:            usize = 4;
-val OWNED_ACK_INITIAL:           usize = 5;
-val OWNED_ACK_HANDSHAKE:         usize = 6;
-val OWNED_ACK_APPLICATION:       usize = 7;
-val OWNED_PEER_EXTENSIONS:       usize = 8;
-val OWNED_LOCAL_EXTENSIONS:      usize = 9;
-val OWNED_PEER_EXTENSION_BYTES:  usize = 10;
-val OWNED_LOCAL_EXTENSION_BYTES: usize = 11;
-val OWNED_RECEIVED_TOKEN:        usize = 12;
-val OWNED_SEND_TOKEN:            usize = 13;
-val OWNED_RETRY_TOKEN:           usize = 14;
-val OWNED_RETRY_PSEUDO:          usize = 15;
-val OWNED_RANGES:                usize = 16;
+val OWNED_CLOSE_REASON:          usize = 2;
+val OWNED_FRAME_ACKS:            usize = 3;
+val OWNED_ACK_INITIAL:           usize = 4;
+val OWNED_ACK_HANDSHAKE:         usize = 5;
+val OWNED_ACK_APPLICATION:       usize = 6;
+val OWNED_PEER_EXTENSIONS:       usize = 7;
+val OWNED_LOCAL_EXTENSIONS:      usize = 8;
+val OWNED_PEER_EXTENSION_BYTES:  usize = 9;
+val OWNED_LOCAL_EXTENSION_BYTES: usize = 10;
+val OWNED_RECEIVED_TOKEN:        usize = 11;
+val OWNED_SEND_TOKEN:            usize = 12;
+val OWNED_RETRY_TOKEN:           usize = 13;
+val OWNED_RETRY_PSEUDO:          usize = 14;
+val OWNED_RANGES:                usize = 15;
 
 fun owned_range(core: *Core, index: usize) ownership.Range {
     if (index == OWNED_RECEIVE_HEADER) {
@@ -605,10 +597,6 @@ fun owned_range(core: *Core, index: usize) ownership.Range {
     if (index == OWNED_RECEIVE_DECODED) {
         ret ownership.bytes(core.storage.receive_decoded,
             core.storage.receive_decoded_capacity, ownership.ZERO_FORBIDDEN);
-    }
-    if (index == OWNED_SEND_PLAINTEXT) {
-        ret ownership.bytes(core.storage.send_plaintext,
-            core.storage.send_plaintext_capacity, ownership.ZERO_FORBIDDEN);
     }
     if (index == OWNED_CLOSE_REASON) {
         ret ownership.bytes(core.storage.close_reason,
@@ -785,7 +773,7 @@ fun welded_keys_disjoint(secrets: *Secrets, data: *^u8,
 
 # the ranges of the core, its secrets and the storage it is lent, in the order
 # INIT_STORAGE_* and INIT_COMPONENT_* reasons index them
-val STORAGE_RANGES: usize = 16;
+val STORAGE_RANGES: usize = 15;
 
 fun storage_ranges(core: *Core, secrets: *Secrets, config: *Config,
     storage: *Storage, ranges: *ownership.Range) {
@@ -795,39 +783,37 @@ fun storage_ranges(core: *Core, secrets: *Secrets, config: *Config,
         storage.receive_header_capacity, ownership.ZERO_FORBIDDEN);
     ranges[3] = ownership.bytes(storage.receive_decoded,
         storage.receive_decoded_capacity, ownership.ZERO_FORBIDDEN);
-    ranges[4] = ownership.bytes(storage.send_plaintext,
-        storage.send_plaintext_capacity, ownership.ZERO_FORBIDDEN);
-    ranges[5] = ownership.bytes(storage.close_reason,
+    ranges[4] = ownership.bytes(storage.close_reason,
         storage.close_reason_capacity, ownership.ZERO_FORBIDDEN);
-    ranges[6] = ownership.array(storage.frame_ack_ranges::*u8,
+    ranges[5] = ownership.array(storage.frame_ack_ranges::*u8,
         storage.frame_ack_capacity, $size_of(frame.AckRange),
         ownership.ZERO_FORBIDDEN);
-    ranges[7] = ownership.array(storage.ack_initial.ranges::*u8,
+    ranges[6] = ownership.array(storage.ack_initial.ranges::*u8,
         storage.ack_initial.capacity, $size_of(ack_api.Range),
         ownership.ZERO_ALLOWED);
-    ranges[8] = ownership.array(storage.ack_handshake.ranges::*u8,
+    ranges[7] = ownership.array(storage.ack_handshake.ranges::*u8,
         storage.ack_handshake.capacity, $size_of(ack_api.Range),
         ownership.ZERO_ALLOWED);
-    ranges[9] = ownership.array(storage.ack_application.ranges::*u8,
+    ranges[8] = ownership.array(storage.ack_application.ranges::*u8,
         storage.ack_application.capacity, $size_of(ack_api.Range),
         ownership.ZERO_FORBIDDEN);
-    ranges[10] = ownership.array(storage.peer_extensions::*u8,
+    ranges[9] = ownership.array(storage.peer_extensions::*u8,
         storage.peer_extension_capacity, $size_of(transport_parameters.Parameter),
         ownership.ZERO_ALLOWED);
-    ranges[11] = ownership.array(storage.local_extensions::*u8,
+    ranges[10] = ownership.array(storage.local_extensions::*u8,
         storage.local_extension_capacity, $size_of(transport_parameters.Parameter),
         ownership.ZERO_ALLOWED);
-    ranges[12] = ownership.bytes(storage.peer_extension_bytes,
+    ranges[11] = ownership.bytes(storage.peer_extension_bytes,
         storage.peer_extension_byte_capacity, ownership.ZERO_ALLOWED);
-    ranges[13] = ownership.bytes(storage.local_extension_bytes,
+    ranges[12] = ownership.bytes(storage.local_extension_bytes,
         storage.local_extension_byte_capacity, ownership.ZERO_ALLOWED);
     var zero_negotiation: ownership.ZeroPolicy = ownership.ZERO_FORBIDDEN;
     if (config.role == transport_api.SERVER) {
         zero_negotiation = ownership.ZERO_ALLOWED;
     }
-    ranges[14] = ownership.bytes(storage.negotiation.retry_token,
+    ranges[13] = ownership.bytes(storage.negotiation.retry_token,
         storage.negotiation.retry_token_capacity, zero_negotiation);
-    ranges[15] = ownership.bytes(storage.negotiation.retry_pseudo,
+    ranges[14] = ownership.bytes(storage.negotiation.retry_pseudo,
         storage.negotiation.retry_pseudo_capacity, zero_negotiation);
 }
 
@@ -842,17 +828,13 @@ fun storage_valid(core: *Core, secrets: *Secrets, config: *Config,
         !ownership.record[Storage](storage).valid ||
         !secret_storage_range(secret_storage).valid ||
         secret_storage.receive_plaintext == nil ||
-        secret_storage.send_plaintext == nil ||
-        secret_storage.receive_plaintext == secret_storage.send_plaintext ||
         secret_storage.receive_plaintext_capacity < config.max_udp_payload ||
-        secret_storage.send_plaintext_capacity < 1200 ||
         secret_storage.context_chunks == nil ||
         secret_storage.context_chunks.fn_bind == nil ||
         storage.chunk_source.provider == nil ||
         storage.chunk_source.account == nil ||
         storage.receive_header_capacity < config.max_udp_payload ||
         storage.receive_decoded_capacity < config.max_udp_payload ||
-        storage.send_plaintext_capacity < 1200 ||
         storage.close_reason_capacity == 0 || storage.frame_ack_capacity == 0 ||
         storage.ack_initial.capacity == 0 ||
         storage.ack_handshake.capacity == 0 ||
@@ -870,14 +852,8 @@ fun storage_valid(core: *Core, secrets: *Secrets, config: *Config,
     if (owned.kind != ownership.OVERLAP_NONE) {
         ret refuse_overlap(result, INIT_STORAGE_RANGES, owned);
     }
-    if (!ownership.secret_disjoint(secret_storage.receive_plaintext,
-        secret_storage.receive_plaintext_capacity,
-        secret_storage.send_plaintext,
-        secret_storage.send_plaintext_capacity) ||
-        !welded_keys_disjoint(secrets, secret_storage.receive_plaintext,
-        secret_storage.receive_plaintext_capacity) ||
-        !welded_keys_disjoint(secrets, secret_storage.send_plaintext,
-        secret_storage.send_plaintext_capacity)) {
+    if (!welded_keys_disjoint(secrets, secret_storage.receive_plaintext,
+        secret_storage.receive_plaintext_capacity)) {
         ret refuse(result, INIT_STORAGE_SECRETS);
     }
     var borrowed: [4]ownership.Range;
@@ -904,17 +880,6 @@ fun storage_valid(core: *Core, secrets: *Secrets, config: *Config,
 fun local_parameter_role(role: transport_api.Role) u8 {
     if (role == transport_api.CLIENT) { ret transport_parameters.ROLE_CLIENT; }
     ret transport_parameters.ROLE_SERVER;
-}
-
-# the largest datagram the core can build, independent of the receive limit
-# it advertises
-fun send_capacity(storage: Storage, secret_storage: SecretStorage) usize {
-    var capacity: usize = storage.send_plaintext_capacity;
-    if (secret_storage.send_plaintext_capacity < capacity) {
-        capacity = secret_storage.send_plaintext_capacity;
-    }
-    if (capacity > 65527) { capacity = 65527; }
-    ret capacity;
 }
 
 fun validate_local_parameters(config: Config, parameters: *transport_parameters.Parameters,
@@ -973,7 +938,7 @@ fun validate_local_parameters(config: Config, parameters: *transport_parameters.
 
 # the storage ranges, then the managers and what they are lent, then the
 # handshake provider's
-val PROVIDER_RANGES:  usize = STORAGE_RANGES + 15;
+val PROVIDER_RANGES:  usize = STORAGE_RANGES + 14;
 val COMPONENT_RANGES: usize = PROVIDER_RANGES + handshake_api.PROVIDER_RANGE_CAPACITY;
 
 fun component_storage_valid(core: *Core, secrets: *Secrets, config: *Config,
@@ -1021,15 +986,12 @@ fun component_storage_valid(core: *Core, secrets: *Secrets, config: *Config,
     ranges[STORAGE_RANGES + 10] = ownership.array(paths.storage.responses::*u8,
         paths.storage.response_capacity, $size_of(path_api.Response),
         ownership.ZERO_FORBIDDEN);
-    ranges[STORAGE_RANGES + 11] = ownership.array(paths.storage.sends::*u8,
-        paths.storage.send_capacity, $size_of(path_api.SendReservation),
-        ownership.ZERO_FORBIDDEN);
-    ranges[STORAGE_RANGES + 12] = stream_api.lent_records(streams.storage);
+    ranges[STORAGE_RANGES + 11] = stream_api.lent_records(streams.storage);
     var datagram_zero: ownership.ZeroPolicy = ownership.ZERO_FORBIDDEN;
     if (!datagrams.config.enabled) { datagram_zero = ownership.ZERO_ALLOWED; }
-    ranges[STORAGE_RANGES + 13] = ownership.array(datagrams.storage.send_entries::*u8,
+    ranges[STORAGE_RANGES + 12] = ownership.array(datagrams.storage.send_entries::*u8,
         datagrams.storage.send_capacity, $size_of(datagram_api.Entry), datagram_zero);
-    ranges[STORAGE_RANGES + 14] = ownership.array(datagrams.storage.receive_entries::*u8,
+    ranges[STORAGE_RANGES + 13] = ownership.array(datagrams.storage.receive_entries::*u8,
         datagrams.storage.receive_capacity, $size_of(datagram_api.Entry), datagram_zero);
     if (!handshake_api.provider_ranges(handshake, ?ranges[PROVIDER_RANGES],
         handshake_api.PROVIDER_RANGE_CAPACITY)) {
@@ -1041,10 +1003,7 @@ fun component_storage_valid(core: *Core, secrets: *Secrets, config: *Config,
     }
     if (!handshake_api.provider_secrets_disjoint(handshake,
         secret_storage.receive_plaintext,
-        secret_storage.receive_plaintext_capacity) ||
-        !handshake_api.provider_secrets_disjoint(handshake,
-        secret_storage.send_plaintext,
-        secret_storage.send_plaintext_capacity)) {
+        secret_storage.receive_plaintext_capacity)) {
         ret refuse(result, INIT_PROVIDER_SECRETS);
     }
     var borrowed: [4]ownership.Range;
@@ -1121,8 +1080,7 @@ fun initialize(core: *Core, secrets: *Secrets, config: Config, storage: Storage,
         config.supported_version_count == 0))) ||
         (config.role == transport_api.SERVER &&
         (paths.config.role != path_api.ROLE_SERVER ||
-        streams.config.role != stream_api.ROLE_SERVER)) ||
-        paths.config.maximum_mtu::usize > send_capacity(storage, secret_storage)) {
+        streams.config.role != stream_api.ROLE_SERVER))) {
         ret refuse(init_result, INIT_PRECONDITION);
     }
     val current_local: cid_api.Selected    = cid_api.current(cids, true);
@@ -1166,7 +1124,7 @@ fun initialize(core: *Core, secrets: *Secrets, config: Config, storage: Storage,
     candidate.last_received_ns     = now_ns;
     candidate.last_now_ns          = now_ns;
     candidate.timer_generation     = 1;
-    candidate.send_max_udp_payload = send_capacity(storage, secret_storage);
+    candidate.send_max_udp_payload = paths.config.maximum_mtu::usize;
     candidate.idle_timeout_ns      = config.max_idle_timeout_ns;
     candidate.idle_timer_enabled   = config.max_idle_timeout_ns != 0;
 
@@ -1372,8 +1330,6 @@ pub fun abandon_initialization(core: *Core, secrets: *Secrets) bool {
     destroy_keys(core, secrets);
     ct.zeroize(secrets.storage.receive_plaintext,
         secrets.storage.receive_plaintext_capacity);
-    ct.zeroize(secrets.storage.send_plaintext,
-        secrets.storage.send_plaintext_capacity);
     var empty_core:    Core;
     var empty_secrets: Secrets;
     core[0]    = empty_core;
@@ -2056,11 +2012,11 @@ fun packets_in_flight(core: *Core) usize {
 
 # settles the owner of a packet recovery has already forgotten and every frame
 # it carried. a failing step fails the connection, but the rest is still
-# released, because nothing else will. `persistent` and `growing` are about the
-# selected path alone
+# released, because nothing else will. `persistent` and `growing` are about
+# `selected`, the path in use, alone
 fun terminal_owner(core: *Core, secrets: *Secrets,
     event: *recovery.Event, now_ns: u64,
-    persistent: bool, growing: bool) bool {
+    persistent: bool, growing: bool, selected: path_api.Handle) bool {
     val found: *Owner = owner_at(core, event.owner);
     if (found == nil) { ret false; }
     var owner: Owner = @found;
@@ -2100,9 +2056,7 @@ fun terminal_owner(core: *Core, secrets: *Secrets,
         path_handle.generation) { ret false; }
     val transport_path: *path_api.Path =
         ?core.paths.storage.paths[path_handle.index];
-    val current:     path_api.PathResult = path_api.selected(core.paths);
-    val on_selected: bool                = current.status == path_api.STATUS_OK &&
-        same_path(current.handle, path_handle);
+    val on_selected: bool = same_path(selected, path_handle);
     ok = congestion_api.on_recovery(
         ?transport_path.congestion, congestion_api.Signals{
         events:                 event, event_count: 1,
@@ -2125,24 +2079,13 @@ fun terminal_owner(core: *Core, secrets: *Secrets,
             path_api.on_mtu_terminal_scoped(core.paths, core.config.source,
             mtu_token, mtu_terminal), now_ns) && ok;
     }
-    or {
-        if (event.kind == recovery.EVENT_ACKED) {
-            ok = path_api.on_packet_acked_scoped(core.paths, core.config.source,
-                path_handle, owner.bytes::u16).status == path_api.STATUS_OK && ok;
-        }
-        or (event.kind == recovery.EVENT_LOST) {
-            ok = apply_mtu(core, transport_path,
-                path_api.on_large_packet_lost_scoped(core.paths,
-                core.config.source, path_handle, owner.bytes::u16), now_ns) && ok;
-        }
+    or (event.kind == recovery.EVENT_LOST) {
+        ok = apply_mtu(core, transport_path,
+            path_api.on_large_packet_lost_scoped(core.paths,
+            core.config.source, path_handle, owner.bytes::u16), now_ns) && ok;
     }
-    ok = path_api.recovery_terminal_scoped(core.paths, core.config.source,
-        path_handle, owner.bytes::u64).status == path_api.STATUS_OK && ok;
-    ok = pacer_api.sync(?transport_path.pacer, now_ns,
-        transport_path.congestion.congestion_window,
-        core.recovery_state.rtt.smoothed_ns).ok && ok;
-    ok = path_api.release_recovery_scoped(core.paths, core.config.source,
-        path_handle).status == path_api.STATUS_OK && ok;
+    ok = path_api.on_packet_settled_scoped(core.paths, core.config.source, path_handle,
+        owner.bytes::u64, acked).status == path_api.STATUS_OK && ok;
     ret ok;
 }
 
@@ -2169,10 +2112,7 @@ fun apply_mtu(core: *Core, transport_path: *path_api.Path,
 # whether the selected path's congestion window is what holds sending back, so
 # that acknowledgements may grow it (rfc 9002 7.8). a window still doubling
 # counts from half full, since it doubles while the last flight drains
-fun window_used(core: *Core) bool {
-    val current: path_api.PathResult = path_api.selected(core.paths);
-    if (current.status != path_api.STATUS_OK) { ret false; }
-    val path:       *path_api.Path        = ?core.paths.storage.paths[current.handle.index];
+fun window_used(path: *path_api.Path) bool {
     val congestion: *congestion_api.State = ?path.congestion;
     val slack:      u64                   = WINDOW_SLACK * congestion.config.max_datagram_size;
     ret path.recovery_bytes_in_flight + slack >= congestion.congestion_window ||
@@ -2184,11 +2124,24 @@ fun window_used(core: *Core) bool {
 # forgotten them, so each one is settled even after one fails
 fun apply_recovery_events(core: *Core, secrets: *Secrets, now_ns: u64,
     persistent: bool) bool {
-    val growing: bool = window_used(core);
-    var ok:      bool = true;
-    var event:   recovery.Event;
+    val selected: path_api.PathResult = path_api.selected(core.paths);
+    var path:     *path_api.Path      = nil;
+    var growing:  bool                = false;
+    if (selected.status == path_api.STATUS_OK) {
+        path    = ?core.paths.storage.paths[selected.handle.index];
+        growing = window_used(path);
+    }
+    var ok:    bool = true;
+    var event: recovery.Event;
     for (recovery.next_event(?core.recovery_state, ?event)) {
-        ok = terminal_owner(core, secrets, ?event, now_ns, persistent, growing) && ok;
+        ok = terminal_owner(core, secrets, ?event, now_ns, persistent, growing,
+            selected.handle) && ok;
+    }
+
+    # the rate the window and the round trip now call for holds from here on
+    if (path != nil && path.transport_valid) {
+        ok = pacer_api.sync(?path.pacer, now_ns, path.congestion.congestion_window,
+            core.recovery_state.rtt.smoothed_ns).ok && ok;
     }
     ret ok;
 }
@@ -3415,31 +3368,13 @@ fun cancel_frame(core: *Core, secrets: *Secrets, carried: *Carried) bool {
 fun cancel_payload(core: *Core, secrets: *Secrets, sending: *Sending) bool {
     val owner: *Owner = ?sending.owner;
     var ok:    bool   = true;
-    if (sending.path_send.source != 0) {
-        ok = path_api.cancel_send_scoped(core.paths, core.config.source,
-            sending.path_send).status == path_api.STATUS_OK;
-    }
-    var i: usize = 0;
+    var i:     usize  = 0;
     for (i < owner.frames::usize) {
         ok = cancel_frame(core, secrets, ?sending.frames[i]) && ok;
         i  = i + 1;
     }
     if (sending.pto_probe && core.probes_remaining < 255) {
         core.probes_remaining = core.probes_remaining + 1;
-    }
-    if (sending.pacer.ok) {
-        if (owner.path.source == 0 ||
-            owner.path.index >= core.paths.storage.path_capacity ||
-            !core.paths.storage.paths[owner.path.index].valid ||
-            core.paths.storage.paths[owner.path.index].generation !=
-            owner.path.generation) {
-            ok = false;
-        }
-        or {
-            ok = pacer_api.cancel(
-                ?core.paths.storage.paths[owner.path.index].pacer,
-                sending.pacer).ok && ok;
-        }
     }
     drop_room(core, sending, 0);
     ret ok;
@@ -4093,7 +4028,7 @@ fun take_frame(core: *Core, secrets: *Secrets, sending: *Sending, choice: *Choic
 # takes the chosen frame and writes it after those before it. INVALID when it
 # was taken and cannot be written, which leaves the packet to be cancelled
 fun add_frame(core: *Core, secrets: *Secrets, sending: *Sending, choice: *Choice,
-    now_ns: u64, plaintext: *binary.Builder) u8 {
+    now_ns: u64, payload: *binary.Builder) u8 {
     var value: frame.Frame;
     val taken: u8 = take_frame(core, secrets, sending, choice, now_ns, ?value);
     if (taken != TAKEN) { ret taken; }
@@ -4102,11 +4037,11 @@ fun add_frame(core: *Core, secrets: *Secrets, sending: *Sending, choice: *Choice
         sending.pto_probe     = true;
         core.probes_remaining = core.probes_remaining - 1;
     }
-    if (!encode_frame(plaintext, ?value)) { ret INVALID; }
+    if (!encode_frame(payload, ?value)) { ret INVALID; }
     if (choice.include_ping) {
         var ping: frame.Frame;
         ping.kind = frame.PING;
-        if (!encode_frame(plaintext, ?ping)) { ret INVALID; }
+        if (!encode_frame(payload, ?ping)) { ret INVALID; }
     }
     ret TAKEN;
 }
@@ -4117,7 +4052,6 @@ rec Load {
     frames:        usize;
     frame_bytes:   usize;
     padding:       usize;
-    header_count:  usize;
     packet_size:   usize;
     closed:        bool;
     has_ack:       bool;
@@ -4128,10 +4062,10 @@ rec Load {
 # a packet as it fills: what it holds, sized and admitted without sending
 # anything
 # ---
-# capacity: the bytes of frames that fill it to the path's mtu
-# opened:   the header, the capacity and the path's transport state are set for
-#           `level` and `path`
-# closed:   no other frame may join
+# header_count: the bytes of its header, whatever its payload's
+# capacity:     the bytes of frames that fill it to the path's mtu
+# opened:       the header and the capacity are set for `level` and `path`
+# closed:       no other frame may join
 rec Plan {
     status:           transport_api.Status;
     error:            u64;
@@ -4140,9 +4074,8 @@ rec Plan {
     level:            handshake_api.Level;
     space:            u8;
     number:           u64;
+    header_count:     usize;
     capacity:         usize;
-    congestion:       congestion_api.State;
-    pacer:            pacer_api.State;
     pace_ready_at_ns: u64;
     opened:           bool;
     # choosing its first frame found that no signal is owed
@@ -4217,34 +4150,25 @@ fun open_plan(core: *Core, secrets: *Secrets, plan: *Plan, level: handshake_api.
     if (header.kind == packet.PACKET_INITIAL && core.role == transport_api.CLIENT) {
         plan.header.token = negotiation_api.token(?core.negotiation);
     }
-    # a header names its packet's length, so it is sized for a full one
-    val limit:    usize                        = path_limit(core, path, available);
+    # a long header names its packet's length. the width for a full packet holds
+    # any, so frames can be written behind the header before it is
+    val limit: usize = path_limit(core, path, available);
+    header.length_len = varint.width(limit::u64);
     val measured: packet.ProtectedHeaderResult = packet.protected_header_size(
         ?plan.header, limit, packet.default_limits());
-    if (!measured.ok || measured.count + TAG_BYTES >= limit ||
-        !path_api.peek_transport_scoped(core.paths, core.config.source, path,
-        core.recovery_state.rtt.smoothed_ns, now_ns, ?plan.congestion, ?plan.pacer)) {
+    if (!measured.ok || measured.count + TAG_BYTES >= limit) {
         ret refuse_plan(plan, transport_api.STATUS_ERROR, INTERNAL_ERROR);
     }
-    plan.capacity = limit - measured.count - TAG_BYTES;
-    if (plan.capacity > core.storage.send_plaintext_capacity) {
-        plan.capacity = core.storage.send_plaintext_capacity;
-    }
-    plan.opened = true;
+    plan.header_count = measured.count;
+    plan.capacity     = limit - measured.count - TAG_BYTES;
+    plan.opened       = true;
     ret true;
 }
 
-# the frame bytes a datagram of `size` holds at least, or 0 when the header
-# alone passes it. false when no such header can be written
-fun minimum_payload(plan: *Plan, ciphertext: usize, size: usize, minimum: *usize) bool {
-    val measured: packet.ProtectedHeaderResult = packet.protected_header_size(
-        ?plan.header, ciphertext, packet.default_limits());
-    if (!measured.ok) { ret false; }
-    @minimum = 0;
-    if (measured.count + TAG_BYTES < size) {
-        @minimum = size - measured.count - TAG_BYTES;
-    }
-    ret true;
+# the frame bytes a datagram of `size` holds, or 0 when its header alone passes it
+fun frame_room(plan: *Plan, size: usize) usize {
+    if (size < plan.header_count + TAG_BYTES) { ret 0; }
+    ret size - plan.header_count - TAG_BYTES;
 }
 
 # the packet `base` describes with `choice` in it too, after every check
@@ -4261,7 +4185,7 @@ fun plan_frame(core: *Core, secrets: *Secrets, plan: *Plan, choice: *Choice,
     # a ping is one byte
     if (added != 0 && choice.include_ping) { added = added + 1; }
     val load: *Load = ?plan.load;
-    if (added == 0 || added > core.storage.send_plaintext_capacity - load.frame_bytes) {
+    if (added == 0 || added > available - load.frame_bytes) {
         ret refuse_plan(plan, transport_api.STATUS_ERROR, FRAME_ENCODING_ERROR);
     }
     load.frame_bytes   = load.frame_bytes + added;
@@ -4270,75 +4194,80 @@ fun plan_frame(core: *Core, secrets: *Secrets, plan: *Plan, choice: *Choice,
     load.has_ack       = load.has_ack || choice.source == SOURCE_ACK;
     load.probing       = load.probing || choice.probing;
     load.ack_eliciting = load.ack_eliciting || frame.ack_eliciting(choice.value.kind);
-    ret size_plan(core, plan, choice, available) && admit_plan(core, plan, choice, now_ns);
+    ret size_plan(plan, choice, available) && admit_plan(core, plan, choice, now_ns);
 }
 
 # pads the packet to what its number, its kind and `choice` call for, and
 # measures it
-fun size_plan(core: *Core, plan: *Plan, choice: *Choice, available: usize) bool {
+fun size_plan(plan: *Plan, choice: *Choice, available: usize) bool {
     val width:   u8    = plan.header.header.packet_number_len;
     var minimum: usize = 0;
     if (width < 4) { minimum = 4 - width::usize; }
-    var sized:  bool  = true;
-    var padded: usize = 0;
-    if (plan.level == handshake_api.INITIAL) {
-        sized = minimum_payload(plan, 1200, 1200, ?padded) && padded != 0;
-    }
-    or (choice.minimum_datagram_size > 0) {
-        sized = minimum_payload(plan, plan.load.frame_bytes + TAG_BYTES,
-            choice.minimum_datagram_size::usize, ?padded);
-    }
-    if (padded > minimum) { minimum = padded; }
+    var padded: usize = frame_room(plan, choice.minimum_datagram_size::usize);
+    if (plan.level == handshake_api.INITIAL) { padded = frame_room(plan, 1200); }
+    if (padded > minimum)                    { minimum = padded; }
     plan.load.padding = 0;
     if (plan.load.frame_bytes < minimum) { plan.load.padding = minimum - plan.load.frame_bytes; }
-    val plaintext: usize                        = plan.load.frame_bytes + plan.load.padding;
-    val header:    packet.ProtectedHeaderResult = packet.protected_header_size(
-        ?plan.header, plaintext + TAG_BYTES, packet.default_limits());
-    if (!sized || plaintext > core.storage.send_plaintext_capacity || !header.ok ||
-        header.count > available || plaintext + TAG_BYTES > available - header.count) {
+    val payload: usize = plan.load.frame_bytes + plan.load.padding;
+    if (payload > frame_room(plan, available)) {
         ret refuse_plan(plan, transport_api.STATUS_ERROR, INTERNAL_ERROR);
     }
-    plan.load.header_count = header.count;
-    plan.load.packet_size  = header.count + plaintext + TAG_BYTES;
-    plan.status            = transport_api.STATUS_OK;
+    plan.load.packet_size = plan.header_count + payload + TAG_BYTES;
+    plan.status           = transport_api.STATUS_OK;
     ret true;
 }
 
 fun admit_plan(core: *Core, plan: *Plan, choice: *Choice, now_ns: u64) bool {
     val path: *path_api.Path = ?core.paths.storage.paths[plan.path.index];
-    if (plan.load.ack_eliciting &&
-        (path.recovery_owners == 0 - 1::usize ||
-        plan.load.packet_size::u64 > (0 - 1::u64) - path.recovery_bytes_in_flight ||
-        plan.load.packet_size > (0 - 1::usize) - core.recovery_state.bytes_in_flight)) {
+    if (path.transport_valid) {
+        if (!admit_transport(core, plan, now_ns, ?path.congestion, ?path.pacer)) { ret false; }
+    }
+    or (!admit_unconfigured(core, plan, now_ns)) { ret false; }
+
+    val admitted: path_api.SendResult = path_api.admit_send_scoped(core.paths,
+        core.config.source, plan.path, plan.load.packet_size::u64, non_probing(choice),
+        choice.mtu_size);
+    if (admitted.status != path_api.STATUS_OK) {
         ret refuse_plan(plan, transport_api.STATUS_BLOCKED, 0);
     }
-    val admitted: congestion_api.Admission = congestion_api.admit(
-        ?plan.congestion, path.recovery_bytes_in_flight,
-        0 - 1::u64, plan.load.packet_size::u64, 0, plan.load.ack_eliciting,
-        plan.load.probing);
+    ret true;
+}
+
+# admit_transport for a path nothing has been sent on, under the controller and
+# pacer its first packet gives it
+fun admit_unconfigured(core: *Core, plan: *Plan, now_ns: u64) bool {
+    var congestion: congestion_api.State;
+    var pacer:      pacer_api.State;
+    if (!path_api.peek_transport_scoped(core.paths, core.config.source, plan.path,
+        core.recovery_state.rtt.smoothed_ns, now_ns, ?congestion, ?pacer)) {
+        ret refuse_plan(plan, transport_api.STATUS_ERROR, INTERNAL_ERROR);
+    }
+    ret admit_transport(core, plan, now_ns, ?congestion, ?pacer);
+}
+
+# whether the congestion window and the pacer let the packet leave now. one that
+# elicits no acknowledgement is held by neither (rfc 9002 7 and 7.7)
+fun admit_transport(core: *Core, plan: *Plan, now_ns: u64,
+    congestion: *congestion_api.State, pacer: *pacer_api.State) bool {
+    if (!plan.load.ack_eliciting) { ret true; }
+    val path: *path_api.Path = ?core.paths.storage.paths[plan.path.index];
+    val size: u64            = plan.load.packet_size::u64;
+    if (path.recovery_owners == 0 - 1::usize ||
+        size > (0 - 1::u64) - path.recovery_bytes_in_flight ||
+        size > (0 - 1::u64) - core.recovery_state.bytes_in_flight::u64) {
+        ret refuse_plan(plan, transport_api.STATUS_BLOCKED, 0);
+    }
+    val admitted: congestion_api.Admission = congestion_api.admit(congestion,
+        path.recovery_bytes_in_flight, 0 - 1::u64, size, 0, true, plan.load.probing);
     if (!admitted.ok || !admitted.permitted) {
         ret refuse_plan(plan, transport_api.STATUS_BLOCKED, 0);
     }
-    # scheduling marks the pacer, and the plan's own stays as the path's is
-    var pacer:     pacer_api.State    = plan.pacer;
-    val scheduled: pacer_api.Schedule = pacer_api.schedule(?pacer, now_ns,
-        plan.congestion.congestion_window, core.recovery_state.rtt.smoothed_ns,
-        plan.load.packet_size::u64, !plan.load.ack_eliciting);
-    if (!scheduled.ok) { ret refuse_plan(plan, transport_api.STATUS_ERROR, INTERNAL_ERROR); }
-    if (!scheduled.ready) {
-        plan.pace_ready_at_ns = scheduled.ready_at_ns;
-        ret refuse_plan(plan, transport_api.STATUS_BLOCKED, 0);
-    }
-    var reserved: path_api.SendResult;
-    if (choice.source == SOURCE_MTU_PROBE) {
-        reserved = path_api.peek_mtu_send_scoped(core.paths, core.config.source, plan.path,
-            plan.load.packet_size::u64, true, choice.mtu_size);
-    }
-    or {
-        reserved = path_api.peek_send_scoped(core.paths, core.config.source, plan.path,
-            plan.load.packet_size::u64, non_probing(choice));
-    }
-    if (reserved.status != path_api.STATUS_OK) {
+
+    val paced: pacer_api.Readiness = pacer_api.readiness(pacer, now_ns,
+        congestion.congestion_window, core.recovery_state.rtt.smoothed_ns, size);
+    if (!paced.ok) { ret refuse_plan(plan, transport_api.STATUS_ERROR, INTERNAL_ERROR); }
+    if (!paced.ready) {
+        plan.pace_ready_at_ns = paced.ready_at_ns;
         ret refuse_plan(plan, transport_api.STATUS_BLOCKED, 0);
     }
     ret true;
@@ -4362,19 +4291,12 @@ fun send_key(core: *Core, secrets: *Secrets,
     ret nil;
 }
 
-fun endpoint_for(core: *Core, value: path_api.Handle,
-    output: *path_api.Endpoint) bool {
-    val snapshot: path_api.Snapshot = path_api.snapshot(core.paths, value);
-    if (snapshot.status != path_api.STATUS_OK) { ret false; }
-    @output = snapshot.endpoint;
-    ret true;
-}
-
 # chooses, plans and takes the first frame of a packet. it decides whether
 # there is one: false leaves in the plan's status and error what generate
-# answers
+# answers. `payload` is set to write frames where they lie in `output`, right
+# behind the header, which is written last
 fun lead_packet(core: *Core, secrets: *Secrets, now_ns: u64, available: usize,
-    plan: *Plan, sending: *Sending, choice: *Choice, plaintext: *binary.Builder) bool {
+    output: *u8, plan: *Plan, sending: *Sending, choice: *Choice, payload: *binary.Builder) bool {
     # a source refused storage is passed over from then on, so a second choice
     # never meets the same refusal
     var tries: usize = 0;
@@ -4396,6 +4318,8 @@ fun lead_packet(core: *Core, secrets: *Secrets, now_ns: u64, available: usize,
             if (plan.pace_ready_at_ns != 0) { core.pace_deadline_ns = plan.pace_ready_at_ns; }
             ret false;
         }
+        @payload = binary.builder(?output[plan.header_count], frame_room(plan, available),
+            binary.BIG);
         sending.owner.packet_number = plan.number;
         sending.owner.space         = plan.space;
         sending.owner.level         = plan.level;
@@ -4406,7 +4330,7 @@ fun lead_packet(core: *Core, secrets: *Secrets, now_ns: u64, available: usize,
             refuse_sends(core);
             ret refuse_plan(plan, transport_api.STATUS_BLOCKED, 0);
         }
-        val taken: u8 = add_frame(core, secrets, sending, choice, now_ns, plaintext);
+        val taken: u8 = add_frame(core, secrets, sending, choice, now_ns, payload);
         if (taken == TAKEN) { ret true; }
         if (taken == INVALID) {
             cancel_payload(core, secrets, sending);
@@ -4426,7 +4350,7 @@ fun lead_packet(core: *Core, secrets: *Secrets, now_ns: u64, available: usize,
 # adds frames to a packet that has one until none fits. a frame refused leaves
 # the packet as it was, to go without it. false when one taken cannot be written
 fun fill_packet(core: *Core, secrets: *Secrets, now_ns: u64, available: usize,
-    plan: *Plan, sending: *Sending, choice: *Choice, plaintext: *binary.Builder) bool {
+    plan: *Plan, sending: *Sending, choice: *Choice, payload: *binary.Builder) bool {
     for (!plan.load.closed && plan.load.frames < FRAMES && plan.load.frame_bytes < plan.capacity) {
         var next: Choice;
         if (!select_frame(core, secrets, now_ns, available, plan, ?next)) { ret true; }
@@ -4441,7 +4365,7 @@ fun fill_packet(core: *Core, secrets: *Secrets, now_ns: u64, available: usize,
             refuse_sends(core);
             ret true;
         }
-        val taken: u8 = add_frame(core, secrets, sending, ?next, now_ns, plaintext);
+        val taken: u8 = add_frame(core, secrets, sending, ?next, now_ns, payload);
         if (taken == INVALID) { ret false; }
         if (taken != TAKEN) {
             unload(plan, lighter);
@@ -4504,13 +4428,12 @@ pub fun generate(core: *Core, secrets: *Secrets, output: *u8,
         result.error  = NO_VIABLE_PATH;
         ret result;
     }
-    var plaintext: binary.Builder = binary.builder(
-        core.storage.send_plaintext, core.storage.send_plaintext_capacity,
-        binary.BIG);
+    var payload: binary.Builder;
     var plan:    Plan;
     var sending: Sending;
     var choice:  Choice;
-    if (!lead_packet(core, secrets, now_ns, available, ?plan, ?sending, ?choice, ?plaintext)) {
+    if (!lead_packet(core, secrets, now_ns, available, output, ?plan, ?sending, ?choice,
+        ?payload)) {
         result.status = plan.status;
         result.error  = plan.error;
         ret result;
@@ -4519,15 +4442,16 @@ pub fun generate(core: *Core, secrets: *Secrets, output: *u8,
         core.signals_quiet    = true;
         core.signals_asked_ns = now_ns;
     }
-    if (path_api.configure_transport_scoped(core.paths, core.config.source, plan.path,
-        core.recovery_state.rtt.smoothed_ns,
-        now_ns).status != path_api.STATUS_OK) {
+    val path: *path_api.Path = ?core.paths.storage.paths[plan.path.index];
+    if (!path.transport_valid &&
+        path_api.configure_transport_scoped(core.paths, core.config.source, plan.path,
+        core.recovery_state.rtt.smoothed_ns, now_ns).status != path_api.STATUS_OK) {
         cancel_payload(core, secrets, ?sending);
         result.status = transport_api.STATUS_ERROR;
         result.error  = INTERNAL_ERROR;
         ret result;
     }
-    if (!fill_packet(core, secrets, now_ns, available, ?plan, ?sending, ?choice, ?plaintext)) {
+    if (!fill_packet(core, secrets, now_ns, available, ?plan, ?sending, ?choice, ?payload)) {
         cancel_payload(core, secrets, ?sending);
         result.status = transport_api.STATUS_ERROR;
         result.error  = FRAME_ENCODING_ERROR;
@@ -4537,95 +4461,44 @@ pub fun generate(core: *Core, secrets: *Secrets, output: *u8,
         var padding_frame: frame.Frame;
         padding_frame.kind          = frame.PADDING;
         padding_frame.padding_count = plan.load.padding;
-        if (!encode_frame(?plaintext, ?padding_frame)) {
+        if (!encode_frame(?payload, ?padding_frame)) {
             cancel_payload(core, secrets, ?sending);
             result.status = transport_api.STATUS_ERROR;
             result.error  = INTERNAL_ERROR;
             ret result;
         }
     }
-    var header_builder: binary.Builder = binary.builder(output, available,
+    var header_builder: binary.Builder = binary.builder(output, plan.header_count,
         binary.BIG);
     val header: packet.ProtectedHeaderResult = packet.encode_protected_header(
-        ?header_builder, ?plan.header, plaintext.len + TAG_BYTES, packet.default_limits());
+        ?header_builder, ?plan.header, payload.len + TAG_BYTES, packet.default_limits());
     # the packet is exactly the one planned, or the plan and the send disagree
-    if (plaintext.len != plan.load.frame_bytes + plan.load.padding || !header.ok ||
-        header.count != plan.load.header_count) {
+    if (payload.len != plan.load.frame_bytes + plan.load.padding || !header.ok ||
+        header.count != plan.header_count) {
         cancel_payload(core, secrets, ?sending);
         result.status = transport_api.STATUS_ERROR;
         result.error  = INTERNAL_ERROR;
         ret result;
     }
-    val owner: *Owner          = ?sending.owner;
-    val path:  path_api.Handle = plan.path;
-    owner.bytes = plan.load.packet_size;
-    val packet_size:    usize          = plan.load.packet_size;
-    val index:          usize          = space_index(plan.space);
-    val number:         u64            = plan.number;
-    val transport_path: *path_api.Path =
-        ?core.paths.storage.paths[path.index];
-    sending.pacer = pacer_api.schedule(?transport_path.pacer, now_ns,
-        transport_path.congestion.congestion_window,
-        core.recovery_state.rtt.smoothed_ns,
-        packet_size::u64, !plan.load.ack_eliciting);
-    if (!sending.pacer.ok || !sending.pacer.ready) {
-        cancel_payload(core, secrets, ?sending);
-        result.status = transport_api.STATUS_ERROR;
-        result.error  = INTERNAL_ERROR;
-        ret result;
-    }
-    var reserved: path_api.SendResult;
-    if (choice.source == SOURCE_MTU_PROBE) {
-        reserved = path_api.reserve_mtu_send_scoped(core.paths, core.config.source, path,
-            packet_size::u64, true, sending.frames[0].token.mtu_probe);
-    }
-    or {
-        reserved = path_api.reserve_send_scoped(core.paths, core.config.source, path,
-            packet_size::u64, non_probing(?choice));
-    }
-    if (reserved.status != path_api.STATUS_OK) {
-        cancel_payload(core, secrets, ?sending);
-        result.status = transport_api.STATUS_ERROR;
-        result.error  = INTERNAL_ERROR;
-        ret result;
-    }
-    sending.path_send = reserved.token;
-    # the secret plaintext lives only across the seal: the scratch it sits in
-    # is shared with every connection on this pump
-    secret_copy.conceal(secrets.storage.send_plaintext, core.storage.send_plaintext, plaintext.len);
+    sending.owner.bytes = plan.load.packet_size;
+    val data:   contracts.Buffer = contracts.Buffer{data: output, capacity: available};
     var sealed: protection.Result;
-    if (owner.level == handshake_api.APPLICATION) {
+    if (plan.level == handshake_api.APPLICATION) {
         sending.send_generation = secrets.application_send.generation;
-        sealed                  = protection.seal_send_packet(?secrets.application_send, number,
-            contracts.Bytes{data: output, len: header.count},
-            header.packet_number_offset,
-            contracts.SecretBytes{data: secrets.storage.send_plaintext,
-            len: plaintext.len},
-            contracts.Buffer{data: output, capacity: available});
+        sealed                  = protection.seal_send_packet(?secrets.application_send,
+            plan.number, data, header.count, header.packet_number_offset, payload.len);
     }
     or {
-        sealed = protection.seal_packet(send_key(core, secrets, owner.level), number,
-            contracts.Bytes{data: output, len: header.count},
-            header.packet_number_offset,
-            contracts.SecretBytes{data: secrets.storage.send_plaintext,
-            len: plaintext.len},
-            contracts.Buffer{data: output, capacity: available});
+        sealed = protection.seal_packet(send_key(core, secrets, plan.level), plan.number,
+            data, header.count, header.packet_number_offset, payload.len);
     }
-    ct.zeroize(secrets.storage.send_plaintext, plaintext.len);
-    if (sealed.error != protection.OK || sealed.written != packet_size) {
+    if (sealed.error != protection.OK || sealed.written != plan.load.packet_size) {
         cancel_payload(core, secrets, ?sending);
         result.status = transport_api.STATUS_ERROR;
         result.error  = INTERNAL_ERROR;
         ret result;
     }
-    core.packet_numbers[index] = number + 1;
-    var endpoint: path_api.Endpoint;
-    if (!endpoint_for(core, path, ?endpoint)) {
-        cancel_payload(core, secrets, ?sending);
-        result.status = transport_api.STATUS_ERROR;
-        result.error  = NO_VIABLE_PATH;
-        ret result;
-    }
+    core.packet_numbers[space_index(plan.space)] = plan.number + 1;
     if (!record_sent(core, secrets, ?sending, plan.load.ack_eliciting, now_ns)) {
         if (!sending.settled) { cancel_payload(core, secrets, ?sending); }
         val failed: transport_api.CoreResult = fail(core, INTERNAL_ERROR, now_ns);
@@ -4636,8 +4509,8 @@ pub fun generate(core: *Core, secrets: *Secrets, output: *u8,
     }
     result.status = transport_api.STATUS_OK;
     result.state  = core.state;
-    result.local  = ip_endpoint(endpoint.local);
-    result.peer   = ip_endpoint(endpoint.peer);
+    result.local  = ip_endpoint(path.endpoint.local);
+    result.peer   = ip_endpoint(path.endpoint.peer);
     result.count  = sealed.written;
     ret result;
 }
@@ -4769,16 +4642,13 @@ fun record_sent(core: *Core, secrets: *Secrets, sending: *Sending, ack_eliciting
     now_ns: u64) bool {
     val owner: *Owner = ?sending.owner;
     core.last_now_ns = now_ns;
-    val transport_path: *path_api.Path =
-        ?core.paths.storage.paths[owner.path.index];
-    if (pacer_api.publish(?transport_path.pacer, sending.pacer, now_ns,
-        transport_path.congestion.congestion_window,
-        core.recovery_state.rtt.smoothed_ns).status != pacer_api.PUBLISH_OK ||
-        path_api.publish_send_scoped(core.paths, core.config.source,
-        sending.path_send).status != path_api.STATUS_OK ||
-        !publish_payload(core, secrets, sending, now_ns)) {
-        ret false;
-    }
+    val path: *path_api.Path = ?core.paths.storage.paths[owner.path.index];
+    if (ack_eliciting && !pacer_api.on_packet_sent(?path.pacer, now_ns,
+        path.congestion.congestion_window, core.recovery_state.rtt.smoothed_ns,
+        owner.bytes::u64).ok) { ret false; }
+    if (path_api.on_packet_sent_scoped(core.paths, core.config.source, owner.path,
+        owner.bytes::u64, ack_eliciting).status != path_api.STATUS_OK) { ret false; }
+    if (!publish_payload(core, secrets, sending, now_ns)) { ret false; }
     if (ack_eliciting &&
         core.last_received_ns >= core.last_activity_ns) {
         core.last_activity_ns = now_ns;
@@ -4795,15 +4665,6 @@ fun record_sent(core: *Core, secrets: *Secrets, sending: *Sending, ack_eliciting
         sending.settled = true;
         ret true;
     }
-    if (path_api.retain_recovery_scoped(core.paths, core.config.source,
-        owner.path).status != path_api.STATUS_OK) {
-        ret false;
-    }
-    if (path_api.recovery_sent_scoped(core.paths, core.config.source, owner.path,
-        owner.bytes::u64).status != path_api.STATUS_OK) {
-        path_api.release_recovery_scoped(core.paths, core.config.source, owner.path);
-        ret false;
-    }
     val sent: recovery.OperationResult = recovery.on_packet_sent(
         ?core.recovery_state, owner.space, recovery.SentPacket{
         number:                owner.packet_number, sent_at_ns: now_ns,
@@ -4815,9 +4676,8 @@ fun record_sent(core: *Core, secrets: *Secrets, sending: *Sending, ack_eliciting
         ack_eliciting:         true, in_flight: true
     });
     if (!sent.ok) {
-        path_api.recovery_terminal_scoped(core.paths, core.config.source, owner.path,
-            owner.bytes::u64);
-        path_api.release_recovery_scoped(core.paths, core.config.source, owner.path);
+        path_api.on_packet_settled_scoped(core.paths, core.config.source, owner.path,
+            owner.bytes::u64, false);
         ret false;
     }
     val key:    u64 = core.next_owner;
@@ -5124,8 +4984,6 @@ pub fun finish_close(core: *Core, secrets: *Secrets) bool {
     destroy_keys(core, secrets);
     ct.zeroize(secrets.storage.receive_plaintext,
         secrets.storage.receive_plaintext_capacity);
-    ct.zeroize(secrets.storage.send_plaintext,
-        secrets.storage.send_plaintext_capacity);
     if (!cid_api.finish_close_scoped(core.cids, core.config.source) ||
         path_api.finish_close_scoped(core.paths, core.config.source).status != path_api.STATUS_OK ||
         stream_api.finish_close_scoped(core.streams, core.config.source).status != stream_api.STATUS_OK ||
