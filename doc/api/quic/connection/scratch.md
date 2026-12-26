@@ -42,7 +42,6 @@ pub rec Scratch {
     holder:           i64;
     receive_header:   [PAYLOAD]u8;
     receive_decoded:  [PAYLOAD]u8;
-    send_plaintext:   [PAYLOAD]u8;
     frame_ack_ranges: [ACK_RANGES]quic.frame.frame.AckRange;
 }
 ```
@@ -53,7 +52,6 @@ pub rec Scratch {
 pub rec SecretScratch {
     holder:            i64;
     receive_plaintext: [PAYLOAD]^u8;
-    send_plaintext:    [PAYLOAD]^u8;
 }
 ```
 

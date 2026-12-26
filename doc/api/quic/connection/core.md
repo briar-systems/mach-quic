@@ -211,8 +211,6 @@ pub rec Storage {
     receive_header_capacity:       usize;
     receive_decoded:               *u8;
     receive_decoded_capacity:      usize;
-    send_plaintext:                *u8;
-    send_plaintext_capacity:       usize;
     close_reason:                  *u8;
     close_reason_capacity:         usize;
     frame_ack_ranges:              *quic.frame.frame.AckRange;
@@ -245,8 +243,6 @@ pub rec Storage {
 pub rec SecretStorage {
     receive_plaintext:          *^u8;
     receive_plaintext_capacity: usize;
-    send_plaintext:             *^u8;
-    send_plaintext_capacity:    usize;
     # where the core takes one secret chunk per handshake level for that
     # level's expanded contexts, charged to the chunk source's account on the
     # send lane. it must bind typed views

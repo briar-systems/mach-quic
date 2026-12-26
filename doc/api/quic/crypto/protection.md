@@ -27,7 +27,12 @@ Source: [`src/crypto/protection.mach`](../../../../src/crypto/protection.mach)
 | [`destroy`](#destroy) | wipes the key material and the contexts it was expanded into |
 | [`bind`](#bind) | binds a set to the contexts it protects packets with, expanding its keys into them when it holds any |
 | [`unbind`](#unbind) | wipes a set's contexts and forgets them, before their storage goes away |
-| [`derive_tls`](#derive_tls), [`derive_initial`](#derive_initial), [`destroy_initial`](#destroy_initial), [`make_nonce`](#make_nonce), [`seal`](#seal), [`open`](#open), [`header_mask`](#header_mask), [`protect_header`](#protect_header), [`seal_packet`](#seal_packet), [`open_packet`](#open_packet), [`destroy_send`](#destroy_send), [`init_send`](#init_send), [`confirm_handshake_send`](#confirm_handshake_send), [`note_sent`](#note_sent), [`note_acknowledged`](#note_acknowledged), [`initiate_update`](#initiate_update), [`respond_to_update`](#respond_to_update), [`destroy_receive`](#destroy_receive), [`init_receive`](#init_receive), [`confirm_handshake_receive`](#confirm_handshake_receive), [`seal_send_packet`](#seal_send_packet) | |
+| [`derive_tls`](#derive_tls), [`derive_initial`](#derive_initial), [`destroy_initial`](#destroy_initial), [`make_nonce`](#make_nonce) | |
+| [`seal`](#seal) | encrypts a packet's payload |
+| [`open`](#open), [`header_mask`](#header_mask), [`protect_header`](#protect_header) | |
+| [`seal_packet`](#seal_packet) | seals a packet where it lies: encrypts its payload, writes the tag behind it and protects the header |
+| [`open_packet`](#open_packet), [`destroy_send`](#destroy_send), [`init_send`](#init_send), [`confirm_handshake_send`](#confirm_handshake_send), [`note_sent`](#note_sent), [`note_acknowledged`](#note_acknowledged), [`initiate_update`](#initiate_update), [`respond_to_update`](#respond_to_update), [`destroy_receive`](#destroy_receive), [`init_receive`](#init_receive), [`confirm_handshake_receive`](#confirm_handshake_receive) | |
+| [`seal_send_packet`](#seal_send_packet) | seals a 1-RTT packet with the keys of the phase this side sends in, as seal_packet does |
 | [`open_receive_packet`](#open_receive_packet) | opens a 1-RTT packet with the keys of its phase, and moves on to the next ones when it is the first to use them |
 | [`discard_previous`](#discard_previous), [`confirm_update_response`](#confirm_update_response), [`retry_tag`](#retry_tag), [`verify_retry`](#verify_retry) | |
 
@@ -295,8 +300,18 @@ pub fun make_nonce(value: *KeySet, packet_number: u64,
 
 ```mach
 pub fun seal(value: *KeySet, packet_number: u64, aad: crypto.contracts.Bytes,
-    plaintext: crypto.contracts.SecretBytes, output: crypto.contracts.Buffer) Result
+    plaintext: crypto.contracts.Bytes, output: crypto.contracts.Buffer) Result
 ```
+
+encrypts a packet's payload
+
+| Parameter | |
+| :--- | :--- |
+| `value` | the keys |
+| `packet_number` | the packet's number, whole |
+| `aad` | its header, with the packet number in the clear |
+| `plaintext` | its frames, which may lie where the output goes |
+| `output` | takes the ciphertext and its tag |
 
 ### open
 
@@ -322,10 +337,22 @@ pub fun protect_header(value: *KeySet, data: *u8, len: usize,
 ### seal_packet
 
 ```mach
-pub fun seal_packet(value: *KeySet, packet_number: u64, header: crypto.contracts.Bytes,
-    packet_number_offset: usize, plaintext: crypto.contracts.SecretBytes,
-    output: crypto.contracts.Buffer) Result
+pub fun seal_packet(value: *KeySet, packet_number: u64, data: crypto.contracts.Buffer,
+    header_len: usize, packet_number_offset: usize, payload_len: usize) Result
 ```
+
+seals a packet where it lies: encrypts its payload, writes the tag behind it
+and protects the header
+
+| Parameter | |
+| :--- | :--- |
+| `value` | the keys |
+| `packet_number` | the packet's number, whole |
+| `data` | the packet in the clear, its header first and its frames right behind it, with room for the tag |
+| `header_len` | the bytes of its header, which ends in its packet number |
+| `packet_number_offset` | where the packet number starts |
+| `payload_len` | the bytes of its frames |
+| **returns** | the bytes of the packet sealed. a refusal changes nothing |
 
 ### open_packet
 
@@ -400,10 +427,12 @@ pub fun confirm_handshake_receive(value: *ReceiveKeys) Error
 ### seal_send_packet
 
 ```mach
-pub fun seal_send_packet(value: *SendKeys, packet_number: u64,
-    header: crypto.contracts.Bytes, packet_number_offset: usize,
-    plaintext: crypto.contracts.SecretBytes, output: crypto.contracts.Buffer) Result
+pub fun seal_send_packet(value: *SendKeys, packet_number: u64, data: crypto.contracts.Buffer,
+    header_len: usize, packet_number_offset: usize, payload_len: usize) Result
 ```
+
+seals a 1-RTT packet with the keys of the phase this side sends in, as
+seal_packet does. a number not above the last one sealed is refused
 
 ### open_receive_packet
 

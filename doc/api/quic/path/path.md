@@ -14,13 +14,11 @@ Uses types from [`quic.congestion.controller`](../congestion/controller.md), [`q
 | [`Path`](#path) | `rec` |  |
 | [`Challenge`](#challenge) | `rec` |  |
 | [`Response`](#response) | `rec` |  |
-| [`SendReservation`](#sendreservation) | `rec` |  |
 | [`Storage`](#storage) | `rec` |  |
 | [`Manager`](#manager) | `rec` |  |
 | [`Handle`](#handle) | `rec` |  |
 | [`ChallengeToken`](#challengetoken) | `rec` |  |
 | [`ResponseToken`](#responsetoken) | `rec` |  |
-| [`SendToken`](#sendtoken) | `rec` |  |
 | [`MtuToken`](#mtutoken) | `rec` |  |
 | [`OperationResult`](#operationresult) | `rec` |  |
 | [`PathResult`](#pathresult) | `rec` |  |
@@ -38,18 +36,21 @@ Uses types from [`quic.congestion.controller`](../congestion/controller.md), [`q
 | :--- | :--- |
 | [`ipv4`](#ipv4), [`ipv6`](#ipv6), [`address_equal`](#address_equal), [`same_address_without_port`](#same_address_without_port), [`endpoint_equal`](#endpoint_equal), [`default_config`](#default_config), [`initialize`](#initialize), [`selected`](#selected), [`lease_core`](#lease_core), [`release_core`](#release_core), [`find`](#find), [`confirm_handshake`](#confirm_handshake) | |
 | [`validate_address`](#validate_address) | receiving a handshake packet proves return routability on that path, and rfc 9000 14.1 pads the initials both ways, so it proves the base mtu too |
-| [`observe`](#observe), [`probe`](#probe), [`migrate`](#migrate), [`queue_challenge`](#queue_challenge), [`prepare_challenge`](#prepare_challenge), [`cancel_challenge`](#cancel_challenge), [`publish_challenge`](#publish_challenge), [`receive_response`](#receive_response), [`queue_response`](#queue_response), [`prepare_response`](#prepare_response), [`cancel_response`](#cancel_response), [`publish_response`](#publish_response), [`reserve_send`](#reserve_send), [`reserve_mtu_send`](#reserve_mtu_send), [`cancel_send`](#cancel_send), [`publish_send`](#publish_send), [`on_timeout`](#on_timeout) | |
+| [`observe`](#observe), [`probe`](#probe), [`migrate`](#migrate), [`queue_challenge`](#queue_challenge), [`prepare_challenge`](#prepare_challenge), [`cancel_challenge`](#cancel_challenge), [`publish_challenge`](#publish_challenge), [`receive_response`](#receive_response), [`queue_response`](#queue_response), [`prepare_response`](#prepare_response), [`cancel_response`](#cancel_response), [`publish_response`](#publish_response) | |
+| [`admit_send`](#admit_send) | whether a datagram of `bytes` may leave on `value` now |
+| [`on_packet_sent`](#on_packet_sent) | counts a datagram that leaves on `value` |
+| [`on_timeout`](#on_timeout) | |
 | [`limit_mtu`](#limit_mtu) | lowers the send ceiling once the peer's limit is known |
-| [`prepare_mtu_probe`](#prepare_mtu_probe), [`cancel_mtu_probe`](#cancel_mtu_probe), [`publish_mtu_probe`](#publish_mtu_probe), [`on_mtu_terminal`](#on_mtu_terminal), [`on_large_packet_lost`](#on_large_packet_lost), [`on_packet_acked`](#on_packet_acked), [`on_packet_too_big`](#on_packet_too_big), [`snapshot`](#snapshot-1), [`retain_recovery`](#retain_recovery), [`configure_transport`](#configure_transport), [`unconfigure_transport`](#unconfigure_transport), [`recovery_sent`](#recovery_sent), [`recovery_terminal`](#recovery_terminal), [`release_recovery`](#release_recovery), [`restart`](#restart), [`release`](#release), [`begin_close`](#begin_close), [`finish_close`](#finish_close), [`limit_mtu_scoped`](#limit_mtu_scoped), [`confirm_handshake_scoped`](#confirm_handshake_scoped), [`validate_address_scoped`](#validate_address_scoped), [`observe_scoped`](#observe_scoped), [`probe_scoped`](#probe_scoped), [`migrate_scoped`](#migrate_scoped), [`queue_challenge_scoped`](#queue_challenge_scoped), [`prepare_challenge_scoped`](#prepare_challenge_scoped), [`cancel_challenge_scoped`](#cancel_challenge_scoped), [`publish_challenge_scoped`](#publish_challenge_scoped), [`receive_response_scoped`](#receive_response_scoped), [`queue_response_scoped`](#queue_response_scoped), [`prepare_response_scoped`](#prepare_response_scoped), [`cancel_response_scoped`](#cancel_response_scoped), [`publish_response_scoped`](#publish_response_scoped), [`reserve_send_scoped`](#reserve_send_scoped), [`reserve_mtu_send_scoped`](#reserve_mtu_send_scoped), [`cancel_send_scoped`](#cancel_send_scoped), [`publish_send_scoped`](#publish_send_scoped), [`on_timeout_scoped`](#on_timeout_scoped) | |
+| [`prepare_mtu_probe`](#prepare_mtu_probe), [`cancel_mtu_probe`](#cancel_mtu_probe), [`publish_mtu_probe`](#publish_mtu_probe), [`on_mtu_terminal`](#on_mtu_terminal), [`on_large_packet_lost`](#on_large_packet_lost) | |
+| [`on_packet_settled`](#on_packet_settled) | settles a datagram on_packet_sent counted as tracked |
+| [`on_packet_too_big`](#on_packet_too_big), [`snapshot`](#snapshot-1), [`configure_transport`](#configure_transport), [`unconfigure_transport`](#unconfigure_transport), [`restart`](#restart), [`release`](#release), [`begin_close`](#begin_close), [`finish_close`](#finish_close), [`limit_mtu_scoped`](#limit_mtu_scoped), [`confirm_handshake_scoped`](#confirm_handshake_scoped), [`validate_address_scoped`](#validate_address_scoped), [`observe_scoped`](#observe_scoped), [`probe_scoped`](#probe_scoped), [`migrate_scoped`](#migrate_scoped), [`queue_challenge_scoped`](#queue_challenge_scoped), [`prepare_challenge_scoped`](#prepare_challenge_scoped), [`cancel_challenge_scoped`](#cancel_challenge_scoped), [`publish_challenge_scoped`](#publish_challenge_scoped), [`receive_response_scoped`](#receive_response_scoped), [`queue_response_scoped`](#queue_response_scoped), [`prepare_response_scoped`](#prepare_response_scoped), [`cancel_response_scoped`](#cancel_response_scoped), [`publish_response_scoped`](#publish_response_scoped), [`on_timeout_scoped`](#on_timeout_scoped) | |
 | [`peek_challenge_scoped`](#peek_challenge_scoped) | what prepare_challenge_scoped would answer, with nothing changed |
 | [`validating_scoped`](#validating_scoped) | whether `value` is validating or holds a challenge |
 | [`peek_response_scoped`](#peek_response_scoped) | what prepare_response_scoped would answer, with nothing changed |
 | [`peek_mtu_probe_scoped`](#peek_mtu_probe_scoped) | what prepare_mtu_probe_scoped would answer, with nothing changed |
-| [`peek_send_scoped`](#peek_send_scoped) | whether reserve_send_scoped would reserve `bytes` on `value`, and what it would refuse with, with nothing changed |
-| [`peek_mtu_send_scoped`](#peek_mtu_send_scoped) | whether an MTU probe of `bytes` that prepare_mtu_probe_scoped would issue could then be reserved, with nothing changed |
-| [`prepare_mtu_probe_scoped`](#prepare_mtu_probe_scoped), [`cancel_mtu_probe_scoped`](#cancel_mtu_probe_scoped), [`publish_mtu_probe_scoped`](#publish_mtu_probe_scoped), [`on_mtu_terminal_scoped`](#on_mtu_terminal_scoped), [`on_large_packet_lost_scoped`](#on_large_packet_lost_scoped), [`on_packet_acked_scoped`](#on_packet_acked_scoped), [`on_packet_too_big_scoped`](#on_packet_too_big_scoped), [`retain_recovery_scoped`](#retain_recovery_scoped), [`configure_transport_scoped`](#configure_transport_scoped) | |
+| [`admit_send_scoped`](#admit_send_scoped), [`on_packet_sent_scoped`](#on_packet_sent_scoped), [`prepare_mtu_probe_scoped`](#prepare_mtu_probe_scoped), [`cancel_mtu_probe_scoped`](#cancel_mtu_probe_scoped), [`publish_mtu_probe_scoped`](#publish_mtu_probe_scoped), [`on_mtu_terminal_scoped`](#on_mtu_terminal_scoped), [`on_large_packet_lost_scoped`](#on_large_packet_lost_scoped), [`on_packet_settled_scoped`](#on_packet_settled_scoped), [`on_packet_too_big_scoped`](#on_packet_too_big_scoped), [`configure_transport_scoped`](#configure_transport_scoped) | |
 | [`peek_transport_scoped`](#peek_transport_scoped) | the congestion controller and pacer configure_transport_scoped would leave `value` sending under, with nothing changed |
-| [`unconfigure_transport_scoped`](#unconfigure_transport_scoped), [`recovery_sent_scoped`](#recovery_sent_scoped), [`recovery_terminal_scoped`](#recovery_terminal_scoped), [`release_recovery_scoped`](#release_recovery_scoped), [`begin_close_scoped`](#begin_close_scoped), [`finish_close_scoped`](#finish_close_scoped) | |
+| [`unconfigure_transport_scoped`](#unconfigure_transport_scoped), [`begin_close_scoped`](#begin_close_scoped), [`finish_close_scoped`](#finish_close_scoped) | |
 
 ---
 
@@ -149,7 +150,6 @@ pub rec Path {
     endpoint:                   Endpoint;
     received_bytes:             u64;
     sent_bytes:                 u64;
-    reserved_bytes:             u64;
     recovery_owners:            usize;
     recovery_bytes_in_flight:   u64;
     congestion:                 quic.congestion.controller.State;
@@ -163,7 +163,6 @@ pub rec Path {
     search_upper_mtu:           u16;
     mtu_probe_size:             u16;
     mtu_probe_generation:       u64;
-    mtu_datagram_generation:    u64;
     mtu_probe_losses:           u8;
     black_hole_losses:          u8;
     validation_purpose:         u8;
@@ -223,21 +222,6 @@ pub rec Response {
 }
 ```
 
-### SendReservation
-
-```mach
-pub rec SendReservation {
-    path_index:      usize;
-    path_generation: u64;
-    generation:      u64;
-    bytes:           u64;
-    mtu_generation:  u64;
-    mtu_probe:       bool;
-    non_probing:     bool;
-    valid:           bool;
-}
-```
-
 ### Storage
 
 ```mach
@@ -248,8 +232,6 @@ pub rec Storage {
     challenge_capacity: usize;
     responses:          *Response;
     response_capacity:  usize;
-    sends:              *SendReservation;
-    send_capacity:      usize;
 }
 ```
 
@@ -303,19 +285,6 @@ pub rec ResponseToken {
     generation:      u64;
     path_index:      usize;
     path_generation: u64;
-}
-```
-
-### SendToken
-
-```mach
-pub rec SendToken {
-    source:          u64;
-    index:           usize;
-    generation:      u64;
-    path_index:      usize;
-    path_generation: u64;
-    bytes:           u64;
 }
 ```
 
@@ -414,7 +383,6 @@ pub rec PreparedResponse {
 pub rec SendResult {
     status:    u8;
     error:     u8;
-    token:     SendToken;
     allowance: u64;
 }
 ```
@@ -497,7 +465,6 @@ pub rec Snapshot {
     endpoint:                Endpoint;
     received_bytes:          u64;
     sent_bytes:              u64;
-    reserved_bytes:          u64;
     amplification_allowance: u64;
     current_mtu:             u16;
     next_probe_size:         u16;
@@ -671,31 +638,38 @@ pub fun cancel_response(manager: *Manager, token: ResponseToken) OperationResult
 pub fun publish_response(manager: *Manager, token: ResponseToken) OperationResult
 ```
 
-### reserve_send
+### admit_send
 
 ```mach
-pub fun reserve_send(manager: *Manager, value: Handle, bytes: u64,
-    non_probing: bool) SendResult
+pub fun admit_send(manager: *Manager, value: Handle, bytes: u64, non_probing: bool,
+    probe_size: u16) SendResult
 ```
 
-### reserve_mtu_send
+whether a datagram of `bytes` may leave on `value` now. it changes nothing:
+on_packet_sent counts the datagram once it is made
+
+| Parameter | |
+| :--- | :--- |
+| `value` | the path |
+| `bytes` | the whole datagram |
+| `non_probing` | whether it carries more than frames that probe a path |
+| `probe_size` | the size of the mtu probe it carries, or 0 |
+| **returns** | STATUS_OK, or why it is refused. allowance is what the amplification limit leaves |
+
+### on_packet_sent
 
 ```mach
-pub fun reserve_mtu_send(manager: *Manager, value: Handle, bytes: u64,
-    non_probing: bool, token: MtuToken) SendResult
+pub fun on_packet_sent(manager: *Manager, value: Handle, bytes: u64,
+    tracked: bool) OperationResult
 ```
 
-### cancel_send
+counts a datagram that leaves on `value`
 
-```mach
-pub fun cancel_send(manager: *Manager, token: SendToken) OperationResult
-```
-
-### publish_send
-
-```mach
-pub fun publish_send(manager: *Manager, token: SendToken) OperationResult
-```
+| Parameter | |
+| :--- | :--- |
+| `value` | the path |
+| `bytes` | the whole datagram, which admit_send admitted |
+| `tracked` | whether recovery follows it, so on_packet_settled is told of its end |
 
 ### on_timeout
 
@@ -742,11 +716,21 @@ pub fun on_mtu_terminal(manager: *Manager, token: MtuToken, terminal: u8) MtuRes
 pub fun on_large_packet_lost(manager: *Manager, value: Handle, packet_size: u16) MtuResult
 ```
 
-### on_packet_acked
+### on_packet_settled
 
 ```mach
-pub fun on_packet_acked(manager: *Manager, value: Handle, packet_size: u16) OperationResult
+pub fun on_packet_settled(manager: *Manager, value: Handle, bytes: u64,
+    acked: bool) OperationResult
 ```
+
+settles a datagram on_packet_sent counted as tracked. its bytes leave the
+path's flight. the path no longer waits for it even when `bytes` is refused
+
+| Parameter | |
+| :--- | :--- |
+| `value` | the path it left on |
+| `bytes` | the whole datagram |
+| `acked` | whether the peer acknowledged it, which shows the path takes its size |
 
 ### on_packet_too_big
 
@@ -761,12 +745,6 @@ pub fun on_packet_too_big(manager: *Manager, value: Handle, reported_mtu: u16,
 pub fun snapshot(manager: *Manager, value: Handle) Snapshot
 ```
 
-### retain_recovery
-
-```mach
-pub fun retain_recovery(manager: *Manager, value: Handle) OperationResult
-```
-
 ### configure_transport
 
 ```mach
@@ -779,26 +757,6 @@ pub fun configure_transport(manager: *Manager, value: Handle,
 
 ```mach
 pub fun unconfigure_transport(manager: *Manager, value: Handle) OperationResult
-```
-
-### recovery_sent
-
-```mach
-pub fun recovery_sent(manager: *Manager, value: Handle,
-    bytes: u64) OperationResult
-```
-
-### recovery_terminal
-
-```mach
-pub fun recovery_terminal(manager: *Manager, value: Handle,
-    bytes: u64) OperationResult
-```
-
-### release_recovery
-
-```mach
-pub fun release_recovery(manager: *Manager, value: Handle) OperationResult
 ```
 
 ### restart
@@ -937,35 +895,6 @@ pub fun publish_response_scoped(manager: *Manager, source: u64,
     token: ResponseToken) OperationResult
 ```
 
-### reserve_send_scoped
-
-```mach
-pub fun reserve_send_scoped(manager: *Manager, source: u64, value: Handle,
-    bytes: u64, non_probing: bool) SendResult
-```
-
-### reserve_mtu_send_scoped
-
-```mach
-pub fun reserve_mtu_send_scoped(manager: *Manager, source: u64, value: Handle,
-    bytes: u64, non_probing: bool,
-    token: MtuToken) SendResult
-```
-
-### cancel_send_scoped
-
-```mach
-pub fun cancel_send_scoped(manager: *Manager, source: u64,
-    token: SendToken) OperationResult
-```
-
-### publish_send_scoped
-
-```mach
-pub fun publish_send_scoped(manager: *Manager, source: u64,
-    token: SendToken) OperationResult
-```
-
 ### on_timeout_scoped
 
 ```mach
@@ -1008,25 +937,19 @@ pub fun peek_mtu_probe_scoped(manager: *Manager, source: u64,
 
 what prepare_mtu_probe_scoped would answer, with nothing changed
 
-### peek_send_scoped
+### admit_send_scoped
 
 ```mach
-pub fun peek_send_scoped(manager: *Manager, source: u64, value: Handle,
-    bytes: u64, non_probing: bool) SendResult
+pub fun admit_send_scoped(manager: *Manager, source: u64, value: Handle,
+    bytes: u64, non_probing: bool, probe_size: u16) SendResult
 ```
 
-whether reserve_send_scoped would reserve `bytes` on `value`, and what it
-would refuse with, with nothing changed. the token is left empty
-
-### peek_mtu_send_scoped
+### on_packet_sent_scoped
 
 ```mach
-pub fun peek_mtu_send_scoped(manager: *Manager, source: u64, value: Handle,
-    bytes: u64, non_probing: bool, size: u16) SendResult
+pub fun on_packet_sent_scoped(manager: *Manager, source: u64, value: Handle,
+    bytes: u64, tracked: bool) OperationResult
 ```
-
-whether an MTU probe of `bytes` that prepare_mtu_probe_scoped would issue
-could then be reserved, with nothing changed
 
 ### prepare_mtu_probe_scoped
 
@@ -1064,11 +987,11 @@ pub fun on_large_packet_lost_scoped(manager: *Manager, source: u64,
     packet_size: u16) MtuResult
 ```
 
-### on_packet_acked_scoped
+### on_packet_settled_scoped
 
 ```mach
-pub fun on_packet_acked_scoped(manager: *Manager, source: u64, value: Handle,
-    packet_size: u16) OperationResult
+pub fun on_packet_settled_scoped(manager: *Manager, source: u64, value: Handle,
+    bytes: u64, acked: bool) OperationResult
 ```
 
 ### on_packet_too_big_scoped
@@ -1077,13 +1000,6 @@ pub fun on_packet_acked_scoped(manager: *Manager, source: u64, value: Handle,
 pub fun on_packet_too_big_scoped(manager: *Manager, source: u64,
     value: Handle, reported_mtu: u16,
     quote_authenticated: bool) MtuResult
-```
-
-### retain_recovery_scoped
-
-```mach
-pub fun retain_recovery_scoped(manager: *Manager, source: u64,
-    value: Handle) OperationResult
 ```
 
 ### configure_transport_scoped
@@ -1109,27 +1025,6 @@ the congestion controller and pacer configure_transport_scoped would leave
 
 ```mach
 pub fun unconfigure_transport_scoped(manager: *Manager, source: u64,
-    value: Handle) OperationResult
-```
-
-### recovery_sent_scoped
-
-```mach
-pub fun recovery_sent_scoped(manager: *Manager, source: u64, value: Handle,
-    bytes: u64) OperationResult
-```
-
-### recovery_terminal_scoped
-
-```mach
-pub fun recovery_terminal_scoped(manager: *Manager, source: u64, value: Handle,
-    bytes: u64) OperationResult
-```
-
-### release_recovery_scoped
-
-```mach
-pub fun release_recovery_scoped(manager: *Manager, source: u64,
     value: Handle) OperationResult
 ```
 
