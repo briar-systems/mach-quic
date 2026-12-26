@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.35.1] - 2026-12-26
+
 ### Added
 
 - `connection.core.Snapshot.close_error`, the wire code a connection closed with (#365).
