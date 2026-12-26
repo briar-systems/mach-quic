@@ -824,6 +824,15 @@ fun wake_window(manager: *Manager) {
     }
 }
 
+# reports a stream stopped for storage writable once half of its own share is
+# free, so it is not woken for each packet acknowledged either
+fun wake_share(manager: *Manager, index: usize) {
+    val stream: *Stream = record(manager, index);
+    if (stream.send_write - stream.send_base <= manager.storage.send_buffer_limit::u64 / 2) {
+        clear_blocked(manager, index, BLOCKED_STORAGE);
+    }
+}
+
 # the bytes a stream may still buffer: its own share, or more while the window
 # all streams share has room, up to what one chunk list can span
 fun storage_room(manager: *Manager, stream: *Stream) usize {
@@ -1565,9 +1574,7 @@ fun reclaim_send(manager: *Manager, index: usize) {
     }
     chunks.release_consumed(?stream.send.chunks, ?from, stream.send_base,
         stream.send_base == stream.send_write);
-    if (stream.send_write - stream.send_base < manager.storage.send_buffer_limit::u64) {
-        clear_blocked(manager, index, BLOCKED_STORAGE);
-    }
+    wake_share(manager, index);
     wake_window(manager);
     if (stream.fin_acked && stream.send_base == stream.send_write) { stream.send_closed = true; }
     if (stream.reset_acked && stream.active_attempts == 0)         { stream.send_closed = true; }

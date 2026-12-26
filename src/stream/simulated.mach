@@ -1051,6 +1051,31 @@ test stream__one_stream_has_the_whole_window_in_flight {
     ret 0;
 }
 
+# a stream held to its own share is reported writable once half of it is free,
+# not for each packet acknowledged
+test stream__a_full_share_is_writable_again_once_half_is_free {
+    var chunks:  supply.TestPool;
+    var account: supply.Account;
+    var manager: stream.Manager;
+    if (!window_manager(?chunks, ?account, 40, 0, ?manager)) { ret 1; }
+    val a:       stream.CreateResult = stream.open(?manager, stream.DIRECTION_BIDIRECTIONAL);
+    val written: stream.WriteResult  = stream.write(?manager, a.handle, ?stream_bytes[0], 8192);
+    if (written.count != 4096 || !written.storage_blocked) { ret 2; }
+
+    var tokens: [2]stream.AttemptToken;
+    tokens[0] = send_next(?manager, a.handle, 1024, 0);
+    tokens[1] = send_next(?manager, a.handle, 1024, 1024);
+    if (tokens[0].source == 0 || tokens[1].source == 0) { ret 3; }
+
+    if (stream.on_terminal(?manager, tokens[0], stream.TERMINAL_ACKED).status != stream.STATUS_OK ||
+        stream.next_ready(?manager).status != stream.STATUS_EMPTY) { ret 4; }
+    if (stream.on_terminal(?manager, tokens[1], stream.TERMINAL_ACKED).status != stream.STATUS_OK) { ret 5; }
+    val freed: stream.Ready = stream.next_ready(?manager);
+    if (freed.handle.id != a.handle.id || !freed.writable ||
+        stream.write(?manager, a.handle, ?stream_bytes[4096], 4096).count != 2048) { ret 6; }
+    ret 0;
+}
+
 test stream__a_peer_stream_with_no_record_chunk_is_refused_unchanged {
     var chunks:  supply.TestPool;
     var account: supply.Account;
